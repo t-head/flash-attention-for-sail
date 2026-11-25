@@ -1150,12 +1150,36 @@ CUTLASS_DEVICE void gemm_rs_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tenso
 //          Device-verified byte-for-byte identical to the TSM pair
 //          (hopper/test_tsm_trans_semantics.cu phase 5, all four tiles).
 //          The byte_perm assembly + per-atom MMA emission below is shared.
+template<bool ZeroC, class A>
+CUTLASS_DEVICE void pv_rowsum_mma(A const &a, float (&c)[4], uint32_t one8, float zero) {
+    auto aa = cute::recast<uint32_t>(a);
+    static_assert(decltype(cute::size(aa))::value == 4);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    if constexpr (ZeroC) {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%8}, {%9,%9,%9,%9};\n"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(aa(0)), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(one8), "f"(zero));
+    } else {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%8}, {%0,%1,%2,%3};\n"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(aa(0)), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(one8));
+    }
+#else
+    assert(false && "PV row-sum column requires PPU0015");
+#endif
+}
+
 #ifdef USE_PPU
 template<int kBlockN, int kHeadDimV, int kBlockKGmem,
-         bool UseTsmLd, typename SmemLayoutVRaw,
+         bool UseTsmLd, bool WithRowSum, typename SmemLayoutVRaw,
          typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
 CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_vdirect(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB,
-                                                void *smem_v, int stage, TiledMma tiled_mma) {
+                                                void *smem_v, int stage, TiledMma tiled_mma,
+                                                float (*lacc)[4]) {
     static_assert(kBlockN % 32 == 0 && kHeadDimV % 32 == 0 && kHeadDimV % kBlockKGmem == 0);
     static_assert(decltype(size<1>(tCrB))::value == kHeadDimV / 16, "tCrB MMA_N mismatch");
     static_assert(decltype(size<2>(tCrB))::value == kBlockN / 32, "tCrB MMA_K mismatch");
@@ -1171,6 +1195,22 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_vdirect(Tensor0 &acc, Tensor1 &tCrA, Ten
     // the paged non-AIU FP8 instantiation this path is compiled for).
     Tensor sVraw = make_tensor(make_smem_ptr(reinterpret_cast<uint8_t const*>(smem_v)), SmemLayoutVRaw{});
     const int lane = threadIdx.x % 32;
+    if constexpr (WithRowSum) {
+        constexpr int MMA_M = decltype(size<1>(acc))::value;
+        const uint32_t one8 = 0x38383838u;  // e4m3 1.0 in all four bytes
+        const float zero = 0.f;
+        #pragma unroll
+        for (int m = 0; m < MMA_M; ++m) {
+            flash::pv_rowsum_mma</*ZeroC=*/true>(tCrA(_, m, _0{}), lacc[m], one8, zero);
+        }
+        #pragma unroll
+        for (int mk = 1; mk < MMA_K; ++mk) {
+            #pragma unroll
+            for (int m = 0; m < MMA_M; ++m) {
+                flash::pv_rowsum_mma</*ZeroC=*/false>(tCrA(_, m, mk), lacc[m], one8, zero);
+            }
+        }
+    }
     #pragma hggc mmatiestrictly
     {
     #pragma unroll
@@ -1305,7 +1345,7 @@ CUTLASS_DEVICE void write_scale_to_smem(char* scale_base, float scale0, float sc
 // (m = p + 8*v1, n = 2q + v0 + 8*v2); after convert_layout_acc_rowcol the row
 // mode is (v1, MMA_M), so flat row index mi = v1 + 2*m_atom covers
 // row = 16*m_atom + p + 8*v1.
-template<typename Tensor0>
+template<bool SkipUnity=false, typename Tensor0>
 CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
     const int lane = threadIdx.x % 32;
     const int p = lane / 4;
@@ -1323,6 +1363,12 @@ CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
         scales[mi] = scale_smem[16 * m_atom + p + 8 * v1];
     }
     // Step 2: pure register multiplies, no TSM dependency.
+    if constexpr (SkipUnity) {
+        bool skip = true;
+        #pragma unroll
+        for (int mi = 0; mi < kNRows; ++mi) { skip &= (scales[mi] == 1.f); }
+        if (skip) { return; }
+    }
     #pragma unroll
     for (int mi = 0; mi < kNRows; ++mi) {
         #pragma unroll
@@ -1346,10 +1392,11 @@ CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
 // A loads are batched per mk (MMA_M*4 u32 live) instead of whole-tile to cap
 // register pressure (fp8_pv_nsplit_design.md §6).
 template<int kBlockM, int kBlockN, int kHeadDimV, int kBlockKGmem, int kNWarps,
-         bool UseTsmLd, typename SmemLayoutVRaw,
+         bool UseTsmLd, bool WithRowSum, typename SmemLayoutVRaw,
          typename Tensor0, typename TiledMma>
 CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p, void *smem_v,
-                                               int stage, int warp_idx, TiledMma tiled_mma) {
+                                               int stage, int warp_idx, TiledMma tiled_mma,
+                                               float (*lacc)[4]) {
     static_assert(kBlockM % 16 == 0 && kBlockN % 32 == 0 && kHeadDimV % 32 == 0 && kHeadDimV % kBlockKGmem == 0);
     static_assert(kHeadDimV % kNWarps == 0);
     constexpr int COLS_PER_WARP = kHeadDimV / kNWarps;
@@ -1417,6 +1464,21 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p,
             tCrA32(1, m, mk) = val.y;
             tCrA32(2, m, mk) = val.z;
             tCrA32(3, m, mk) = val.w;
+        }
+        if constexpr (WithRowSum) {
+            // row_sum stays M-split: each warp reduces its own M-tile into lacc[0].
+            const uint32_t one8 = 0x38383838u;
+            const float zero = 0.f;
+            #pragma unroll
+            for (int m = 0; m < MMA_M; ++m) {
+                if (m == warp_idx) {
+                    if (mk == 0) {
+                        flash::pv_rowsum_mma</*ZeroC=*/true>(tCrA(_, m, mk), lacc[0], one8, zero);
+                    } else {
+                        flash::pv_rowsum_mma</*ZeroC=*/false>(tCrA(_, m, mk), lacc[0], one8, zero);
+                    }
+                }
+            }
         }
         // permute the staged pair and emit the MMAs.
         #pragma unroll

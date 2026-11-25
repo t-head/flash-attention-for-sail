@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include <torch/nn/functional/padding.h>
+#include <ATen/core/grad_mode.h>
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -1195,6 +1196,14 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(!qsa_page_table,
                 "page_table is 3-D, i.e. a QSA topk table, but QSA is not compiled in; rebuild with "
                 "FLASH_ATTENTION_ENABLE_QSA=TRUE");
+#endif
+#ifdef FLASHATTENTION_ENABLE_FUSED_SOFTMAX
+    bool const has_grad = q.requires_grad() || k.requires_grad() || v.requires_grad()
+        || (k_new_.has_value() && k_new_->requires_grad())
+        || (v_new_.has_value() && v_new_->requires_grad())
+        || (q_v_.has_value() && q_v_->requires_grad());
+    TORCH_CHECK(!is_fp8 || is_qsa || !at::GradMode::is_enabled() || !has_grad,
+                "fused-softmax FP8 kernels only support the forward pass");
 #endif
     int const seqlen_k = !is_varlen_k ? (!paged_KV ? k.size(1) : (is_qsa ? int(page_table.size(1)) : max_num_pages_per_seq * page_size)) : max_seqlen_k_.value();
     int const total_k = !is_varlen_k ? batch_size * k.size(1) : k.size(0);
