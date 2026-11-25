@@ -123,9 +123,10 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           bool PackGQA, bool Split, bool V_colmajor, bool kBlockM128, bool kBlockM16, bool kBlockN16, bool Is_QSA=false
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
+          , bool SkipRescale_ = false
           >
 #else
-          bool PackGQA, bool Split, bool V_colmajor>
+          bool PackGQA, bool Split, bool V_colmajor, bool SkipRescale_ = false>
 #endif
 void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
@@ -158,7 +159,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         } else {
             return tile_size_fwd_ppu(Arch, kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element),
                 PagedKVNonTMA, Varlen, Split, Has_softcap, AppendKV, PackGQA,
-                kBlockM128, kBlockM16, kBlockN16, PagedKVAiu, Is_QSA);
+                kBlockM128, kBlockM16, kBlockN16, PagedKVAiu, Is_QSA, SkipRescale_);
         }
     }();
 #else
@@ -186,17 +187,17 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
         flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::PPU0015, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor>,
-        flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>
+        flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, ElementS, false, flash::QsaConfig, false, SkipRescale_>
     >;
 #else
 #if defined(USE_PPU) && USE_AIU
     static constexpr int kBlockNPagedPerAiuLoad = kBlockN % kBlockNPagedPerAiuLoad_ == 0 ? kBlockNPagedPerAiuLoad_ : 16;   // kBlockNPagedPerAiuLoad_ = 64 or 16
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
-            , QsaConfig, UseDecoupled
+            , QsaConfig, UseDecoupled, SkipRescale_
             >;
 #else
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, ElementS, Is_QSA
-            , QsaConfig, UseDecoupled
+            , QsaConfig, UseDecoupled, SkipRescale_
             >;
 #endif
 #endif
@@ -497,6 +498,8 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
         VCOLMAJOR_SWITCH(params.v_dim_stride != 1, V_colmajor_, [&] {
             static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1;
             VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k, Varlen, [&] {
+                static constexpr bool EnableSkipRescale = Is_FP8 && !Is_causal && !Varlen && !PagedKVNonTMA && kHeadDim == 128;
+                BOOL_SWITCH(EnableSkipRescale && params.seqlen_q == params.seqlen_k, SkipRescale_, [&] {
                 // Only needed here to decide if we should use cluster
                 static constexpr int kBlockM = Arch >= 90 ? std::get<0>(tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(T) /*element_size*/, V_colmajor, PagedKVNonTMA, Has_softcap)) : 128;
 
@@ -525,7 +528,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                                         }
                                     });
                                 } else {
-                                    run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, false /*PagedKVNonTMA*/, false /*PagedKVAiu*/,  1 /*kBlockNPagedPerAiuLoad_*/, !Is_QSA && AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, false /*kBlockN16*/, Is_QSA>(params, stream);
+                                    run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, false /*PagedKVNonTMA*/, false /*PagedKVAiu*/,  1 /*kBlockNPagedPerAiuLoad_*/, !Is_QSA && AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, false /*kBlockN16*/, Is_QSA, flash::QsaConfig, false, SkipRescale_>(params, stream);
                                 }
 #else
                                 run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, !Is_QSA && AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16, Is_QSA>(params, stream);
@@ -536,6 +539,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
                         });
                     });
+                });
                 });
             });
         });

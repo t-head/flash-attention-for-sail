@@ -261,7 +261,7 @@ public:
 #else
                                ? kBlockM / 8 : 2 * (2 * kBlockM / NumThreads),
 #endif
-                           /*Max_offset=*/!Is_FP8 ? 0 : 8> softmax(softmax_scale_log2);
+                           /*Max_offset=*/!Is_FP8 ? 0 : 8, CollectiveMainloop::SkipRescale> softmax(softmax_scale_log2);
 
             SeqlenInfo_t seqlen_info{
                 bidb,

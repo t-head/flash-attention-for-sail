@@ -100,7 +100,7 @@ constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu(
         bool paged_kv=false, bool varlen=false, bool split=false,
         bool softcap=false, bool append_kv=false, bool pack_gqa = false,
         bool kBlockM128=false, bool kBlockM16=false, bool kBlockN16=false,
-        bool PagedKVAiu=false, bool is_qsa=false) {
+        bool PagedKVAiu=false, bool is_qsa=false, bool skip_rescale=true) {
     if (element_size == 2) {
         bool const vreg_strain = paged_kv || pack_gqa || varlen || is_local;
         if (kBlockM16) {
@@ -167,7 +167,7 @@ constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu(
         if (headdim <= 64) {
             return {64, 64, 4, 1, true};
         } else if (headdim <= 128) {
-            return {128, 64, 4, 1, false};
+            return {128, 64, 4, (!paged_kv && !is_causal && !varlen && skip_rescale && headdim == 128) ? 2 : 1, false};
         } else if (headdim <= 192) {
             if (!kBlockM128) {
                 return {64, 64, 4, 2, true};
