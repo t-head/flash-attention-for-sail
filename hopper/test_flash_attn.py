@@ -1149,17 +1149,22 @@ def test_flash_attn_combine(num_splits, seqlen, d, dtype):
     # pytorch_profiler(torch.sum, out_partial)
 
 @pytest.mark.skipif(DISABLE_BACKWARD, reason="backward is disabled")
-@pytest.mark.parametrize("d", [d for d in (64, 96) if d in COMPILED_HDIMS])
+@pytest.mark.parametrize("d", [d for d in (64, 96, 128) if d in COMPILED_HDIMS])
 @pytest.mark.parametrize("softcap", [0.0] + ([] if DISABLE_SOFTCAP else [15.0]))
 @pytest.mark.parametrize("seqlen", [1, 113, 1153])
-def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
+@pytest.mark.parametrize("varlen", [False] + ([] if os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE" else [True]))
+def test_flash_attn_bwd_fake_shape(seqlen, d, softcap, varlen):
     # torch.compile sizes the backward scratch from the fake op, so it must match mha_bwd's tile.
-    from flash_attn_interface import _flash_attn_backward_fake
-    q, k, v, out, dout = (torch.randn(2, seqlen, 4, d, device="cuda", dtype=torch.bfloat16) for _ in range(5))
-    lse = torch.randn(2, 4, seqlen, device="cuda", dtype=torch.float32)
+    from flash_attn_interface import _flash_attn_backward, _flash_attn_backward_fake
+    shape = (2 * seqlen, 4, d) if varlen else (2, seqlen, 4, d)
+    lse_shape = (4, 2 * seqlen) if varlen else (2, 4, seqlen)
+    q, k, v, out, dout = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(5))
+    lse = torch.randn(lse_shape, device="cuda", dtype=torch.float32)
+    cu = torch.arange(3, device="cuda", dtype=torch.int32) * seqlen if varlen else None
+    kwargs = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=seqlen, max_seqlen_k=seqlen, softcap=softcap)
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
-    real = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, dq, dk, dv, softcap=softcap)[3]
-    fake = _flash_attn_backward_fake(dout, q, k, v, out, lse, softcap=softcap)
+    real = _flash_attn_backward(dout, q, k, v, out, lse, dq=dq, dk=dk, dv=dv, **kwargs)
+    fake = _flash_attn_backward_fake(dout, q, k, v, out, lse, **kwargs)
     assert fake.shape == real.shape
 
 

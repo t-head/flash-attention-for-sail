@@ -434,9 +434,7 @@ CUTLASS_DEVICE void gemm(TiledMma& tiled_mma, Tensor0 const& tCrA, Tensor1 const
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
-#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-         int PrefetchB=1,
-#endif
+         int PrefetchB=1, int PrefetchK=0,
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
          typename TiledMma, typename TiledCopyA, typename TiledCopyB,
@@ -450,7 +448,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
     static_assert(PrefetchB == 1 || (A_in_regs && !B_in_regs && !SwapAB));
 #endif
     if constexpr (SwapAB) {
-        gemm_sm80<B_in_regs, A_in_regs>(acc, tCrB, tCrA, tCsB, tCsA, tiled_mma, smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
+        gemm_sm80<B_in_regs, A_in_regs, false, PrefetchB, PrefetchK>(acc, tCrB, tCrA, tCsB, tCsA, tiled_mma, smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
     } else {
         CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(acc));                     // MMA_M
         CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(acc));                     // MMA_N
@@ -460,6 +458,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
         Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
         CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // N
 #ifdef USE_PPU
+        if constexpr (PrefetchK == 0) {
         #pragma hggc mmatiestrictly
         {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
@@ -492,14 +491,20 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
         }
         }
-#else
-        if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{})); }
-        if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{})); }
+        } else
+#endif
+        {
+        constexpr int Depth = PrefetchK > 0 ? PrefetchK : 1;
+        #pragma unroll
+        for (int i = 0; i < cute::min(Depth, int(size<2>(tCrA))); ++i) {
+            if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i), tCrA_copy_view(_, _, i)); }
+            if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i)); }
+        }
         #pragma unroll
         for (int i = 0; i < size<2>(tCrA); ++i) {
-            if (i < size<2>(tCrA) - 1) {
-                if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1)); }
-                if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1)); }
+            if (i + Depth < size<2>(tCrA)) {
+                if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i + Depth), tCrA_copy_view(_, _, i + Depth)); }
+                if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i + Depth), tCrB_copy_view(_, _, i + Depth)); }
             }
             if constexpr (!std::is_same_v<Hook, std::nullptr_t>) {
                 if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, int(size<2>(tCrA))); }
@@ -507,7 +512,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             }
             cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
         }
-#endif
+        }
     }
 }
 
@@ -569,7 +574,7 @@ CUTLASS_DEVICE void gemm_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tensor2 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+template<int Prefetch=0, typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
          typename TiledMma, typename TiledCopy, typename ThrCopy>
 CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsB,
                                  TiledMma tiled_mma, TiledCopy smem_tiled_copy_B,
@@ -582,11 +587,34 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
 #ifdef USE_PPU
     #pragma hggc mmatiestrictly
     {
-    #pragma unroll
-    for (int i = 0; i < size<2>(tCrA); ++i) {
-        cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
-        cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
-    }
+        if constexpr (Prefetch > 0) {
+            // Stream V fragments in (k, n) order to overlap loads with PV MMA.
+            constexpr int kN = decltype(size<1>(tCrB))::value;
+            constexpr int kFragments = kN * decltype(size<2>(tCrB))::value;
+            auto load = [&](int j) {
+                cute::copy(smem_tiled_copy_B, tCsB(_, j % kN, j / kN), tCrB_copy_view(_, j % kN, j / kN));
+            };
+            #pragma unroll
+            for (int j = 0; j < Prefetch && j < kFragments; ++j) { load(j); }
+            #pragma unroll
+            for (int j = 0; j < kFragments; ++j) {
+                int const n = j % kN, k = j / kN;
+                auto regs = recast<uint32_t>(tCrB(_, n, k));
+                #pragma unroll
+                for (int i = 0; i < size(regs); ++i) { asm volatile("" : "+r"(regs(i))); }
+                if (j + Prefetch < kFragments) { load(j + Prefetch); }
+                #pragma unroll
+                for (int m = 0; m < size<1>(tCrA); ++m) {
+                    cute::gemm(tiled_mma, tCrA(_, m, k), tCrB(_, n, k), acc(_, m, n));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < size<2>(tCrA); ++i) {
+                cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
+                cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+            }
+        }
     }
 #else
     cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
@@ -599,8 +627,6 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
     }
 #endif
 }
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

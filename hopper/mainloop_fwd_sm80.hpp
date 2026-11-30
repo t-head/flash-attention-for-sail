@@ -144,6 +144,12 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 
 #ifdef USE_PPU
+    static constexpr int PvPrefetch = ArchTag::kMinComputeCapability == 89
+        && std::is_same_v<Element, cutlass::bfloat16_t> && kHeadDim == 128 && kHeadDimV == 128
+        && kBlockN == 64 && kNWarps == 4 && kStages == 1 && !Q_in_regs
+        && !PagedKV && !AppendKV && !Split && !Is_QSA && !Is_causal && !Is_local && !Has_softcap ? 2 : 0;
+    static constexpr bool DelayVWait = kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV));
+
     // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
     // with FA4SkipRescaleO it is 1-4% slower on windowed training shapes.
     static constexpr bool FA4SkipRescaleO = !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
@@ -1291,7 +1297,15 @@ struct CollectiveMainloopFwdSm80 {
             if constexpr (Is_QSA_FP8 && QsaConfig::FixedGroup && QsaConfig::Group == 6) {
                 static_assert(NumMmaThreads == 32);
                 __syncwarp();
-            } else {
+            } else
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (PvPrefetch > 0) {
+                // Async copies have their own wait, and preceding TSM reads
+                // have already been consumed by the QK or PV MMA.
+                __ppu_barrier_sync(0, NumMmaThreads, 0);
+            } else
+#endif
+            {
                 __syncthreads();
             }
         };
@@ -1460,7 +1474,7 @@ struct CollectiveMainloopFwdSm80 {
                     // Adjust the loadV wait point according to the headdim.
                     // Smaller headdim coresponds to shorter QK gemm, and  PagedKV costs longer loading time,
                     // thus we need to move the wait point farther.
-                    if constexpr (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV)) {
+                    if constexpr (DelayVWait) {
                         // Move the waiting of load_V_next to the point before PV gemm for better performance, and need __syncthreads here to guarantee K in tsm has all been used.
                         // According to the test, it only benefits for headdim <= 128.
                         __syncthreads();
@@ -1618,7 +1632,7 @@ struct CollectiveMainloopFwdSm80 {
                 if (defer_v_wait) { flash::cp_async_wait<1>(); __syncthreads(); }
             }
 #endif
-            if constexpr (kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV))) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
+            if constexpr (DelayVWait) { flash::cp_async_wait<1>(); __syncthreads(); }
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             if constexpr (UseDecoupled) {
                 constexpr int VSourceN = UseInterleavedKVLayout ? kBlockN
@@ -1743,7 +1757,8 @@ struct CollectiveMainloopFwdSm80 {
                     tOrO, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
                     kStages > 1 ? smem_pipe_read : 0, tiled_mma);
             } else {
-                flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                flash::gemm_rs_sm80<PvPrefetch>(
+                    tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
             }
 #else
             flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);

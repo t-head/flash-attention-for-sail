@@ -2105,7 +2105,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
     //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
-    //      128       64,  96            48, 128
+    //      128       64,  96            64, 128   (FP16, softcap or varlen MHA: 48, 128)
     //      192       64,  64           128, 128
     //      256       64,  64            64, 128
     // The Arch >= 89 hdim128 / hdim256 tiles (kBlockN == 128) turn on the CVT + swizzled smem load
@@ -2116,9 +2116,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     bool const is_arch80 = arch == 80;
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
     bool const hdim64_softcap = softcap > 0.0;
+    bool const use_hdim128_48_rows = use_cvt_tiles
+        && (q_type != torch::kBFloat16 || softcap > 0.0 || (is_varlen && num_heads == num_heads_k));
     int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
         : (head_size_rounded <= 96 ? 64
-           : (head_size_rounded <= 128 ? (use_cvt_tiles ? 48 : 64)
+           : (head_size_rounded <= 128 ? (use_hdim128_48_rows ? 48 : 64)
               : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
     int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128

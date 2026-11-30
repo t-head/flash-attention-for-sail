@@ -422,6 +422,14 @@ void run_mha_bwd_hdim128(Flash_bwd_params &params, hggcStream_t stream) {
             // (e.g. headdim 64 with headdim_v 128).  flash_api.cpp mirrors this condition when it
             // computes kBlockM / kBlockN.
             if (params.d == 128 && params.dv == 128) {
+                if constexpr (std::is_same_v<T, cutlass::bfloat16_t> && !Has_softcap) {
+                    bool const varlen_mha = params.h == params.h_k
+                        && (params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k);
+                    // Varlen MHA is faster with the original 48-row tile.
+                    if (!varlen_mha) {
+                        return run_mha_bwd_dispatch<Arch, T, 64, 128, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 2, 2, 2, false>(params, stream);
+                    }
+                }
                 run_mha_bwd_dispatch<Arch, T, 48, 128, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 1, 2, 1, false>(params, stream);
             } else {
                 run_mha_bwd_dispatch<Arch, T, 64, 96, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 4, 2, 2, false>(params, stream);
