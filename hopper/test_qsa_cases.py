@@ -1257,7 +1257,7 @@ def test_qsa_backward_python_fake_opcheck_and_arity(dtype, deterministic):
     schema = torch.ops.flash_attn_3.qsa_bwd.default._schema
     assert len(schema.arguments) == 13 and len(schema.returns) == 3
     torch.library.opcheck(
-        interface._flash_attn_forward, (q, k, v),
+        torch.ops.flash_attn_3_ops._flash_attn_forward.default, (q, k, v),
         dict(page_table=indices, cu_seqlens_q=cu, max_seqlen_q=3, seqused_k=cache,
              causal=True, num_splits=splits, pack_gqa=True, deterministic=deterministic),
         test_utils=("test_schema", "test_faketensor"))

@@ -29,9 +29,54 @@
 #include "qsa/mma_sm80_m8.h"
 #endif
 
+#if defined(USE_PPU) && USE_AIU
+namespace cute {
+
+template<class Element, int Rows, int Cols, bool Swap, bool Transpose, int Stages>
+struct HD128TeamTsmLoad : PPU0015_TSM_LD_SWZL<Element, Rows, Cols, Swap, Transpose, Stages> {
+    using Base = PPU0015_TSM_LD_SWZL<Element, Rows, Cols, Swap, Transpose, Stages>;
+
+    CUTE_HOST_DEVICE static int offset(int a, int b, int cube = 0, int stage = 0) {
+        return Rows * Cols * (cube + stage * Stages) + (Transpose ? a * Cols + b : b * Cols + a);
+    }
+
+    CUTE_HOST_DEVICE static void issue(void* dst, int address) {
+        PPU0015_TSM_LD_SWZL_IMPL<Element, Transpose, Base::Swap32>()(
+            reinterpret_cast<int*>(dst), address, Base::lbo, Base::sbo, Base::swzl_mode);
+    }
+};
+
+template<class Element, int Rows, int Cols, bool Swap, bool Transpose, int Stages>
+struct Copy_Traits<HD128TeamTsmLoad<Element, Rows, Cols, Swap, Transpose, Stages>>
+    : Copy_Traits<PPU0015_TSM_LD_SWZL<Element, Rows, Cols, Swap, Transpose, Stages>> {
+    using Op = HD128TeamTsmLoad<Element, Rows, Cols, Swap, Transpose, Stages>;
+
+    template<class Coord, int... I>
+    CUTE_HOST_DEVICE static int offset(Coord const& coord, seq<I...>) {
+        return Op::offset(int(get<I>(coord))...);
+    }
+
+    template<class TS, class SL, class TD, class DL>
+    CUTE_HOST_DEVICE friend void copy_unpack(Copy_Traits const&, Tensor<TS, SL> const& src, Tensor<TD, DL>& dst) {
+        auto const& it = src.data();
+        Op::issue(raw_pointer_cast(dst.data()), tsm_load_address(it.ptr_.address, offset(it.coord_, tuple_seq<decltype(it.coord_)>{})));
+    }
+};
+
+} // namespace cute
+#endif
+
 namespace flash {
 
 using namespace cute;
+
+#if defined(USE_PPU) && USE_AIU
+// The last K tile supplies the initial row max. Use online softmax for a short tail.
+CUTLASS_HOST_DEVICE constexpr bool hd128_use_fixed_reference(int seqlen_k) {
+    int const tail = seqlen_k % 64;
+    return tail == 0 || tail >= 16;
+}
+#endif
 
 template <int kNWarps, int Stages, bool Q_in_regs, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
 #if defined(USE_PPU) && USE_AIU
@@ -1856,6 +1901,403 @@ struct CollectiveMainloopFwdSm80 {
         }
         return true;
     }
+
+#if defined(USE_PPU) && USE_AIU
+    template<int N, class Get, class Op>
+    CUTLASS_DEVICE static float hd128_reduce(Get get_value, Op op) {
+        if constexpr (N == 1) { return get_value(0); }
+        else {
+            return op(hd128_reduce<N / 2>(get_value, op),
+                      hd128_reduce<N / 2>([&](int i) { return get_value(i + N / 2); }, op));
+        }
+    }
+
+    template <bool FixedReference, bool CheckRowPairs, typename SharedStorage, typename FrgTensorO, typename Softmax>
+    CUTLASS_DEVICE bool
+    mma_hd128_team(Params const& params, FrgTensorO& output, Softmax& softmax, int tid,
+                   SeqlenInfo_t const& lengths, cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
+                   SharedStorage& storage, int team, int* recompute_tiles, int tile) {
+        static_assert(kBlockM == 128 && kBlockN == 64 && kHeadDim == 128 && NumMmaThreads == 128);
+        int const m = get<0>(block_coord), head = get<1>(block_coord), batch = get<2>(block_coord);
+        int const sq = lengths.seqlen_q, sk = lengths.seqlen_k;
+        int const kv_head = params.qhead_per_khead_divmod.divide(head);
+        int const warp = __ppu_read_firstlane((threadIdx.x / 32) & 3);
+        auto const range = BlockMN_t::get_n_block_min_max(lengths, m, batch, 0, 1, params.window_size_left,
+            params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        int const n_tiles = get<1>(range);
+        if (n_tiles <= 0) { return false; }
+
+        Tensor sQ = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
+        Tensor sK = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        Tensor sV = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutV{});
+        Tensor sVt = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutVt{});
+        int const batch_q = Varlen && params.cu_seqlens_q ? 0 : batch;
+        int const batch_k = Varlen && params.cu_seqlens_k ? 0 : batch;
+        Tensor q = make_tensor(make_gmem_ptr(params.ptr_Q + lengths.offset_q * get<0>(params.stride_Q)),
+                               params.shape_Q_packed, params.stride_Q_packed)(_, _, head, batch_q);
+        Tensor k = make_tensor(make_gmem_ptr(params.ptr_K + lengths.offset_k * get<0>(params.stride_K)),
+                               params.shape_K, params.stride_K)(_, _, kv_head, batch_k);
+        Tensor v = make_tensor(make_gmem_ptr(params.ptr_V + lengths.offset_k * get<0>(params.stride_V)),
+                               params.shape_K, params.stride_V)(_, _, kv_head, batch_k);
+        Tensor gQ = local_tile(make_mix_tensor_like(q), select<0, 2>(TileShape_MNK{}), make_coord(m, _0{}));
+        Tensor gK = local_tile(make_mix_tensor_like(k), select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}));
+        Tensor gV = local_tile(make_mix_tensor_like(v), select<2, 1>(TileShape_MNK_PV{}), make_coord(_, _0{}));
+
+        GmemTiledCopyQ copy_q;
+        GmemTiledCopyKV copy_k, copy_v;
+        copy_q.desc_.init(nullptr, sq, kHeadDim, get<0>(params.stride_Q));
+        copy_k.desc_.init(nullptr, sk, kHeadDim, get<0>(params.stride_K));
+        copy_v.desc_.init(nullptr, sk, kHeadDim, get<0>(params.stride_V));
+        auto gQ_copy = copy_q.get_thread_slice(tid);
+        auto gK_copy = copy_k.get_thread_slice(tid);
+        auto gV_copy = copy_v.get_thread_slice(tid);
+        auto tKgK = gK_copy.partition_S(gK);
+        auto tVgV = gV_copy.partition_S(gV);
+        auto tKsK = gK_copy.partition_D(sK)(_, _, _, 0);
+        auto tVsV = gV_copy.partition_D(sV)(_, _, _, 0);
+        auto load_k = [&](int n) { if (warp == 0) { cute::copy(copy_k, tKgK(_, _, _, n), tKsK); } };
+        auto load_v = [&](int n) { if (warp == 0) { cute::copy(copy_v, tVgV(_, _, _, n), tVsV); } };
+        if (warp == 0) { cute::copy(copy_q, gQ_copy.partition_S(gQ), gQ_copy.partition_D(sQ)); }
+        cute::cp_async_fence();
+        load_k(n_tiles - 1);
+        cute::cp_async_fence();
+        load_v(n_tiles - 1);
+        cute::cp_async_fence();
+
+        TiledMma tiled_mma;
+        auto thr = tiled_mma.get_slice(tid);
+        using QLoad = HD128TeamTsmLoad<Element, kBlockM, kBlockKGmem, false, false, 1>;
+        using KLoad = HD128TeamTsmLoad<Element, kBlockN, kBlockKGmem, true, false, kHeadDim / kBlockKGmem>;
+        using VLoad = HD128TeamTsmLoad<Element, kBlockN, kBlockKGmem, true, true, kHeadDim / kBlockKGmem>;
+        auto q_copy = make_tiled_copy_A(Copy_Atom<QLoad, Element>{}, tiled_mma);
+        auto k_copy = make_tiled_copy_B(Copy_Atom<KLoad, Element>{}, tiled_mma);
+        auto v_copy = make_tiled_copy_B(Copy_Atom<VLoad, Element>{}, tiled_mma);
+        auto q_slice = q_copy.get_thread_slice(warp * 32);
+        auto k_slice = k_copy.get_thread_slice(warp * 32);
+        auto v_slice = v_copy.get_thread_slice(warp * 32);
+        Tensor tQsQ = hd128_rebase_tsm<QLoad>(q_slice.partition_S(make_mix_tensor_like(sQ)));
+        Tensor tKs = hd128_rebase_tsm<KLoad>(k_slice.partition_S(make_mix_tensor_like(sK)));
+        Tensor tVs = hd128_rebase_tsm<VLoad>(v_slice.partition_S(make_mix_tensor_like(sVt)));
+        Tensor q_frag = thr.partition_fragment_A(sQ);
+        Tensor k_frag = thr.partition_fragment_B(sK(_, _, _0{}));
+        Tensor v_frag = thr.partition_fragment_B(sVt(_, _, _0{}));
+        Tensor scores = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
+        Tensor p_frag = make_tensor_like<Element>(make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout())));
+        auto qk = [&] {
+            clear(scores);
+            gemm_sm80<false, false, false, 1, 1, true>(scores, q_frag, k_frag, tQsQ, tKs(_, _, _, 0),
+                tiled_mma, q_copy, k_copy, q_slice, k_slice, nullptr);
+        };
+        auto pv = [&] {
+            Tensor dst = v_slice.retile_D(v_frag);
+            constexpr int cols = decltype(size<1>(v_frag))::value;
+            constexpr int slices = decltype(size<2>(v_frag))::value;
+            static_assert(cols * slices % 4 == 0);
+            // Dense BF16 reuses the same output column across consecutive K slices.
+            constexpr bool n_major = !Is_causal && !Varlen && std::is_same_v<Element, cutlass::bfloat16_t>;
+            auto column = [](int i) { return n_major ? i / slices : i % cols; };
+            auto k_slice_idx = [](int i) { return n_major ? i % slices : i / cols; };
+            auto load_group = [&](auto g) {
+                constexpr int group = decltype(g)::value;
+                if constexpr (group * 4 < cols * slices) {
+                    for_each(make_int_sequence<4>{}, [&](auto t) {
+                        constexpr int i = group * 4 + decltype(t)::value;
+                        cute::copy(v_copy, tVs(_, column(i), k_slice_idx(i), 0), dst(_, column(i), k_slice_idx(i)));
+                    });
+                }
+            };
+            #pragma hggc mmatiestrictly
+            {
+                load_group(Int<0>{});
+                for_each(make_int_sequence<cols * slices / 4>{}, [&](auto g) {
+                    constexpr int group = decltype(g)::value;
+                    for_each(make_int_sequence<4>{}, [&](auto t) {
+                        constexpr int i = group * 4 + decltype(t)::value;
+                        Tensor regs = recast<uint32_t>(v_frag(_, column(i), k_slice_idx(i)));
+                        #pragma unroll
+                        for (int r = 0; r < size(regs); ++r) { asm volatile("" : "+r"(regs(r))); }
+                    });
+                    load_group(Int<group + 1>{});
+                    for_each(make_int_sequence<4>{}, [&](auto t) {
+                        constexpr int i = group * 4 + decltype(t)::value;
+                        #pragma unroll
+                        for (int row = 0; row < size<1>(p_frag); ++row) {
+                            cute::gemm(tiled_mma, p_frag(_, row, k_slice_idx(i)), v_frag(_, column(i), k_slice_idx(i)), output(_, row, column(i)));
+                        }
+                    });
+                });
+            }
+        };
+
+        auto convert_p = [&] {
+            Tensor probs = make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout()));
+            convert_type_out(probs, p_frag);
+        };
+        bool check_scores = false;
+        float score_cutoff = -INFINITY;
+        constexpr int probability_groups = CheckRowPairs ? 2 : 1;
+        float probability_limits[probability_groups] = {};
+        auto probability_sum = [&](int group) {
+            if constexpr (CheckRowPairs) {
+                return softmax.row_sum(2 * group) + softmax.row_sum(2 * group + 1);
+            } else {
+                return (softmax.row_sum(0) + softmax.row_sum(1)) + (softmax.row_sum(2) + softmax.row_sum(3));
+            }
+        };
+        auto softmax_fp16 = [&](auto first, auto masked) {
+            constexpr bool First = decltype(first)::value, Masked = decltype(masked)::value;
+            auto scales = [&] {
+                if constexpr (FixedReference && !First && !Masked) {
+                    softmax.need_rescale = false;
+                    typename Softmax::TensorT scale;
+                    cute::fill(scale, 1.f);
+                    return scale;
+                }
+                if constexpr (!Is_causal && !First && !Masked) {
+                    if (check_scores) {
+                        constexpr int count = decltype(size(scores))::value;
+                        float const peak = hd128_reduce<count>([&](int i) { return scores(i); }, MaxOp<float>{});
+                        if (__ballot_sync(0xffffffff, !(peak <= score_cutoff)) == 0) {
+                            softmax.need_rescale = false;
+                            typename Softmax::TensorT scale;
+                            cute::fill(scale, 1.f);
+                            return scale;
+                        }
+                    }
+                }
+                auto scale = softmax.template max_get_scale_skip<First, /*Check_inf=*/true>(scores);
+                if constexpr (!Is_causal && First) {
+                    float const c = softmax.softmax_scale_log2;
+                    float lower = softmax.row_max(0);
+                    bool eligible = get<2>(params.shape_Q) == get<2>(params.shape_K)
+                        && isfinite(c) && c > 0.f;
+                    #pragma unroll
+                    for (int r = 0; r < size(softmax.row_max); ++r) {
+                        float const ref = softmax.row_max(r);
+                        lower = fminf(lower, ref);
+                        eligible &= isfinite(ref) && fabsf(ref * c) <= 12.f;
+                    }
+                    // Verify the rounded cutoff with the original rescale predicate.
+                    // Every row reference is at least lower; any score at or below
+                    // this cutoff therefore leaves all four references unchanged.
+                    float const cutoff = lower + 7.875f / c;
+                    score_cutoff = cutoff;
+                    eligible &= isfinite(cutoff) && (lower - cutoff) * c >= -8.f;
+                    check_scores = __ballot_sync(0xffffffff, !eligible) == 0;
+                }
+                return scale;
+            }();
+            Tensor x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+            constexpr int NR = decltype(size<0>(x))::value;
+            constexpr int NC = decltype(size<1>(x))::value;
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                float const m = softmax.row_max(r) == -INFINITY ? 0.f : softmax.row_max(r) * softmax.softmax_scale_log2;
+                #pragma unroll
+                for (int i = 0; i < NC; ++i) {
+                    x(r, i) = __fmaf_rn(x(r, i), softmax.softmax_scale_log2, -m);
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < NC; ++i) {
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    float const p = exp2f(x(r, i));
+                    x(r, i) = p;
+                    softmax.row_sum(r) = First && i == 0 ? p : softmax.row_sum(r) + p;
+                }
+            }
+            if constexpr (!First) { if (softmax.need_rescale) { softmax.rescale_o(output, scales); } }
+        };
+        auto lag_softmax = [&] {
+            // Reuse the preceding maximum when the new probabilities remain bounded.
+            Tensor x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+            Tensor pp = make_fragment_like(scores);
+            Tensor p = make_tensor(pp.data(), x.layout());
+            Tensor p_src = make_tensor(pp.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout()));
+            constexpr int Rows = decltype(size<0>(x))::value, Cols = decltype(size<1>(x))::value;
+            constexpr int Parts = decltype(size<2>(p_src))::value;
+            constexpr int Width = Cols / Parts;
+            static_assert(Cols % Parts == 0);
+            float const scale = softmax.softmax_scale_log2;
+            float offsets[Rows], shifted[Rows], sums[Rows];
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                offsets[row] = softmax.row_max(row) == -INFINITY ? 0.f : softmax.row_max(row) * scale;
+                #pragma unroll
+                for (int col = 0; col < Cols; ++col) { x(row, col) = __fmaf_rn(x(row, col), scale, -offsets[row]); }
+            }
+            auto probabilities = [&](auto rare) {
+                float parts[Rows][Parts];
+                #pragma unroll
+                for (int k = 0; k < Parts; ++k) {
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        #pragma unroll
+                        for (int col = 0; col < Width; ++col) {
+                            float const z = x(row, k * Width + col);
+                            if constexpr (decltype(rare)::value) { p(row, k * Width + col) = exp2f(z - shifted[row]); }
+                            else { p(row, k * Width + col) = exp2f(z); }
+                        }
+                        parts[row][k] = hd128_reduce<Width>([&](int i) { return p(row, k * Width + i); }, SumOp<float>{});
+                    }
+                    Tensor src = p_src(_, _, k);
+                    Tensor dst = p_frag(_, _, k);
+                    convert_type_out(src, dst);
+                }
+                bool overflow = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    sums[row] = hd128_reduce<Parts>([&](int k) { return parts[row][k]; }, SumOp<float>{});
+                    overflow |= !(sums[row] <= 256.f) || softmax.row_max(row) == -INFINITY;
+                }
+                return overflow;
+            };
+            if (__builtin_expect(__ballot_sync(0xffffffff, probabilities(false_type{})) != 0, 0)) {
+                __ppu_sched_bound();
+                typename Softmax::TensorT scales;
+                MaxOp<float> max_op;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    float local = hd128_reduce<Cols>([&](int col) { return x(row, col); }, MaxOp<float>{});
+                    float max_x = Allreduce<4>::run(local, max_op);
+                    float const old_max = softmax.row_max(row);
+                    float const new_max = fmaxf(old_max, (max_x + offsets[row]) / scale);
+                    scales(row) = new_max > old_max ? exp2f((old_max - new_max) * scale) : 1.f;
+                    shifted[row] = new_max > old_max ? new_max * scale - offsets[row] : 0.f;
+                    softmax.row_max(row) = new_max;
+                    softmax.row_sum(row) *= scales(row);
+                }
+                softmax.rescale_o(output, scales);
+                probabilities(true_type{});
+            }
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) { softmax.row_sum(row) += sums[row]; }
+        };
+
+        // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
+        int const first = 8 + 2 * (team & 1);
+        auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
+        auto begin = [&](int phase) {
+            if (team >= 2 || phase > 0) { __ppu_barrier_sync(first + (team >= 2), 2 * NumMmaThreads, 0); }
+        };
+        auto end = [&](int phase) {
+            if (team < 2 || phase < n_tiles) { __ppu_barrier_arrive(first + (team < 2), 2 * NumMmaThreads, 0); }
+        };
+        int n = n_tiles - 1;
+        clear(output);
+        begin(0);
+        flash::cp_async_wait<1>();
+        sync();
+        qk();
+        sync();
+        if (n > 0) { load_k(n - 1); }
+        cute::cp_async_fence();
+        end(0);
+        flash::Mask<kBlockM, kBlockN, false, TiledMma> mask(
+            tid, sq, sk, params.window_size_left, params.window_size_right, 0,
+            params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        mask.template apply<true, Is_causal, false>(scores, m, n);
+        if constexpr (std::is_same_v<Element, cutlass::half_t>) {
+            softmax_fp16(cute::true_type{}, cute::true_type{});
+        } else {
+            softmax.template max_get_scale_skip<true, true>(scores);
+            softmax.template online_softmax<true, true>(scores);
+        }
+        convert_p();
+        if constexpr (FixedReference) {
+            static_assert(!Is_causal && kBlockN == 64 && std::is_same_v<Element, cutlass::half_t>);
+            static_assert(decltype(size(softmax.row_sum))::value == 4);
+            float const c = softmax.softmax_scale_log2;
+            bool valid = isfinite(c) && c > 0.f && hd128_use_fixed_reference(sk);
+            #pragma unroll
+            for (int r = 0; r < size(softmax.row_max); ++r) {
+                float const ref = softmax.row_max(r);
+                float const hi = ref + 7.96875f / c;
+                // Check the rounded boundary with the original rescale predicate.
+                // Any score that requires rescaling has exp2(score*c - ref*c) > 245.
+                valid &= isfinite(ref) && fabsf(ref * c) <= 12.f && isfinite(hi)
+                    && (ref - hi) * c >= -8.f && __fmaf_rn(hi, c, -(ref * c)) >= 7.9375f;
+            }
+            unsigned const reject = __ballot_sync(0xffffffff, !valid);
+            if (reject && (tid & 31) == 0) { atomicExch(recompute_tiles + tile, 1); }
+            __syncthreads();
+            if (reinterpret_cast<volatile int const*>(recompute_tiles)[tile]) {
+                flash::cp_async_wait<0>();
+                __syncthreads();
+                return false;
+            }
+            #pragma unroll
+            for (int g = 0; g < probability_groups; ++g) { probability_limits[g] = probability_sum(g) + 232.f; }
+        }
+
+        int const masked_tiles = !Is_causal ? n_tiles : BlockMN_t::get_n_block_min_causal_local_mask(
+            lengths, m, 0, params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (--n; n >= 0; --n) {
+            int const phase = n_tiles - 1 - n;
+            flash::cp_async_wait<1>();
+            begin(phase);
+            pv();
+            flash::cp_async_wait<0>();
+            sync();
+            load_v(n);
+            cute::cp_async_fence();
+            qk();
+            sync();
+            if (n > 0) { load_k(n - 1); }
+            cute::cp_async_fence();
+            end(phase);
+            if constexpr (Is_causal) {
+                if (n >= masked_tiles) {
+                    mask.template apply<true, true, false>(scores, m, n);
+                    if constexpr (std::is_same_v<Element, cutlass::half_t>) {
+                        softmax_fp16(cute::false_type{}, cute::true_type{});
+                    } else {
+                        auto scales = softmax.template max_get_scale<false, true>(scores);
+                        softmax.template online_softmax<false, true>(scores);
+                        softmax.rescale_o(output, scales);
+                    }
+                    convert_p();
+                    continue;
+                }
+            }
+            if constexpr (std::is_same_v<Element, cutlass::half_t>) {
+                softmax_fp16(cute::false_type{}, cute::false_type{});
+                convert_p();
+            } else {
+                lag_softmax();  // Writes the converted probabilities directly to p_frag.
+            }
+            if constexpr (FixedReference) {
+                if (CheckRowPairs || n % 2 == 0) {
+                    // The row sums are monotone. Below 2^20, rounding the group totals
+                    // cannot hide a contribution above 245 in a delta of at most 232.
+                    #pragma unroll
+                    for (int g = 0; g < probability_groups; ++g) {
+                        float const total = probability_sum(g);
+                        probability_limits[g] = total <= probability_limits[g] ? total + 232.f : -INFINITY;
+                    }
+                }
+            }
+        }
+        begin(n_tiles);
+        flash::cp_async_wait<1>();
+        sync();
+        pv();
+        end(n_tiles);
+        if constexpr (FixedReference) {
+            bool valid = true;
+            #pragma unroll
+            for (int g = 0; g < probability_groups; ++g) {
+                valid &= probability_limits[g] >= 0.f && probability_limits[g] <= 1048576.f;
+            }
+            unsigned const reject = __ballot_sync(0xffffffff, !valid);
+            if (reject && (tid & 31) == 0) { atomicExch(recompute_tiles + tile, 1); }
+        }
+        softmax.rescale_o(output, softmax.finalize());
+        return true;
+    }
+#endif
 
     template <typename SharedStorage>
     CUTLASS_DEVICE bool

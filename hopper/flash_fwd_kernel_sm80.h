@@ -20,7 +20,10 @@ namespace flash {
 
 using namespace cute;
 
-template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
+enum class HD128ForwardMode { Online, CheckReference, CheckRowPairs, Recompute };
+
+template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_, bool TeamPingPong = false,
+          HD128ForwardMode Mode = HD128ForwardMode::Online>
 class FlashAttnFwdSm80 {
 
 public:
@@ -68,8 +71,8 @@ public:
     using TileSchedulerParams = typename TileScheduler::Params;
 
     static constexpr uint32_t NumThreads = CUTE_STATIC_V(size(TiledMma{}));
-    static constexpr uint32_t MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
-    static constexpr uint32_t MinBlocksPerMultiprocessor = (Is_QSA && NumThreads <= 64) ? (256 / NumThreads) : (NumThreads == 128 ? 2 : 1);
+    static constexpr uint32_t MaxThreadsPerBlock = TeamPingPong ? 4 * NumThreads : NumThreads;
+    static constexpr uint32_t MinBlocksPerMultiprocessor = TeamPingPong ? 1 : (Is_QSA && NumThreads <= 64) ? (256 / NumThreads) : (NumThreads == 128 ? 2 : 1);
 
     // Kernel level shared memory storage
     // We overlap the shared memory for the mainloop and epilogue. However, we only want smem_o to overlap with smem_v + smem_k and not smem_q
@@ -105,7 +108,7 @@ public:
         };
     };
 
-    static constexpr int SharedStorageSize = sizeof(SharedStorage);
+    static constexpr int SharedStorageSize = (TeamPingPong ? 4 : 1) * sizeof(SharedStorage);
 
     // Device side arguments
     struct Arguments {
@@ -121,6 +124,7 @@ public:
         EpilogueParams epilogue{};
         cutlass::KernelHardwareInfo hw_info{};
         TileSchedulerParams scheduler{};
+        int* recompute_tiles = nullptr;
     };
 
     //
@@ -155,12 +159,15 @@ public:
     // Computes the kernel launch grid shape based on runtime parameters
     static dim3
     get_grid_shape(Params const& params) {
-        return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * MinBlocksPerMultiprocessor);
+        dim3 grid = TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * MinBlocksPerMultiprocessor);
+        if constexpr (TeamPingPong) { grid.y /= 4; }
+        return grid;
     }
 
 #ifdef USE_PPU
     static dim3
     get_grid_shape(Params const& params, int blocks_per_sm) {
+        if constexpr (TeamPingPong) { return get_grid_shape(params); }
         return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * (blocks_per_sm <= 1 ? MinBlocksPerMultiprocessor : blocks_per_sm));
     }
 #endif
@@ -176,10 +183,40 @@ public:
 
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
 
-        SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
-
         CollectiveMainloop mainloop;
         CollectiveEpilogue epilogue;
+#if defined(USE_PPU) && USE_AIU
+        if constexpr (TeamPingPong) {
+            static_assert(!Is_local && !PagedKV && !Split && !PackGQA);
+            constexpr bool fixed_reference = Mode == HD128ForwardMode::CheckReference || Mode == HD128ForwardMode::CheckRowPairs;
+            int const tile = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+            if constexpr (Mode == HD128ForwardMode::Recompute) {
+                if (!params.recompute_tiles[tile]) { return; }
+            }
+            int const team = __ppu_read_firstlane(threadIdx.x / NumThreads);
+            int const tid = threadIdx.x % NumThreads;
+            int const head = 4 * blockIdx.y + team;
+            int const m = Is_causal ? params.scheduler.num_blocks - 1 - int(blockIdx.x) : int(blockIdx.x);
+            auto& storage = reinterpret_cast<SharedStorage*>(smem_buf)[team];
+            Tensor output = partition_fragment_C(TiledMma{}, select<0, 1>(TileShape_MNK_PV{}));
+            flash::Softmax<4, 0> softmax(params.mainloop.softmax_scale_log2);
+            auto const& p = params.mainloop;
+            SeqlenInfo_t lengths{int(blockIdx.z), get<0>(p.shape_Q), get<0>(p.shape_K), 0,
+                           p.cu_seqlens_q, p.cu_seqlens_k, nullptr, p.seqused_q, p.seqused_k, nullptr, nullptr};
+            if (m * kBlockM >= lengths.seqlen_q) { return; }
+            cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m, head, blockIdx.z, 0};
+            if (mainloop.template mma_hd128_team<fixed_reference, Mode == HD128ForwardMode::CheckRowPairs>(
+                    p, output, softmax, tid, lengths, coord, storage, team, params.recompute_tiles, tile)) {
+                epilogue.template store<false, true>(params.epilogue, output, softmax.row_sum, storage,
+                                                      TiledMma{}, tid, coord, TiledMma{}, 4 + team);
+            } else {
+                epilogue.store_zero(params.epilogue, tid, coord);
+            }
+            return;
+        } else
+#endif
+        {
+        SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
 
         TileScheduler scheduler(reinterpret_cast<typename TileScheduler::SharedStorage*>(&shared_storage.smem_scheduler));
         // Initialize matmul objects.
@@ -299,6 +336,7 @@ public:
                 // Write 0 to gO and -inf to gLSE.
                 epilogue.store_zero(params.epilogue, threadIdx.x, block_coord);
             }
+        }
         }
 
     }

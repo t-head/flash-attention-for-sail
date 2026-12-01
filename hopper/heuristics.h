@@ -7,6 +7,23 @@
 
 #include <vector>
 
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+#include <cmath>
+#include "flash.h"
+
+inline bool should_use_hd128_team(Flash_fwd_params const& p, bool varlen) {
+    // When Q is longer than K, fully masked query tiles reduce the useful causal work.
+    int const min_seqlen_k = !p.is_causal ? 1536 : varlen ? 3072
+        : (p.is_bf16 && p.seqlen_q <= p.seqlen_k ? 768 : 3840);
+    int64_t const ctas = ((int64_t(p.seqlen_q) + 127) / 128) * (p.h / 4) * p.b;
+    return p.d == 128 && p.dv == 128 && p.h % 4 == 0 && p.seqlen_k >= min_seqlen_k
+        && ctas * 100 >= 134LL * p.num_sm && p.scale_softmax > 0.f && std::isfinite(p.scale_softmax)
+        && !p.kv_batch_idx && !p.s_aux_ptr && !p.qv_ptr && !p.rotary_cos_ptr && !p.rotary_sin_ptr
+        && !p.attention_chunk && !p.leftpad_k;
+}
+
+#endif
+
 #ifdef USE_PPU
 inline bool should_pack_gqa(bool varlen_q, int seqlen_q, int num_qhead, int num_khead, int blockM_nopack, int blockM_pack, int num_SMs) {
     // If varlen, we don't actually know seqlen_q but only max_seqlen_q.

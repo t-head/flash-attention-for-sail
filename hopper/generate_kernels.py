@@ -122,6 +122,15 @@ void run_mha_bwd_<86, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, 
 #endif
 """
 
+KERNEL_IMPL_TEMPLATE_HD128_SM89 = """#include "flash_{DIRECTION}_launch_template.h"
+
+#if {GUARD}
+template void {BF16}(Flash_{DIRECTION}_params &params, hggcStream_t stream);
+#ifndef FLASHATTENTION_DISABLE_FP16
+template void {FP16}(Flash_{DIRECTION}_params &params, hggcStream_t stream);
+#endif
+#endif
+"""
 
 
 @dataclass
@@ -235,12 +244,12 @@ def batch_softcap(kernels_all) -> List[KERNEL_BATCH]:
             yield KERNEL_BATCH(template, filename)
 
 
-def write_kernel(kernel: Kernel, autogen_dir: Path) -> None:
+def write_kernel(kernel: Kernel, autogen_dir: Path, *, copyright_notice: str = "") -> None:
     prelude = """// Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
 // Splitting the different template instantiations to different files to speed up compilation.
 // This file is auto-generated. See "generate_kernels.py"\n
 """
-    (autogen_dir / kernel.filename).write_text(prelude + kernel.template)
+    (autogen_dir / kernel.filename).write_text(copyright_notice + prelude + kernel.template)
 
 
 def main(output_dir: Optional[str]) -> None:
@@ -253,6 +262,21 @@ def main(output_dir: Optional[str]) -> None:
         write_kernel(kernel, output_dir)
     for kernel in batch_softcap(kernels_all):
         write_kernel(kernel, output_dir)
+    for direction, variant, launcher in (
+        ("fwd", "team", "run_mha_fwd_hdim128_team_sm89<{dtype}>"),
+        ("bwd", "dense", "run_mha_bwd_hdim128_dense_sm89<{dtype}>"),
+        ("bwd", "causal_varlen", "run_mha_bwd_hdim128_tuned_sm89<{dtype}, true, true>"),
+    ):
+        guard = "defined(USE_PPU)"
+        if direction == "fwd":
+            guard += " && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)"
+        template = KERNEL_IMPL_TEMPLATE_HD128_SM89.format(
+            DIRECTION=direction, GUARD=guard, BF16=launcher.format(dtype="cutlass::bfloat16_t"),
+            FP16=launcher.format(dtype="cutlass::half_t"),
+        )
+        kernel = KERNEL_BATCH(template, f"flash_{direction}_hdim128_{variant}_sm80.cu")
+        write_kernel(kernel, output_dir,
+                     copyright_notice="// Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.\n")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
 #endif // FA3_HLLM_BUILD
 
 #include <cmath>
+#include <ATen/EmptyTensor.h>
 
 #include <torch/nn/functional/padding.h>
 #include <ATen/cuda/CUDAContextLight.h>
@@ -332,6 +333,8 @@ void set_params_dgrad(Flash_bwd_params &params,
     if (cu_seqlens_q_d == nullptr) {
         params.do_batch_stride = dout.stride(0);
         params.dq_batch_stride = dq.stride(0);
+    }
+    if (cu_seqlens_k_d == nullptr) {
         params.dk_batch_stride = dk.stride(0);
         params.dv_batch_stride = dv.stride(0);
     }
@@ -643,6 +646,15 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
          (!params.is_varlen_q && params.b * params.h * ((params.seqlen_q + 127) / 128) / params.num_sm >= 8 && ((params.d_rounded <= 128 && params.seqlen_q > (params.is_causal ? 704 : 64)) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && params.seqlen_q > 704)))) /*kBlockM128*/,
         params.use_kblockm_16, params.use_kblockn_16, false /*PagedKVAiu*/, params.is_qsa);
     int const kBlockM_wo_PackGQA = std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
+#if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+    // Long cross-attention can fill the machine with unpacked four-head CTAs.
+    if (params.arch == 89 && !params.is_e4m3 && !varlen && !params.is_causal
+        && !params.page_table && !params.knew_ptr && params.softcap == 0.f
+        && params.seqlen_k > params.seqlen_q && kBlockM_wo_PackGQA == 128
+        && should_use_hd128_team(params, varlen)) {
+        return false;
+    }
+#endif
     auto kBlockMN_kernel_args_sm8x_w_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
         params.page_table, varlen, false /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/,
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
@@ -1050,6 +1062,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         , bool qsa_allow_aiu = false
         , bool deterministic = false
         ) {
+    CHECK_DEVICE(q);
+    // Select Q's device before reading its properties and launching the kernel.
+    at::cuda::CUDAGuard device_guard{q.device()};
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     bool is_sm89 = (dprops->major == 8) && (dprops->minor == 9);
@@ -1067,7 +1082,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
     TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
 
-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(k); CHECK_DEVICE(v);
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -1306,6 +1321,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 
     auto opts = q.options();
     auto out_type = q_type == at::ScalarType::Float8_e4m3fn ? at::ScalarType::BFloat16 : q_type;
+    bool const hd128_sm89 = is_sm89 && !is_fp8 && head_size == 128 && head_size_v == 128;
     at::Tensor out;
     if (out_.has_value()) {
         out = out_.value();
@@ -1316,6 +1332,23 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_v);
         } else {
             CHECK_SHAPE(out, total_q, num_heads, head_size_v);
+        }
+        if (hd128_sm89) {
+            // Check byte ranges: DLPack views may overlap without sharing an ATen Storage.
+            auto byte_range = [](const at::Tensor& tensor) {
+                auto begin = reinterpret_cast<std::uintptr_t>(tensor.const_data_ptr());
+                auto size = at::detail::computeStorageNbytes(tensor.sizes(), tensor.strides(), tensor.element_size());
+                return std::make_pair(begin, begin + size);
+            };
+            const auto output_range = byte_range(out);
+            auto overlaps_output = [&](const at::Tensor& input) {
+                auto [begin, end] = byte_range(input);
+                return begin < output_range.second && output_range.first < end;
+            };
+            // Other tiles or the FP16 correction pass may still need the original inputs.
+            if (overlaps_output(q) || overlaps_output(k) || overlaps_output(v)) {
+                out = seqused_q_.has_value() ? out.clone() : at::empty_like(out);
+            }
         }
     } else {
         out = !is_varlen_q
@@ -1328,10 +1361,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     int const head_size_v_rounded = head_size_v == head_size ? head_size_rounded : round_up_headdimv(head_size_v);
     int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
     int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
-
-    // Otherwise the kernel will be launched from device 0
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
 
     at::Tensor softmax_lse;
 #ifndef FA3_HLLM_BUILD
@@ -1354,7 +1383,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 #endif // FA3_HLLM_BUILD
 
-    if (deterministic_qsa && seqused_q_.has_value()) {
+    if ((deterministic_qsa || hd128_sm89) && seqused_q_.has_value()) {
         // The kernel skips padded query rows. Preserve a caller-provided output;
         // define those rows when we allocated the result ourselves.
         if (!out_.has_value()) { out.zero_(); }
@@ -1513,6 +1542,25 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef USE_PPU
     params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
 #endif
+    if (kv_batch_idx_.has_value()) {
+        auto kv_batch_idx = kv_batch_idx_.value();
+        CHECK_DEVICE(kv_batch_idx); CHECK_CONTIGUOUS(kv_batch_idx);
+        TORCH_CHECK(kv_batch_idx.scalar_type() == torch::kInt32, "kv_batch_idx must have dtype int32");
+        params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
+    }
+
+    if (s_aux_.has_value()) {
+        auto s_aux = s_aux_.value();
+        TORCH_CHECK(s_aux.scalar_type() == at::ScalarType::BFloat16,
+            "We only support bf16 dtype for S extra.");
+        CHECK_DEVICE(s_aux);
+        CHECK_SHAPE(s_aux, num_heads);
+        CHECK_CONTIGUOUS(s_aux);
+        params.s_aux_ptr = s_aux.data_ptr();
+    } else {
+        params.s_aux_ptr = nullptr;
+    }
+
     // Always enable PackGQA for Split, and get_pack_gqa requires params.num_splits to decide
     params.pack_gqa = pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params);
 #ifdef USE_PPU
@@ -1729,13 +1777,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 #endif // FA3_HLLM_BUILD
 
-    if (kv_batch_idx_.has_value()) {
-        auto kv_batch_idx = kv_batch_idx_.value();
-        CHECK_DEVICE(kv_batch_idx); CHECK_CONTIGUOUS(kv_batch_idx);
-        TORCH_CHECK(kv_batch_idx.scalar_type() == torch::kInt32, "kv_batch_idx must have dtype int32");
-        params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
-    }
-
     at::Tensor out_accum, softmax_lse_accum;
     auto outaccum_type = at::ScalarType::Float;
     if (params.num_splits > 1) {
@@ -1820,18 +1861,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else {
             params.v_descale_ptr = nullptr;
         }
-    }
-
-    if(s_aux_.has_value()) {
-        auto s_aux = s_aux_.value();
-        TORCH_CHECK(s_aux.scalar_type() == at::ScalarType::BFloat16,
-            "We only support bf16 dtype for S extra.");
-        CHECK_DEVICE(s_aux);
-        CHECK_SHAPE(s_aux, num_heads);
-        CHECK_CONTIGUOUS(s_aux);
-        params.s_aux_ptr = s_aux.data_ptr();
-    } else {
-        params.s_aux_ptr = nullptr;
     }
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL
@@ -1919,6 +1948,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif // FA3_HLLM_BUILD
 #endif
     // return {out, softmax_lse};
+    if (out_.has_value() && !out.is_same(*out_)) { out = out_->copy_(out); }
     return {out, softmax_lse, out_accum, softmax_lse_accum};
 }
 
@@ -2018,6 +2048,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         TORCH_CHECK(false, "This flash attention build does not support backward.");
     #endif
 
+    CHECK_DEVICE(q);
+    // Select Q's device before reading its properties and launching the kernel.
+    at::cuda::CUDAGuard device_guard{q.device()};
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
@@ -2030,7 +2063,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     TORCH_CHECK(out.dtype() == q_type, "query and out must have the same dtype");
     TORCH_CHECK(dout.dtype() == q_type, "query and dout must have the same dtype");
 
-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(k); CHECK_DEVICE(v);
     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -2089,7 +2122,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // If we don't have is_causal here matching params.is_causal, we might get the wrong kBlockM (and cause IMA).
     is_causal = window_size_left < 0 && window_size_right == 0;
 
-    int const arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
+    int const arch = dprops->major * 10 + dprops->minor;
     int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
     int const head_size_v_rounded = head_size_rounded;
 #ifdef USE_PPU
@@ -2105,7 +2138,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
     //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
-    //      128       64,  96            64, 128   (FP16, softcap or varlen MHA: 48, 128)
+    //      128       64,  96            64, 128   (softcap or deterministic varlen MHA: 48, 128 on SM89)
     //      192       64,  64           128, 128
     //      256       64,  64            64, 128
     // The Arch >= 89 hdim128 / hdim256 tiles (kBlockN == 128) turn on the CVT + swizzled smem load
@@ -2116,11 +2149,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     bool const is_arch80 = arch == 80;
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
     bool const hdim64_softcap = softcap > 0.0;
-    bool const use_hdim128_48_rows = use_cvt_tiles
-        && (q_type != torch::kBFloat16 || softcap > 0.0 || (is_varlen && num_heads == num_heads_k));
+    bool const is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
+    int const hd128_block_m = !use_cvt_tiles ? 64 : arch == 89
+        ? tile_size_bwd_sm89_hdim128_m(softcap > 0.0, deterministic, is_varlen && num_heads == num_heads_k) : 48;
     int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
         : (head_size_rounded <= 96 ? 64
-           : (head_size_rounded <= 128 ? (use_hdim128_48_rows ? 48 : 64)
+           : (head_size_rounded <= 128 ? hd128_block_m
               : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
     int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128
@@ -2231,10 +2265,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         dv = torch::empty_like(v);
     }
 
-    // Otherwise the kernel will be launched from device 0
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
-
     auto opts = q.options();
     // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
     // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
@@ -2245,7 +2275,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 128 || head_size_rounded == 256);
+    bool const bounded_hd128 = head_size_rounded == 128 && !is_local && !deterministic && softcap <= 0.0;
+    bool const enable_bwd_seqlen_padding = arch == 89 && use_cvt_tiles && !bounded_hd128
+        && (head_size_rounded == 128 || head_size_rounded == 256);
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2291,6 +2323,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         }
     }
 #endif
+    // The kernels only write the used prefixes.
+    if (seqused_q_.has_value()) { dq.zero_(); }
+    if (seqused_k_.has_value()) {
+        dk.zero_();
+        dv.zero_();
+    }
+
     // Need softmax_d to have total_q_padded_rounded since we want its address to be aligned by 16/8 bytes for TMA / LDG.64
     at::Tensor softmax_d, softmax_lse_log2;
     if (!is_varlen) {

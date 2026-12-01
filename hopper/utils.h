@@ -51,6 +51,43 @@ struct MMA_Traits<PPU0015_16x16x32_F32E4M3E4M3F32_TN_EpiPerm>
   using CLayout = Layout<Shape <Shape < _4,_8>,Shape < _2,_2,_2>>,
                          Stride<Stride<_64,_1>,Stride<_16,_8,_32>>>;
 };
+
+#if USE_AIU
+// Rebase each partition once per warp so the fragment loads use static offsets.
+struct HD128TsmBase {
+    int address;
+    void* smem;
+    CUTE_HOST_DEVICE void* get() const { return smem; }
+};
+
+// TSM loads use 16-byte addresses and offsets in 16-bit elements.
+CUTE_HOST_DEVICE int tsm_load_address(void const* base, int offset) {
+    return reinterpret_cast<uintptr_t>(static_cast<uint16_t const*>(base) + offset) >> 4;
+}
+
+CUTE_HOST_DEVICE int tsm_load_address(int base, int offset) {
+    return base + (offset >> 3);
+}
+
+template<class Op, bool Opaque, class Tensor, int... I>
+CUTE_HOST_DEVICE auto hd128_rebase_tsm(Tensor const& src, seq<I...>) {
+    auto const& it = src.data();
+    using Coord = std::decay_t<decltype(it.coord_)>;
+    auto runtime = [](auto x) { return is_static<decltype(x)>::value ? 0 : int(x); };
+    auto clear_runtime = [](auto&& x) { if constexpr (!is_static<std::decay_t<decltype(x)>>::value) { x = 0; } };
+    int address = (reinterpret_cast<uintptr_t>(it.ptr_.get()) >> 4) + (Op::offset(runtime(get<I>(it.coord_))...) >> 3);
+    if constexpr (Opaque) { asm volatile("" : "+r"(address)); }
+    Coord coord = it.coord_;
+    (clear_runtime(get<I>(coord)), ...);
+    return make_tensor(PtrArithmeticTupleMixIterator<Coord, HD128TsmBase>(coord, HD128TsmBase{address, it.ptr_.get()}), src.layout());
+}
+
+template<class Op, bool Opaque = true, class Tensor>
+CUTE_HOST_DEVICE auto hd128_rebase_tsm(Tensor const& src) {
+    return hd128_rebase_tsm<Op, Opaque>(src, tuple_seq<std::decay_t<decltype(src.data().coord_)>>{});
+}
+#endif
+
 } // namespace cute
 #endif
 
@@ -434,7 +471,7 @@ CUTLASS_DEVICE void gemm(TiledMma& tiled_mma, Tensor0 const& tCrA, Tensor1 const
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
-         int PrefetchB=1, int PrefetchK=0,
+         int PrefetchB=1, int PrefetchK=0, bool BoundK=false, bool BPreloaded=false,
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
          typename TiledMma, typename TiledCopyA, typename TiledCopyB,
@@ -448,7 +485,8 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
     static_assert(PrefetchB == 1 || (A_in_regs && !B_in_regs && !SwapAB));
 #endif
     if constexpr (SwapAB) {
-        gemm_sm80<B_in_regs, A_in_regs, false, PrefetchB, PrefetchK>(acc, tCrB, tCrA, tCsB, tCsA, tiled_mma, smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
+        static_assert(!BPreloaded);
+        gemm_sm80<B_in_regs, A_in_regs, false, PrefetchB, PrefetchK, BoundK>(acc, tCrB, tCrA, tCsB, tCsA, tiled_mma, smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
     } else {
         CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(acc));                     // MMA_M
         CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(acc));                     // MMA_N
@@ -498,7 +536,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
         #pragma unroll
         for (int i = 0; i < cute::min(Depth, int(size<2>(tCrA))); ++i) {
             if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i), tCrA_copy_view(_, _, i)); }
-            if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i)); }
+            if (!B_in_regs && (!BPreloaded || i != 0)) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i)); }
         }
         #pragma unroll
         for (int i = 0; i < size<2>(tCrA); ++i) {
@@ -511,6 +549,9 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
                 else if (i == 0) { fn(); }
             }
             cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (BoundK) { __ppu_sched_bound(); }
+#endif
         }
         }
     }
