@@ -19,6 +19,9 @@
 
 #include "static_switch.h"
 #include "flash.h"
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+#include "heuristics.h"
+#endif
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
 #ifdef USE_PPU
@@ -123,6 +126,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           bool PackGQA, bool Split, bool V_colmajor, bool kBlockM128, bool kBlockM16, bool kBlockN16, bool Is_QSA=false
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
+          , bool TeamPingPong = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
@@ -245,14 +249,14 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #ifdef USE_PPU
-    static constexpr bool UsePersistentScheduler = Is_QSA || Varlen || (!Varlen && Is_causal);
+    static constexpr bool UsePersistentScheduler = !TeamPingPong && (Is_QSA || Varlen || Is_causal);
     using Scheduler = std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
         flash::QsaSingleTileScheduler<Varlen, Split,
             QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
         std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>;
     using AttnKernel = std::conditional_t<
         Arch >= 89,
-        flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
+        flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,
         flash::enable_sm80<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
 #else
@@ -469,6 +473,33 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                 });
             }
             return;
+        }
+    }
+#endif
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+    if constexpr (Arch == 89 && kHeadDim == 128 && kHeadDimV == 128
+                  && !Is_QSA && !Split && !Has_softcap && !PackGQA
+                  && (cute::is_same_v<T, cutlass::bfloat16_t> || cute::is_same_v<T, cutlass::half_t>)) {
+        if constexpr (PagedKVNonTMA) {
+#if !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
+    && !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
+            if (should_use_hd128_paged_team(params)) {
+                run_flash_fwd<89, 128, 128, 1, T, T, true /*Is_causal*/, false /*Is_local*/, false, true /*Varlen*/,
+                    true /*PagedKV*/, true /*PagedKVAiu*/, 16 /*kBlockNPagedPerAiuLoad*/,
+                    false, false, false /*PackGQA*/, false /*Split*/, false, true /*kBlockM128*/,
+                    false, false, false, flash::QsaConfig, false, true /*TeamPingPong*/>(params, stream);
+                return;
+            }
+#endif
+        } else {
+            if (should_use_hd128_team(params)) {
+                CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
+                    run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, true /*Varlen*/,
+                        false, false, 1, false, false, false, false, false, true /*kBlockM128*/,
+                        false, false, false, flash::QsaConfig, false, true /*TeamPingPong*/>(params, stream);
+                });
+                return;
+            }
         }
     }
 #endif
