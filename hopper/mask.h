@@ -42,7 +42,7 @@ struct Mask {
     };
 
     template <bool Seqlenk_mask=false, bool Causal_mask=false, bool Local_mask=false,
-        typename Engine, typename Layout>
+        bool Has_chunk=true, typename Engine, typename Layout>
     CUTLASS_DEVICE
     void apply(Tensor<Engine, Layout> &tSrS, const int m_block, const int n_block) const {
         static_assert(!(Causal_mask && Local_mask), "Cannot be both causal and local");
@@ -113,15 +113,21 @@ struct Mask {
                             ? row_idx + local_row_offset_right
                             : __viaddmin_s32(row_idx, local_row_offset_right, seqlenk_col_limit);
                         int col_limit_left = row_idx + local_row_offset_left;
-                        if (attention_chunk_divmod.divisor > 0) {
-                            int col_limit_left_chunk = flash::round_down(attention_chunk_divmod, row_idx + seqlen_k - seqlen_q) - n_block * kBlockN - thread_col_offset;
-                            col_limit_left = std::max(col_limit_left, col_limit_left_chunk);
-                            col_limit_right = std::min(col_limit_right, col_limit_left_chunk + attention_chunk_divmod.divisor);
+                        if constexpr (Has_chunk) {
+                            if (attention_chunk_divmod.divisor > 0) {
+                                int col_limit_left_chunk = flash::round_down(attention_chunk_divmod, row_idx + seqlen_k - seqlen_q) - n_block * kBlockN - thread_col_offset;
+                                col_limit_left = std::max(col_limit_left, col_limit_left_chunk);
+                                col_limit_right = std::min(col_limit_right, col_limit_left_chunk + attention_chunk_divmod.divisor);
+                            }
                         }
                         #pragma unroll
                         for (int n = 0; n < size<1>(tSrS_rowcol); ++n) {
                             int const col_idx = int(get<Col>(t0ScS_rowcol(m, n)));
-                            if (col_idx >= col_limit_right || (col_idx < col_limit_left && col_idx >= col_limit_sink)) { tSrS_rowcol(m, n) = -INFINITY; }
+                            if constexpr (Has_chunk) {
+                                if (col_idx >= col_limit_right || (col_idx < col_limit_left && col_idx >= col_limit_sink)) { tSrS_rowcol(m, n) = -INFINITY; }
+                            } else {
+                                if (col_idx >= col_limit_right || col_idx < col_limit_left) { tSrS_rowcol(m, n) = -INFINITY; }
+                            }
                         }
                     }
                 }

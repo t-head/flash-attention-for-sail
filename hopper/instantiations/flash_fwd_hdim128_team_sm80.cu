@@ -7,7 +7,13 @@
 
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
 template void run_mha_fwd_hdim128_team_sm89<cutlass::bfloat16_t>(Flash_fwd_params &params, hggcStream_t stream);
+#if !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+template void run_mha_fwd_hdim128_paged_team_sm89<cutlass::bfloat16_t>(Flash_fwd_params &params, hggcStream_t stream);
+#endif
 #ifndef FLASHATTENTION_DISABLE_FP16
 template void run_mha_fwd_hdim128_team_sm89<cutlass::half_t>(Flash_fwd_params &params, hggcStream_t stream);
+#if !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+template void run_mha_fwd_hdim128_paged_team_sm89<cutlass::half_t>(Flash_fwd_params &params, hggcStream_t stream);
+#endif
 #endif
 #endif

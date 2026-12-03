@@ -334,11 +334,11 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 }
 
 #ifdef USE_PPU
-template<typename T, bool Is_causal, bool Varlen>
+template<typename T, bool Is_causal, bool Is_local, bool Varlen>
 void run_mha_bwd_hdim128_tuned_sm89(Flash_bwd_params &params, hggcStream_t stream) {
     BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
         auto launch = [&](auto check_tail) {
-            run_flash_bwd<89, 128, 64, 128, T, Is_causal, false /*Is_local*/, false /*Has_softcap*/,
+            run_flash_bwd<89, 128, 64, 128, T, Is_causal, Is_local, false /*Has_softcap*/,
                 Varlen, false /*Deterministic*/, GQA, 1, 2, false, false, false, 2, 2, 2, 2, false,
                 true /*TunedSchedule*/, decltype(check_tail)::value>(params, stream);
         };
@@ -352,16 +352,24 @@ void run_mha_bwd_hdim128_tuned_sm89(Flash_bwd_params &params, hggcStream_t strea
     });
 }
 
-extern template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, true, true>(Flash_bwd_params&, hggcStream_t);
+#ifndef FLASHATTENTION_DISABLE_VARLEN
+extern template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, true, false, true>(Flash_bwd_params&, hggcStream_t);
+#ifndef FLASHATTENTION_DISABLE_LOCAL
+extern template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, false, true, true>(Flash_bwd_params&, hggcStream_t);
+#endif
 #ifndef FLASHATTENTION_DISABLE_FP16
-extern template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, true, true>(Flash_bwd_params&, hggcStream_t);
+extern template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, true, false, true>(Flash_bwd_params&, hggcStream_t);
+#ifndef FLASHATTENTION_DISABLE_LOCAL
+extern template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, false, true, true>(Flash_bwd_params&, hggcStream_t);
+#endif
+#endif
 #endif
 
 template<typename T>
 void run_mha_bwd_hdim128_dense_sm89(Flash_bwd_params &params, hggcStream_t stream) {
     VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
-        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-            run_mha_bwd_hdim128_tuned_sm89<T, Is_causal, Varlen>(params, stream);
+        CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
+            run_mha_bwd_hdim128_tuned_sm89<T, Is_causal, Is_local, Varlen>(params, stream);
         });
     });
 }
@@ -463,9 +471,7 @@ void run_mha_bwd_hdim128(Flash_bwd_params &params, hggcStream_t stream) {
             // computes kBlockM / kBlockN.
             if (params.d == 128 && params.dv == 128) {
                 if constexpr (Arch == 89 && !Has_softcap) {
-                    if constexpr (!Is_local) {
-                        if (!params.deterministic) { return run_mha_bwd_hdim128_dense_sm89<T>(params, stream); }
-                    }
+                    if (!params.deterministic) { return run_mha_bwd_hdim128_dense_sm89<T>(params, stream); }
                     bool const varlen_mha = params.h == params.h_k
                         && (params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k);
                     if (tile_size_bwd_sm89_hdim128_m(Has_softcap, params.deterministic, varlen_mha) == 64) {

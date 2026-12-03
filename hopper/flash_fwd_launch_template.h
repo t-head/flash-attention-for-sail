@@ -6,11 +6,6 @@
 #pragma once
 
 #include <algorithm>
-#include <limits>
-
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_FP16)
-#include <ATen/ops/zeros.h>
-#endif
 
 #include "cute/tensor.hpp"
 
@@ -132,12 +127,12 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
           , bool TeamPingPong = false
-          , flash::HD128ForwardMode Mode = flash::HD128ForwardMode::Online
+          , bool OddHead = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
 #endif
-void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream, int* recompute_tiles = nullptr) {
+void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
     static_assert(!QsaConfig::M || (Is_QSA && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
@@ -262,7 +257,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream, int* recompute
         std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>;
     using AttnKernel = std::conditional_t<
         Arch >= 89,
-        flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong, Mode>>,
+        flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong, OddHead>>,
         flash::enable_sm80<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
 #else
@@ -392,9 +387,6 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream, int* recompute
         mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
     });
 
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-    if constexpr (Mode != flash::HD128ForwardMode::Online) { kernel_params.recompute_tiles = recompute_tiles; }
-#endif
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
     dim3 block_dims = AttnKernel::get_block_shape();
     int smem_size = AttnKernel::SharedStorageSize;
@@ -445,35 +437,38 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream, int* recompute
 template<typename T>
 void run_mha_fwd_hdim128_team_sm89(Flash_fwd_params &params, hggcStream_t stream) {
     VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
-        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-            using Mode = flash::HD128ForwardMode;
-            auto launch = [&](auto mode, int* recompute_tiles = nullptr) {
-                run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, false, false, Varlen,
+        CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
+            auto launch = [&](auto odd_head) {
+                run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, Varlen,
                     false, false, 1, false, false, false, false, false, true, false, false,
-                    false, flash::QsaConfig, false, true /*TeamPingPong*/, decltype(mode)::value>(params, stream, recompute_tiles);
+                    false, flash::QsaConfig, false, true /*TeamPingPong*/, decltype(odd_head)::value>(params, stream);
             };
-#ifndef FLASHATTENTION_DISABLE_FP16
-            if constexpr (std::is_same_v<T, cutlass::half_t> && !Is_causal) {
-                int64_t const tiles_per_batch = ((int64_t(params.seqlen_q) + 127) / 128) * (params.h / 4);
-                if (!params.seqused_q && !params.seqused_k && params.seqlen_q >= 1024 && params.seqlen_k >= 4096
-                    && flash::hd128_use_fixed_reference(params.seqlen_k)
-                    && tiles_per_batch <= std::numeric_limits<int>::max() / params.b) {
-                    // Both launches use the current stream and share one flag per CTA.
-                    auto flags = at::zeros({tiles_per_batch * params.b}, at::TensorOptions().device(at::kCUDA).dtype(at::kInt));
-                    auto* tiles = flags.data_ptr<int>();
-                    if (params.seqlen_k > params.seqlen_q) { launch(std::integral_constant<Mode, Mode::CheckRowPairs>{}, tiles); }
-                    else { launch(std::integral_constant<Mode, Mode::CheckReference>{}, tiles); }
-                    return launch(std::integral_constant<Mode, Mode::Recompute>{}, tiles);
-                }
-            }
-#endif
-            launch(std::integral_constant<Mode, Mode::Online>{});
+            if (params.h % 2 != 0) { launch(cute::true_type{}); }
+            else { launch(cute::false_type{}); }
         });
     });
 }
 extern template void run_mha_fwd_hdim128_team_sm89<cutlass::bfloat16_t>(Flash_fwd_params&, hggcStream_t);
 #ifndef FLASHATTENTION_DISABLE_FP16
 extern template void run_mha_fwd_hdim128_team_sm89<cutlass::half_t>(Flash_fwd_params&, hggcStream_t);
+#endif
+#if !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+template<typename T>
+void run_mha_fwd_hdim128_paged_team_sm89(Flash_fwd_params &params, hggcStream_t stream) {
+    CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
+        if constexpr (Is_causal || Is_local) {
+            run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, true /*Varlen*/,
+                true /*PagedKV*/, true /*PagedKVAiu*/, 16 /*kBlockNPagedPerAiuLoad*/,
+                false, false, false /*PackGQA*/, false /*Split*/, false, true /*kBlockM128*/,
+                false, false, false, flash::QsaConfig, false, true /*TeamPingPong*/,
+                false /*OddHead*/>(params, stream);
+        }
+    });
+}
+extern template void run_mha_fwd_hdim128_paged_team_sm89<cutlass::bfloat16_t>(Flash_fwd_params&, hggcStream_t);
+#ifndef FLASHATTENTION_DISABLE_FP16
+extern template void run_mha_fwd_hdim128_paged_team_sm89<cutlass::half_t>(Flash_fwd_params&, hggcStream_t);
+#endif
 #endif
 #endif
 
@@ -560,6 +555,17 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                             KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
 #if USE_AIU
                                 if constexpr (PagedKVNonTMA) {
+#if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+                                    if constexpr (Arch == 89 && kHeadDim == 128 && kHeadDimV == 128 && !kBlockM16
+                                                  && !Has_softcap && !PackGQA && !Split && !AppendKV && !HasQv
+                                                  && !V_colmajor && !Is_QSA && Varlen
+                                                  && (std::is_same_v<T, cutlass::bfloat16_t> || std::is_same_v<T, cutlass::half_t>)) {
+                                        if (should_use_hd128_paged_team(params)) {
+                                            run_mha_fwd_hdim128_paged_team_sm89<T>(params, stream);
+                                            return;
+                                        }
+                                    }
+#endif
                                     // The AIU bulk load reads one table entry per 16-column group and
                                     // fetches the 16 pool-contiguous tokens from it, which is exact for
                                     // dense per-page tables and for a QSA list the caller certified as
@@ -575,8 +581,8 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                                     });
                                 } else {
 #if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-                                    if constexpr (Arch == 89 && kHeadDim == 128 && kHeadDimV == 128 && kBlockM128 && !kBlockM16
-                                                  && !Is_local && !Has_softcap && !PackGQA
+                                    if constexpr (Arch == 89 && kHeadDim == 128 && kHeadDimV == 128 && !kBlockM16
+                                                  && !Has_softcap && !PackGQA
                                                   && !Split && !AppendKV && !HasQv && !V_colmajor && !Is_QSA
                                                   && (std::is_same_v<T, cutlass::bfloat16_t> || std::is_same_v<T, cutlass::half_t>)) {
                                         if (should_use_hd128_team(params, Varlen)) {

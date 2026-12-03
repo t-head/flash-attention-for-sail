@@ -615,7 +615,7 @@ CUTLASS_DEVICE void gemm_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tensor2 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<int Prefetch=0, typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
          typename TiledMma, typename TiledCopy, typename ThrCopy>
 CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsB,
                                  TiledMma tiled_mma, TiledCopy smem_tiled_copy_B,
@@ -628,34 +628,11 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
 #ifdef USE_PPU
     #pragma hggc mmatiestrictly
     {
-        if constexpr (Prefetch > 0) {
-            // Stream V fragments in (k, n) order to overlap loads with PV MMA.
-            constexpr int kN = decltype(size<1>(tCrB))::value;
-            constexpr int kFragments = kN * decltype(size<2>(tCrB))::value;
-            auto load = [&](int j) {
-                cute::copy(smem_tiled_copy_B, tCsB(_, j % kN, j / kN), tCrB_copy_view(_, j % kN, j / kN));
-            };
-            #pragma unroll
-            for (int j = 0; j < Prefetch && j < kFragments; ++j) { load(j); }
-            #pragma unroll
-            for (int j = 0; j < kFragments; ++j) {
-                int const n = j % kN, k = j / kN;
-                auto regs = recast<uint32_t>(tCrB(_, n, k));
-                #pragma unroll
-                for (int i = 0; i < size(regs); ++i) { asm volatile("" : "+r"(regs(i))); }
-                if (j + Prefetch < kFragments) { load(j + Prefetch); }
-                #pragma unroll
-                for (int m = 0; m < size<1>(tCrA); ++m) {
-                    cute::gemm(tiled_mma, tCrA(_, m, k), tCrB(_, n, k), acc(_, m, n));
-                }
-            }
-        } else {
-            #pragma unroll
-            for (int i = 0; i < size<2>(tCrA); ++i) {
-                cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
-                cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
-            }
-        }
+    #pragma unroll
+    for (int i = 0; i < size<2>(tCrA); ++i) {
+        cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
+        cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+    }
     }
 #else
     cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));

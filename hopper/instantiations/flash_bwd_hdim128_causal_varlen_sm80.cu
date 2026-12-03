@@ -5,9 +5,15 @@
 
 #include "flash_bwd_launch_template.h"
 
-#if defined(USE_PPU)
-template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, true, true>(Flash_bwd_params &params, hggcStream_t stream);
+#if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, true, false, true>(Flash_bwd_params &params, hggcStream_t stream);
+#if !defined(FLASHATTENTION_DISABLE_LOCAL)
+template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, false, true, true>(Flash_bwd_params &params, hggcStream_t stream);
+#endif
 #ifndef FLASHATTENTION_DISABLE_FP16
-template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, true, true>(Flash_bwd_params &params, hggcStream_t stream);
+template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, true, false, true>(Flash_bwd_params &params, hggcStream_t stream);
+#if !defined(FLASHATTENTION_DISABLE_LOCAL)
+template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, false, true, true>(Flash_bwd_params &params, hggcStream_t stream);
+#endif
 #endif
 #endif

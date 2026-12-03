@@ -1267,6 +1267,27 @@ def test_flash_attn_hd128_fp16_recompute(seqlen_k, kv_heads):
             torch.testing.assert_close(lse[:, :, rows].double(), scores.logsumexp(-1), rtol=2e-6, atol=2e-5)
 
 
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
+def test_flash_attn_hd128_bf16_skip_softmax_cancellation():
+    # Keep row_max unchanged when every element satisfies z <= 8.0 (matching Softmax::max_get_scale_skip)
+    # even if the 16-column thread probability sum exceeds 256.
+    q = torch.zeros(2, 1536, 16, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(2, 1536, 16, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros(2, 1536, 16, 128, device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 8.0
+    k[:, 0:64:2, :, 0] = 5.28125
+    k[:, 1:64:2, :, 0] = 6.34375
+    v[:, 0:64:2, :, 0] = 16.0
+    v[:, 1:64:2, :, 0] = -7.5625
+    out = flash_attn_func(q, k, v, causal=False, num_splits=1)
+    if isinstance(out, tuple):
+        out = out[0]
+    scores = (q[0, :1, 0].double() @ k[0, :, 0].double().T) * (128 ** -0.5)
+    expected = (scores.softmax(-1) @ v[0, :, 0].double())[0, 0].item()
+    got = out[0, 0, 0, 0].item()
+    assert abs(got - expected) < 5e-5, f"expected ~{expected:.8f}, got {got:.8f}"
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.

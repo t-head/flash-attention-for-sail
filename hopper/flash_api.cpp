@@ -626,6 +626,18 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 }
 
 inline bool get_pack_gqa(Flash_fwd_params const& params) {
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+    if (params.arch == 89 && !params.is_e4m3) {
+        if (!params.page_table && !params.knew_ptr && params.softcap == 0.f
+            && params.num_splits == 1 && !params.is_qsa
+            && !params.use_kblockm_16 && params.v_dim_stride == 1) {
+            bool const varlen_team = params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k;
+            if (should_use_hd128_team(params, varlen_team)) { return false; }
+        } else if (should_use_hd128_paged_team(params)) {
+            return false;
+        }
+    }
+#endif
 #if defined(USE_PPU) && USE_AIU
     if ((params.is_local && params.h > params.h_k) || params.num_splits > 1) { return true; }
 #else
@@ -646,15 +658,6 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
          (!params.is_varlen_q && params.b * params.h * ((params.seqlen_q + 127) / 128) / params.num_sm >= 8 && ((params.d_rounded <= 128 && params.seqlen_q > (params.is_causal ? 704 : 64)) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && params.seqlen_q > 704)))) /*kBlockM128*/,
         params.use_kblockm_16, params.use_kblockn_16, false /*PagedKVAiu*/, params.is_qsa);
     int const kBlockM_wo_PackGQA = std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
-#if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-    // Long cross-attention can fill the machine with unpacked four-head CTAs.
-    if (params.arch == 89 && !params.is_e4m3 && !varlen && !params.is_causal
-        && !params.page_table && !params.knew_ptr && params.softcap == 0.f
-        && params.seqlen_k > params.seqlen_q && kBlockM_wo_PackGQA == 128
-        && should_use_hd128_team(params, varlen)) {
-        return false;
-    }
-#endif
     auto kBlockMN_kernel_args_sm8x_w_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
         params.page_table, varlen, false /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/,
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
@@ -806,8 +809,10 @@ inline int get_num_splits(Flash_fwd_params const& params) {
     int min_mblocks = (params.num_splits_dynamic_ptr ? 1 : params.b) * params.h_k *
         (((params.num_splits_dynamic_ptr ? std::min(params.seqlen_q, 16) : params.seqlen_q) * (params.h / params.h_k) + kBlockM - 1) / kBlockM);
 #ifndef FA3_HLLM_BUILD
-    int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
-    int num_splits_uppper_bound = num_splits_heuristic(min_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
+    int const max_splits_cap = (params.arch == 89 && params.d_rounded == 128 && params.dv_rounded == 128 && params.use_kblockm_16 && !params.is_qsa)
+        ? std::min(64, std::max(1, num_n_blocks / 4)) : 128;
+    int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, max_splits_cap);
+    int num_splits_uppper_bound = num_splits_heuristic(min_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, max_splits_cap);
     return params.num_splits_dynamic_ptr ? (num_splits_average > 1 ? num_splits_uppper_bound : 1) : num_splits_average;
 #else
     int cur_num_splits = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
@@ -1345,7 +1350,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                 auto [begin, end] = byte_range(input);
                 return begin < output_range.second && output_range.first < end;
             };
-            // Other tiles or the FP16 correction pass may still need the original inputs.
+            // Other tiles in the CTA grid may still read overlapping input memory.
             if (overlaps_output(q) || overlaps_output(k) || overlaps_output(v)) {
                 out = seqused_q_.has_value() ? out.clone() : at::empty_like(out);
             }
@@ -2149,7 +2154,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     bool const is_arch80 = arch == 80;
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
     bool const hdim64_softcap = softcap > 0.0;
-    bool const is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
     int const hd128_block_m = !use_cvt_tiles ? 64 : arch == 89
         ? tile_size_bwd_sm89_hdim128_m(softcap > 0.0, deterministic, is_varlen && num_heads == num_heads_k) : 48;
     int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
@@ -2275,7 +2279,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const bounded_hd128 = head_size_rounded == 128 && !is_local && !deterministic && softcap <= 0.0;
+    bool const bounded_hd128 = head_size_rounded == 128 && !deterministic && softcap <= 0.0;
     bool const enable_bwd_seqlen_padding = arch == 89 && use_cvt_tiles && !bounded_hd128
         && (head_size_rounded == 128 || head_size_rounded == 256);
     if (enable_bwd_seqlen_padding && total_q > 0) {

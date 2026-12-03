@@ -125,9 +125,9 @@ void run_mha_bwd_<86, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, 
 KERNEL_IMPL_TEMPLATE_HD128_SM89 = """#include "flash_{DIRECTION}_launch_template.h"
 
 #if {GUARD}
-template void {BF16}(Flash_{DIRECTION}_params &params, hggcStream_t stream);
+{BF16}
 #ifndef FLASHATTENTION_DISABLE_FP16
-template void {FP16}(Flash_{DIRECTION}_params &params, hggcStream_t stream);
+{FP16}
 #endif
 #endif
 """
@@ -262,17 +262,36 @@ def main(output_dir: Optional[str]) -> None:
         write_kernel(kernel, output_dir)
     for kernel in batch_softcap(kernels_all):
         write_kernel(kernel, output_dir)
-    for direction, variant, launcher in (
-        ("fwd", "team", "run_mha_fwd_hdim128_team_sm89<{dtype}>"),
-        ("bwd", "dense", "run_mha_bwd_hdim128_dense_sm89<{dtype}>"),
-        ("bwd", "causal_varlen", "run_mha_bwd_hdim128_tuned_sm89<{dtype}, true, true>"),
+    def fmt_launchers(direction, launchers, dtype):
+        lines = []
+        for entry in launchers:
+            launcher, lguard = (entry, None) if isinstance(entry, str) else entry
+            stmt = f"template void {launcher.format(dtype=dtype)}(Flash_{direction}_params &params, hggcStream_t stream);"
+            if lguard:
+                lines.extend((f"#if {lguard}", stmt, "#endif"))
+            else:
+                lines.append(stmt)
+        return "\n".join(lines)
+
+    for direction, variant, guard, launchers in (
+        ("fwd", "team", "defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)", (
+            "run_mha_fwd_hdim128_team_sm89<{dtype}>",
+            ("run_mha_fwd_hdim128_paged_team_sm89<{dtype}>",
+             "!defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN)"),
+        )),
+        ("bwd", "dense", "defined(USE_PPU)", (
+            "run_mha_bwd_hdim128_dense_sm89<{dtype}>",
+        )),
+        ("bwd", "causal_varlen", "defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_VARLEN)", (
+            "run_mha_bwd_hdim128_tuned_sm89<{dtype}, true, false, true>",
+            ("run_mha_bwd_hdim128_tuned_sm89<{dtype}, false, true, true>",
+             "!defined(FLASHATTENTION_DISABLE_LOCAL)"),
+        )),
     ):
-        guard = "defined(USE_PPU)"
-        if direction == "fwd":
-            guard += " && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)"
+        bf16_lines = fmt_launchers(direction, launchers, "cutlass::bfloat16_t")
+        fp16_lines = fmt_launchers(direction, launchers, "cutlass::half_t")
         template = KERNEL_IMPL_TEMPLATE_HD128_SM89.format(
-            DIRECTION=direction, GUARD=guard, BF16=launcher.format(dtype="cutlass::bfloat16_t"),
-            FP16=launcher.format(dtype="cutlass::half_t"),
+            DIRECTION=direction, GUARD=guard, BF16=bf16_lines, FP16=fp16_lines,
         )
         kernel = KERNEL_BATCH(template, f"flash_{direction}_hdim128_{variant}_sm80.cu")
         write_kernel(kernel, output_dir,

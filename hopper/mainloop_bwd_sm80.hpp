@@ -51,7 +51,7 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
   CUTE_HOST_DEVICE static void
   copy(void *frag_ptr, Base smem_base, int coord_w, int coord_h, int cube_in_stage = 0, int stage = 0)
   {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
     const int lbo = SHUFFLING_GAIT ? (cube_in_stage & 1 ? LBO-1 : LBO+1) : LBO;
     // Accumulate the element offset in 32-bit, then form the address once, so the
     // hoisted per-copy addresses cost one sreg instead of an sreg pair.
@@ -86,7 +86,7 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
   CUTE_HOST_DEVICE static void
   copy(void *frag_ptr, Base smem_base, int coord_h, int coord_w, int cube_in_stage = 0, int stage = 0)
   {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 890
     const int sbo = SHUFFLING_GAIT ? (coord_h >= 64 ? SBO - (CUBE_H * BlockW * (int)sizeof(Element) >> 4) : SBO + (CUBE_H * BlockW * (int)sizeof(Element) >> 4)) : SBO;
     // Accumulate the element offset in 32-bit, then form the address once, so the
     // hoisted per-copy addresses cost one sreg instead of an sreg pair.
@@ -150,13 +150,13 @@ struct Copy_Traits<PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, 
 // ============================================================================
 
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800) && defined(USE_PPU) && USE_AIU
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH == 800) && defined(USE_PPU) && USE_AIU
 #define PPU1v0_R2S_SLICE_LAYOUT 1
 #else
 #define PPU1v0_R2S_SLICE_LAYOUT 0
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890) && defined(USE_PPU) && USE_AIU
+#if defined(COMPATIBLE_ARCH) && (COMPATIBLE_ARCH == 890) && defined(USE_PPU) && USE_AIU
 #define PPU1v5_R2S_SLICE_LAYOUT 1
 #else
 #define PPU1v5_R2S_SLICE_LAYOUT 0
@@ -242,14 +242,14 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool AliasPdS = Use_CVT_SWZL_LD && kBlockM == 64;
     static_assert(!AliasPdS || (AtomLayoutMSdP == 2 && AtomLayoutNdKV == 2 && AtomLayoutMdQ == 2
                                && !SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs));
-    static_assert(!TunedSchedule || (AliasPdS && !Is_local && !Has_softcap
+    static_assert(!TunedSchedule || (AliasPdS && !Has_softcap
                                     && !Deterministic && kStages == 2 && kStages_dO == 1));
-    static constexpr bool StoreProbabilityInDP = TunedSchedule && !Is_causal;
+    static constexpr bool StoreProbabilityInDP = TunedSchedule;
     static constexpr int HD128PrefetchDP = TunedSchedule ? (Varlen ? 2 : 0)
         : (AliasPdS && !Is_causal && !Is_local && !Varlen ? 1 : 0);
-    static constexpr int HD128PrefetchDKV = AliasPdS && !Is_causal ? 1 : 0;
+    static constexpr int HD128PrefetchDKV = AliasPdS ? 1 : 0;
     static constexpr int HD128PrefetchDQ = AliasPdS ? 2 : 0;
-    static constexpr bool CombineQdOCopy = AliasPdS && !Is_causal && !Is_local && !Varlen
+    static constexpr bool CombineQdOCopy = AliasPdS && !Varlen
         && kStages == 2 && kStages_dO == 1;
 
     // ArchTag-aware gating for the R2S slice-layout fast paths.
@@ -1614,6 +1614,18 @@ struct CollectiveMainloopBwdSm80 {
             }
         };
 
+        static constexpr bool StaggerMBlock = TunedSchedule && !Is_causal && !Is_local && !Deterministic;
+        int const m_count = m_block_max - m_block_min;
+        int const m_shift = (StaggerMBlock && m_count >= 128) ? ((n_block * 4) % m_count) : 0;
+        auto map_m = [&](int mb) {
+            if constexpr (StaggerMBlock) {
+                int const idx = mb + m_shift;
+                return idx >= m_count ? idx - m_count : idx;
+            } else {
+                return mb;
+            }
+        };
+
         int m_block = m_block_min;
 
         // Note, using the for_each() function here to ensure `stage` is of type Int<x>.
@@ -1622,7 +1634,7 @@ struct CollectiveMainloopBwdSm80 {
             static constexpr bool Is_last_stage = CUTE_STATIC_V(stage) == kStages - 1;
             if constexpr (!Is_last_stage || kStages == 1) {
                 if (Is_first_stage || m_block + stage < m_block_max) {
-                    load_Q_LSE(m_block + stage, stage);
+                    load_Q_LSE(map_m(m_block + stage), stage);
                 }
             }
             // We want the fence outside the if statement to have a fixed number of cp.async commits.
@@ -1630,7 +1642,7 @@ struct CollectiveMainloopBwdSm80 {
             cute::cp_async_fence();
             if constexpr (stage < kStages_dO && !Load_dO_in_S) {
                 if (Is_first_stage || m_block + stage < m_block_max) {
-                    load_dO_dPsum(m_block + stage, stage);
+                    load_dO_dPsum(map_m(m_block + stage), stage);
                 }
                 cute::cp_async_fence();
             }
@@ -1641,7 +1653,7 @@ struct CollectiveMainloopBwdSm80 {
         auto load_Q_next = [&] {
             // if (cute::thread0()) { printf("m_block = %d, m_block_max = %d, smem_pipe_write = %d\n", m_block, m_block_max, smem_pipe_write); }
             if (m_block + (kStages > 1 ? kStages - 1 : 1) < m_block_max) {
-                load_Q_LSE(m_block + (kStages > 1 ? kStages - 1 : 1), kStages > 1 ? smem_pipe_write : 0);
+                load_Q_LSE(map_m(m_block + (kStages > 1 ? kStages - 1 : 1)), kStages > 1 ? smem_pipe_write : 0);
             }
             if constexpr (!CombineQdOCopy) { cute::cp_async_fence(); }
         };
@@ -1650,7 +1662,7 @@ struct CollectiveMainloopBwdSm80 {
             // int smem_pipe_write_do_cur = Q_dO_same_stages ? smem_pipe_write : smem_pipe_write_do;
             if (m_block + kStages_dO < m_block_max) {
                 // load_dO_dPsum(m_block + kStages_dO, kStages_dO > 1 ? smem_pipe_write_do_cur : 0);
-                load_dO_dPsum(m_block + kStages_dO, kStages_dO > 1 ? smem_pipe_write_do : 0);
+                load_dO_dPsum(map_m(m_block + kStages_dO), kStages_dO > 1 ? smem_pipe_write_do : 0);
             }
             if constexpr (!CombineQdOCopy) { cute::cp_async_fence(); }
         };
@@ -1703,9 +1715,10 @@ struct CollectiveMainloopBwdSm80 {
             // the loop top. Multi-stage head dims keep one Q group in flight, hence wait<1>.
             Tensor tLSErLSE = cute::conditional_return<!ShuffleLSE>(make_fragment_like(tSsLSE(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
             Tensor tLSErdPsum = cute::conditional_return<!ShuffledPsum>(make_fragment_like(tSsdPsum(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
+            int const m_cur = map_m(m_block);
             if constexpr (TunedSchedule) {
-                cute::copy(tSsLSE(_, m_block), tLSErLSE);
-                cute::copy(tSsdPsum(_, m_block), tLSErdPsum);
+                cute::copy(tSsLSE(_, m_cur), tLSErLSE);
+                cute::copy(tSsdPsum(_, m_cur), tLSErdPsum);
             }
             flash::cp_async_wait<(kStages > 1 && !CombineQdOCopy && !TunedSchedule) ? 1 : 0>();
 #if defined(USE_PPU) && USE_AIU
@@ -1728,7 +1741,7 @@ struct CollectiveMainloopBwdSm80 {
             };
             if constexpr (TunedSchedule) {
                 if (m_block != m_block_min) {
-                    score_gemm([&](int step, int steps) { accumulate_dQ(pending_dQ, m_block - 1, step, steps); });
+                    score_gemm([&](int step, int steps) { accumulate_dQ(pending_dQ, map_m(m_block - 1), step, steps); });
                 } else { score_gemm(nullptr); }
             } else {
                 score_gemm(cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr));
@@ -1749,7 +1762,7 @@ struct CollectiveMainloopBwdSm80 {
             // dtanh needs to happen before masking, otherwise we get 1 - (-inf)^2 = NaN in the dtanh
             // if (cute::thread0()) { print_tensor(scores); }
             auto dtanh = [&] { if constexpr (Has_softcap) return flash::calculate_dtanh(scores); else return nullptr; }();
-            mask_fn(tSrS, m_block);
+            mask_fn(tSrS, m_cur);
 
             /** recompute P = softmax(S)*/
             auto exp_scores = [&](int step, int steps) {
@@ -2090,12 +2103,16 @@ struct CollectiveMainloopBwdSm80 {
             : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
 
         bool const partial_k = seqlen_k < (n_block + 1) * kBlockN;
-        int const diagonal_end = Is_causal
-            ? ((n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k - params.window_size_right) / kBlockM + 1 : 0;
+        int const diag_num = (Is_causal || Is_local)
+            ? ((n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k - params.window_size_right) : -1;
+        int const diagonal_end = (Is_causal || Is_local) && diag_num >= 0 ? (diag_num / kBlockM + 1) : 0;
+        int const left_num = Is_local ? (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) : 0;
+        int const local_left_start = Is_local ? (left_num <= 0 ? 0 : left_num / kBlockM) : m_block_max;
         auto mask_fn = [&](auto& tSrS, int m_block) {
             if constexpr (TunedSchedule) {
-                if (partial_k || (Is_causal && m_block < diagonal_end)) {
-                    mask.template apply<true, Is_causal, false>(tSrS, m_block, n_block);
+                if (partial_k || ((Is_causal || Is_local) && m_block < diagonal_end)
+                    || (Is_local && m_block >= local_left_start)) {
+                    mask.template apply<true, Is_causal, Is_local, false /*Has_chunk*/>(tSrS, m_block, n_block);
                 }
             } else { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); }
         };
@@ -2114,7 +2131,7 @@ struct CollectiveMainloopBwdSm80 {
             }
         }
 
-        if constexpr (TunedSchedule) { accumulate_dQ(pending_dQ, m_block_max - 1, 0, 1); }
+        if constexpr (TunedSchedule) { accumulate_dQ(pending_dQ, map_m(m_block_max - 1), 0, 1); }
 
         // if (blockIdx.x == 0 && threadIdx.x == 128) { print_tensor(tdVrdV); }
         #pragma unroll

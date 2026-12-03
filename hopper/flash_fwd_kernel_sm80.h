@@ -20,10 +20,8 @@ namespace flash {
 
 using namespace cute;
 
-enum class HD128ForwardMode { Online, CheckReference, CheckRowPairs, Recompute };
-
 template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_, bool TeamPingPong = false,
-          HD128ForwardMode Mode = HD128ForwardMode::Online>
+          bool OddHead = false>
 class FlashAttnFwdSm80 {
 
 public:
@@ -124,7 +122,6 @@ public:
         EpilogueParams epilogue{};
         cutlass::KernelHardwareInfo hw_info{};
         TileSchedulerParams scheduler{};
-        int* recompute_tiles = nullptr;
     };
 
     //
@@ -159,9 +156,19 @@ public:
     // Computes the kernel launch grid shape based on runtime parameters
     static dim3
     get_grid_shape(Params const& params) {
-        dim3 grid = TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * MinBlocksPerMultiprocessor);
-        if constexpr (TeamPingPong) { grid.y /= 4; }
-        return grid;
+        if constexpr (TeamPingPong) {
+            int const h = params.scheduler.num_head;
+            int const m_blocks = params.scheduler.num_blocks;
+            int const b = params.scheduler.num_batch;
+            int const hg = h % 4 == 0 ? h / 4 : (h % 2 == 0 ? h / 2 : h);
+            int const mg = h % 4 == 0 ? m_blocks : (h % 2 == 0 ? (m_blocks + 1) / 2 : (m_blocks + 3) / 4);
+            if constexpr (Is_causal || (PagedKV && Is_local)) {
+                return dim3(uint32_t(hg), uint32_t(b), uint32_t(mg));
+            } else {
+                return dim3(uint32_t(mg), uint32_t(hg), uint32_t(b));
+            }
+        }
+        return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * MinBlocksPerMultiprocessor);
     }
 
 #ifdef USE_PPU
@@ -187,26 +194,42 @@ public:
         CollectiveEpilogue epilogue;
 #if defined(USE_PPU) && USE_AIU
         if constexpr (TeamPingPong) {
-            static_assert(!Is_local && !PagedKV && !Split && !PackGQA);
-            constexpr bool fixed_reference = Mode == HD128ForwardMode::CheckReference || Mode == HD128ForwardMode::CheckRowPairs;
-            int const tile = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
-            if constexpr (Mode == HD128ForwardMode::Recompute) {
-                if (!params.recompute_tiles[tile]) { return; }
-            }
+            static_assert((!PagedKV || (CollectiveMainloop::PagedKVAiu && CollectiveMainloop::kBlockNPagedPerAiuLoad == 16 && !OddHead))
+                          && !Split && !PackGQA);
             int const team = __ppu_read_firstlane(threadIdx.x / NumThreads);
             int const tid = threadIdx.x % NumThreads;
-            int const head = 4 * blockIdx.y + team;
-            int const m = Is_causal ? params.scheduler.num_blocks - 1 - int(blockIdx.x) : int(blockIdx.x);
+            int const h = params.scheduler.num_head;
+            constexpr bool LptGrid = Is_causal || (PagedKV && Is_local);
+            int const mg_idx = LptGrid ? int(gridDim.z) - 1 - int(blockIdx.z) : int(blockIdx.x);
+            int const hg_idx = LptGrid ? int(blockIdx.x) : int(blockIdx.y);
+            int const bidb = LptGrid ? int(blockIdx.y) : int(blockIdx.z);
+            int head, m, partner_m;
+            if constexpr (!OddHead) {
+                if ((h & 3) == 0) {
+                    head = 4 * hg_idx + team;
+                    m = mg_idx;
+                } else {
+                    head = 2 * hg_idx + (team >> 1);
+                    m = 2 * mg_idx + (team & 1);
+                }
+                partner_m = m;
+            } else {
+                head = hg_idx;
+                int const m_off = ((team & 1) << 1) | (team >> 1);
+                m = 4 * mg_idx + m_off;
+                partner_m = m ^ 1;
+            }
             auto& storage = reinterpret_cast<SharedStorage*>(smem_buf)[team];
             Tensor output = partition_fragment_C(TiledMma{}, select<0, 1>(TileShape_MNK_PV{}));
             flash::Softmax<4, 0> softmax(params.mainloop.softmax_scale_log2);
             auto const& p = params.mainloop;
-            SeqlenInfo_t lengths{int(blockIdx.z), get<0>(p.shape_Q), get<0>(p.shape_K), 0,
+            SeqlenInfo_t lengths{bidb, get<0>(p.shape_Q),
+                           !PagedKV ? int(get<0>(p.shape_K)) : int(size<0>(p.shape_K) * size<1>(p.shape_pagetable)), 0,
                            p.cu_seqlens_q, p.cu_seqlens_k, nullptr, p.seqused_q, p.seqused_k, nullptr, nullptr};
             if (m * kBlockM >= lengths.seqlen_q) { return; }
-            cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m, head, blockIdx.z, 0};
-            if (mainloop.template mma_hd128_team<fixed_reference, Mode == HD128ForwardMode::CheckRowPairs>(
-                    p, output, softmax, tid, lengths, coord, storage, team, params.recompute_tiles, tile)) {
+            cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m, head, bidb, 0};
+            if (mainloop.template mma_hd128_team<OddHead>(
+                    p, output, softmax, tid, lengths, coord, storage, team, partner_m)) {
                 epilogue.template store<false, true>(params.epilogue, output, softmax.row_sum, storage,
                                                       TiledMma{}, tid, coord, TiledMma{}, 4 + team);
             } else {
