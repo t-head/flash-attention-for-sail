@@ -50,8 +50,12 @@ with zipfile.ZipFile(wheels[0]) as z:
     if len(sos)!=1 or not sos[0].startswith('flash_attn_3_holmes/_C'): raise RuntimeError(sos)
     metadata_path, = (name for name in names if name.endswith('.dist-info/METADATA'))
     metadata = BytesParser().parsebytes(z.read(metadata_path), headersonly=True)
-    if metadata.get('License') != 'BSD-3-Clause':
-        raise RuntimeError('Holmes FA3 wheel must declare the BSD-3-Clause license')
+    if tuple(map(int, metadata['Metadata-Version'].split('.'))) < (2, 4):
+        raise RuntimeError('Holmes FA3 wheel requires Core Metadata 2.4 or later')
+    if metadata.get_all('License-Expression') != ['BSD-3-Clause'] or 'License' in metadata:
+        raise RuntimeError('Expected License-Expression: BSD-3-Clause in Holmes FA3 wheel')
+    if 'LICENSE' not in metadata.get_all('License-File', []):
+        raise RuntimeError('Missing License-File: LICENSE in Holmes FA3 wheel')
     license_dir = pathlib.PurePosixPath(metadata_path).parent / 'licenses'
     for filename in ('LICENSE', 'AUTHORS'):
         if z.read(str(license_dir / filename)) != pathlib.Path(filename).read_bytes():
