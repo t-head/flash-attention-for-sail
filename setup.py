@@ -6,6 +6,8 @@ import functools
 import os
 import re
 import ast
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from packaging.version import parse, Version
 
@@ -42,8 +44,28 @@ def get_package_version():
 
 
 class CachedWheelsCommand(_bdist_wheel):
-    def run(self):
-        return super().run()
+    def egg2dist(self, egginfo_path, distinfo_path):
+        super().egg2dist(egginfo_path, distinfo_path)
+        if not HOLMES_BUILD:
+            return
+
+        dist_info = Path(distinfo_path)
+        license_dir = dist_info / "licenses"
+        license_dir.mkdir(exist_ok=True)
+        metadata_path = dist_info / "METADATA"
+        metadata_policy = policy.default.clone(utf8=True, max_line_length=0)
+        metadata = BytesParser(policy=metadata_policy).parsebytes(metadata_path.read_bytes())
+        if Version(metadata["Metadata-Version"]) < Version("2.4"):
+            metadata.replace_header("Metadata-Version", "2.4")
+        del metadata["License"]
+        del metadata["License-Expression"]
+        metadata["License-Expression"] = "BSD-3-Clause"
+        for name in ("LICENSE", "AUTHORS"):
+            self.copy_file(str(Path(this_dir) / name), str(license_dir / name))
+            (dist_info / name).unlink(missing_ok=True)
+            if name not in metadata.get_all("License-File", []):
+                metadata["License-File"] = name
+        metadata_path.write_bytes(metadata.as_bytes())
 
 
 # ============================================================================
@@ -232,7 +254,7 @@ setup(
     url="https://github.com/Dao-AILab/flash-attention",
     classifiers=[
         "Programming Language :: Python :: 3",
-        "License :: OSI Approved :: BSD License",
+        *([] if HOLMES_BUILD else ["License :: OSI Approved :: BSD License"]),
         "Operating System :: Unix",
     ],
     ext_modules=ext_modules,

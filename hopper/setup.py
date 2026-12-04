@@ -7,6 +7,8 @@ import os
 import re
 import ast
 import itertools
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 
 from setuptools import setup, find_packages
@@ -269,6 +271,20 @@ class CachedWheelsCommand(_bdist_wheel):
             license_dir.mkdir(exist_ok=True)
             for filename in ("LICENSE", "AUTHORS"):
                 self.copy_file(str(Path(this_dir).parent / filename), str(license_dir / filename))
+
+            # Older wheel builders emit the setup() license as a free-text field.
+            # Finalize the Holmes wheel headers before bdist_wheel writes RECORD.
+            metadata_path = Path(distinfo_path) / "METADATA"
+            metadata_policy = policy.default.clone(utf8=True, max_line_length=0)
+            metadata = BytesParser(policy=metadata_policy).parsebytes(metadata_path.read_bytes())
+            if tuple(map(int, metadata["Metadata-Version"].split("."))) < (2, 4):
+                metadata.replace_header("Metadata-Version", "2.4")
+            del metadata["License"]
+            del metadata["License-Expression"]
+            metadata["License-Expression"] = "BSD-3-Clause"
+            if "LICENSE" not in metadata.get_all("License-File", []):
+                metadata["License-File"] = "LICENSE"
+            metadata_path.write_bytes(metadata.as_bytes())
 
 
 class PerSourceBuildExtension(BuildExtension):
