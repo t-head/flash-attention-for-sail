@@ -20,7 +20,7 @@
 #include "static_switch.h"
 #include "flash.h"
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-#include "heuristics.h"
+#include "flash_fwd_hd128_dispatch.h"
 #endif
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
