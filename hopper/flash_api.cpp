@@ -20,6 +20,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
+#include "flash_fwd_hd128_dispatch.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
