@@ -1233,6 +1233,52 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128 or DISABLE_FP16, reason="requires SM89 FP16 HD128")
+@pytest.mark.parametrize("seqlen_k,kv_heads", [(4096, 16), (4224, 16), (4096, 4), (4112, 8)])
+def test_flash_attn_hd128_fp16_recompute(seqlen_k, kv_heads):
+    # Replay the same graph with and without a late score spike that requires rescaling.
+    torch.manual_seed(153)
+    q, k, v = [torch.randn(2, s, h, 128, device="cuda", dtype=torch.float16)
+               for s, h in ((4096, 16), (seqlen_k, kv_heads), (seqlen_k, kv_heads))]
+    head_ids = torch.arange(16, device=q.device) // (16 // kv_heads)
+    q[..., 0] = 1
+    original = k[:, 23, :, 0].clone()
+    rows = [0, 2035, 4095]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        flash_attn_func(q, k, v, num_splits=1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out, lse = flash_attn_func(q, k, v, num_splits=1, return_attn_probs=True)
+        for spike in (True, False):
+            k[:, 23, :, 0].copy_(torch.full_like(original, 220) if spike else original)
+            graph.replay()
+            scores = (q[:, rows].double().transpose(1, 2) @ k[:, :, head_ids].double().permute(0, 2, 3, 1)) * 128 ** -0.5
+            expected = (scores.softmax(-1) @ v[:, :, head_ids].double().transpose(1, 2)).transpose(1, 2)
+            torch.testing.assert_close(out[:, rows].double(), expected, rtol=0.002, atol=0.002)
+            torch.testing.assert_close(lse[:, :, rows].double(), scores.logsumexp(-1), rtol=2e-6, atol=2e-5)
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
+def test_flash_attn_hd128_bf16_skip_softmax_cancellation():
+    # Keep row_max unchanged when every element satisfies z <= 8.0 (matching Softmax::max_get_scale_skip)
+    # even if the 16-column thread probability sum exceeds 256.
+    q = torch.zeros(2, 4096, 16, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(2, 4096, 16, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros(2, 4096, 16, 128, device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 8.0
+    k[:, 0:64:2, :, 0] = 5.28125
+    k[:, 1:64:2, :, 0] = 6.34375
+    v[:, 0:64:2, :, 0] = 16.0
+    v[:, 1:64:2, :, 0] = -7.5625
+    out = flash_attn_func(q, k, v, causal=False, num_splits=1)
+    scores = (q[0, :1, 0].double() @ k[0, :, 0].double().T) * (128 ** -0.5)
+    expected = (scores.softmax(-1) @ v[0, :, 0].double())[0, 0].item()
+    got = out[0, 0, 0, 0].item()
+    assert abs(got - expected) < 5e-5, f"expected ~{expected:.8f}, got {got:.8f}"
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.
