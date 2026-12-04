@@ -1,6 +1,6 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
 #include <hggc_runtime.h>
-#include <math_constants.h>
+#include <hggc_math_constants.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -480,7 +480,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
         }
         for (int row = threadIdx.x; row < M; row += Config::kMmaThreads) {
             shared.lse[row] = row_head(row) < group && (!GroupQueries || row_count(row) > 0)
-                ? lse_data[(head_begin + row_head(row)) * int64_t(p.total_q) + query + row_query(row)] : -CUDART_INF_F;
+                ? lse_data[(head_begin + row_head(row)) * int64_t(p.total_q) + query + row_query(row)] : -HGGCRT_INF_F;
         }
         __syncthreads();
         unsigned dq_row_masks[(M + 31) / 32];
@@ -488,12 +488,12 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
         for (int i = 0; i < (M + 31) / 32; ++i) {
             int const row = 32 * i + lane;
             dq_row_masks[i] = __ballot_sync(0xffffffffu,
-                row < M && row_head(row) < group && shared.lse[row] != -CUDART_INF_F
+                row < M && row_head(row) < group && shared.lse[row] != -HGGCRT_INF_F
                 && !(row_count(row) == 1 && isfinite(shared.lse[row])));
         }
         for (int i = threadIdx.x; i < M * (kHeadDim / 8); i += Config::kMmaThreads) {
             int const row = i / (kHeadDim / 8), dim = (i % (kHeadDim / 8)) * 8;
-            bool const active = row_head(row) < group && shared.lse[row] != -CUDART_INF_F;
+            bool const active = row_head(row) < group && shared.lse[row] != -HGGCRT_INF_F;
             bool const singleton = row_count(row) == 1 && isfinite(shared.lse[row]);
             int64_t const head = head_begin + row_head(row);
             uint4 qval = make_uint4(0, 0, 0, 0), doval = make_uint4(0, 0, 0, 0);
@@ -533,7 +533,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
             __syncthreads();
             for (int row = warp; row < M; row += Config::kWarps) {
                 float delta = 0.f;
-                if (row_head(row) < group && shared.lse[row] != -CUDART_INF_F
+                if (row_head(row) < group && shared.lse[row] != -HGGCRT_INF_F
                     && !(row_count(row) == 1 && isfinite(shared.lse[row]))) {
                     int64_t const head = head_begin + row_head(row);
                     int64_t const o_offset = (query + row_query(row)) * p.o_row_stride + head * p.o_head_stride;
@@ -797,7 +797,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                         bool selected = true;
                         if constexpr (GroupQueries) { selected = shared.members[col] & (1 << row_query(row)); }
                         if (selected && row_head(row) < group && col_begin + col < shared.valid_count
-                            && shared.lse[row] != -CUDART_INF_F) {
+                            && shared.lse[row] != -HGGCRT_INF_F) {
                             if (row_count(row) == 1 && isfinite(shared.lse[row])) {
                                 probability = 1.f;
                             } else {
