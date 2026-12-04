@@ -122,32 +122,6 @@ void run_mha_bwd_<86, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, 
 #endif
 """
 
-KERNEL_IMPL_TEMPLATE_BWD_HDIM128_DENSE_SM89 = """#include "flash_bwd_launch_template.h"
-
-#if defined(USE_PPU)
-template void run_mha_bwd_hdim128_dense_sm89<cutlass::bfloat16_t>(Flash_bwd_params &params, cudaStream_t stream);
-#ifndef FLASHATTENTION_DISABLE_FP16
-template void run_mha_bwd_hdim128_dense_sm89<cutlass::half_t>(Flash_bwd_params &params, cudaStream_t stream);
-#endif
-#endif
-"""
-
-KERNEL_IMPL_TEMPLATE_BWD_HDIM128_CAUSAL_VARLEN_SM89 = """#include "flash_bwd_launch_template.h"
-
-#if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_VARLEN)
-template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, true, false, true>(Flash_bwd_params &params, cudaStream_t stream);
-#ifndef FLASHATTENTION_DISABLE_LOCAL
-template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, false, true, true>(Flash_bwd_params &params, cudaStream_t stream);
-#endif
-#ifndef FLASHATTENTION_DISABLE_FP16
-template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, true, false, true>(Flash_bwd_params &params, cudaStream_t stream);
-#ifndef FLASHATTENTION_DISABLE_LOCAL
-template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, false, true, true>(Flash_bwd_params &params, cudaStream_t stream);
-#endif
-#endif
-#endif
-"""
-
 
 
 @dataclass
@@ -261,11 +235,6 @@ def batch_softcap(kernels_all) -> List[KERNEL_BATCH]:
             yield KERNEL_BATCH(template, filename)
 
 
-def batch_ppu_hd128_bwd() -> List[KERNEL_BATCH]:
-    yield KERNEL_BATCH(KERNEL_IMPL_TEMPLATE_BWD_HDIM128_DENSE_SM89, "flash_bwd_hdim128_dense_sm80.cu")
-    yield KERNEL_BATCH(KERNEL_IMPL_TEMPLATE_BWD_HDIM128_CAUSAL_VARLEN_SM89, "flash_bwd_hdim128_causal_varlen_sm80.cu")
-
-
 def write_kernel(kernel: Kernel, autogen_dir: Path) -> None:
     prelude = """// Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
 // Splitting the different template instantiations to different files to speed up compilation.
@@ -283,8 +252,6 @@ def main(output_dir: Optional[str]) -> None:
     for kernel in batch_hdim(kernels_all):
         write_kernel(kernel, output_dir)
     for kernel in batch_softcap(kernels_all):
-        write_kernel(kernel, output_dir)
-    for kernel in batch_ppu_hd128_bwd():
         write_kernel(kernel, output_dir)
 
 

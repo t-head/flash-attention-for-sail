@@ -178,11 +178,6 @@ if not SKIP_CUDA_BUILD:
     sources_bwd_sm80 = [f"instantiations/flash_bwd_hdim{hdim}_{dtype}{softcap}_sm80.cu"
                         for hdim, dtype, softcap in itertools.product(HEAD_DIMENSIONS_BWD, DTYPE_BWD, SOFTCAP)]
 
-    if USE_PPU and 128 in HEAD_DIMENSIONS_BWD:
-        sources_bwd_sm80.append("instantiations/flash_bwd_hdim128_dense_sm80.cu")
-        if not DISABLE_VARLEN:
-            sources_bwd_sm80.append("instantiations/flash_bwd_hdim128_causal_varlen_sm80.cu")
-
     if DISABLE_BACKWARD:
         sources_bwd_sm80 = []
 
@@ -316,12 +311,14 @@ class PerSourceBuildExtension(BuildExtension):
             if line.startswith("build "):
                 parts = line.split()
                 if len(parts) >= 4 and parts[2].startswith("cuda_compile"):
-                    src = os.path.basename(parts[3])
-                    if src.startswith("flash_bwd_hdim128_") and src.endswith(".cu"):
+                    src = parts[3]
+                    if "flash_bwd_hdim128_" in src and src.endswith(".cu"):
                         flags = margin_flags
-                        if src == "flash_bwd_hdim128_dense_sm80.cu":
+                        if "_softcap_" not in src:
                             flags += " -mllvm -misched-bottomup=true -mllvm -ppu-mma-result-tie-strictly-unique-use=true"
-                        new_lines.append(f"  cuda_post_cflags = $cuda_post_cflags {flags}")
+                        new_lines.append(
+                            f"  cuda_post_cflags = $cuda_post_cflags {flags}"
+                        )
 
         with open(path, "w") as f:
             f.write("\n".join(new_lines))
