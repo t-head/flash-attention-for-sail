@@ -20,8 +20,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_, bool TeamPingPong = false,
-          bool OddHead = false>
+template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
 class FlashAttnFwdSm80 {
 
 public:
@@ -69,8 +68,8 @@ public:
     using TileSchedulerParams = typename TileScheduler::Params;
 
     static constexpr uint32_t NumThreads = CUTE_STATIC_V(size(TiledMma{}));
-    static constexpr uint32_t MaxThreadsPerBlock = TeamPingPong ? 4 * NumThreads : NumThreads;
-    static constexpr uint32_t MinBlocksPerMultiprocessor = TeamPingPong ? 1 : (Is_QSA && NumThreads <= 64) ? (256 / NumThreads) : (NumThreads == 128 ? 2 : 1);
+    static constexpr uint32_t MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMma{}));
+    static constexpr uint32_t MinBlocksPerMultiprocessor = (Is_QSA && NumThreads <= 64) ? (256 / NumThreads) : (NumThreads == 128 ? 2 : 1);
 
     // Kernel level shared memory storage
     // We overlap the shared memory for the mainloop and epilogue. However, we only want smem_o to overlap with smem_v + smem_k and not smem_q
@@ -106,7 +105,7 @@ public:
         };
     };
 
-    static constexpr int SharedStorageSize = (TeamPingPong ? 4 : 1) * sizeof(SharedStorage);
+    static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
     // Device side arguments
     struct Arguments {
@@ -156,25 +155,12 @@ public:
     // Computes the kernel launch grid shape based on runtime parameters
     static dim3
     get_grid_shape(Params const& params) {
-        if constexpr (TeamPingPong) {
-            int const h = params.scheduler.num_head;
-            int const m_blocks = params.scheduler.num_blocks;
-            int const b = params.scheduler.num_batch;
-            int const hg = h % 4 == 0 ? h / 4 : (h % 2 == 0 ? h / 2 : h);
-            int const mg = h % 4 == 0 ? m_blocks : (h % 2 == 0 ? (m_blocks + 1) / 2 : (m_blocks + 3) / 4);
-            if constexpr (Is_causal || (PagedKV && Is_local)) {
-                return dim3(uint32_t(hg), uint32_t(b), uint32_t(mg));
-            } else {
-                return dim3(uint32_t(mg), uint32_t(hg), uint32_t(b));
-            }
-        }
         return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * MinBlocksPerMultiprocessor);
     }
 
 #ifdef USE_PPU
     static dim3
     get_grid_shape(Params const& params, int blocks_per_sm) {
-        if constexpr (TeamPingPong) { return get_grid_shape(params); }
         return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count * (blocks_per_sm <= 1 ? MinBlocksPerMultiprocessor : blocks_per_sm));
     }
 #endif
@@ -190,56 +176,10 @@ public:
 
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
 
+        SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
+
         CollectiveMainloop mainloop;
         CollectiveEpilogue epilogue;
-#if defined(USE_PPU) && USE_AIU
-        if constexpr (TeamPingPong) {
-            static_assert((!PagedKV || (CollectiveMainloop::PagedKVAiu && CollectiveMainloop::kBlockNPagedPerAiuLoad == 16 && !OddHead))
-                          && !Split && !PackGQA);
-            int const team = __ppu_read_firstlane(threadIdx.x / NumThreads);
-            int const tid = threadIdx.x % NumThreads;
-            int const h = params.scheduler.num_head;
-            constexpr bool LptGrid = Is_causal || (PagedKV && Is_local);
-            int const mg_idx = LptGrid ? int(gridDim.z) - 1 - int(blockIdx.z) : int(blockIdx.x);
-            int const hg_idx = LptGrid ? int(blockIdx.x) : int(blockIdx.y);
-            int const bidb = LptGrid ? int(blockIdx.y) : int(blockIdx.z);
-            int head, m, partner_m;
-            if constexpr (!OddHead) {
-                if ((h & 3) == 0) {
-                    head = 4 * hg_idx + team;
-                    m = mg_idx;
-                } else {
-                    head = 2 * hg_idx + (team >> 1);
-                    m = 2 * mg_idx + (team & 1);
-                }
-                partner_m = m;
-            } else {
-                head = hg_idx;
-                int const m_off = ((team & 1) << 1) | (team >> 1);
-                m = 4 * mg_idx + m_off;
-                partner_m = m ^ 1;
-            }
-            auto& storage = reinterpret_cast<SharedStorage*>(smem_buf)[team];
-            Tensor output = partition_fragment_C(TiledMma{}, select<0, 1>(TileShape_MNK_PV{}));
-            flash::Softmax<4, 0> softmax(params.mainloop.softmax_scale_log2);
-            auto const& p = params.mainloop;
-            SeqlenInfo_t lengths{bidb, get<0>(p.shape_Q),
-                           !PagedKV ? int(get<0>(p.shape_K)) : int(size<0>(p.shape_K) * size<1>(p.shape_pagetable)), 0,
-                           p.cu_seqlens_q, p.cu_seqlens_k, nullptr, p.seqused_q, p.seqused_k, nullptr, nullptr};
-            if (m * kBlockM >= lengths.seqlen_q) { return; }
-            cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m, head, bidb, 0};
-            if (mainloop.template mma_hd128_team<OddHead>(
-                    p, output, softmax, tid, lengths, coord, storage, team, partner_m)) {
-                epilogue.template store<false, true>(params.epilogue, output, softmax.row_sum, storage,
-                                                      TiledMma{}, tid, coord, TiledMma{}, 4 + team);
-            } else {
-                epilogue.store_zero(params.epilogue, tid, coord);
-            }
-            return;
-        } else
-#endif
-        {
-        SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
 
         TileScheduler scheduler(reinterpret_cast<typename TileScheduler::SharedStorage*>(&shared_storage.smem_scheduler));
         // Initialize matmul objects.
@@ -359,7 +299,6 @@ public:
                 // Write 0 to gO and -inf to gLSE.
                 epilogue.store_zero(params.epilogue, threadIdx.x, block_coord);
             }
-        }
         }
 
     }

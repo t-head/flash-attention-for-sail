@@ -7,13 +7,6 @@
 
 #include <tuple>
 
-#ifdef USE_PPU
-// Deterministic varlen MHA keeps the 48-row tile for its ordered dQ reductions.
-constexpr int tile_size_bwd_sm89_hdim128_m(bool softcap, bool deterministic, bool varlen_mha) {
-    return softcap || (deterministic && varlen_mha) ? 48 : 64;
-}
-#endif
-
 // Return {kBlockM, kBlockN, MmaPV_is_RS, IntraWGOverlap}
 constexpr std::tuple<int, int, bool, bool> tile_size_fwd_sm90(
         int headdim, int headdim_v, bool is_causal, bool is_local, int element_size=2,

@@ -178,8 +178,7 @@ if not SKIP_CUDA_BUILD:
     sources_bwd_sm80 = [f"instantiations/flash_bwd_hdim{hdim}_{dtype}{softcap}_sm80.cu"
                         for hdim, dtype, softcap in itertools.product(HEAD_DIMENSIONS_BWD, DTYPE_BWD, SOFTCAP)]
 
-    if USE_PPU and 128 in HEAD_DIMENSIONS_FWD_SM80:
-        sources_fwd_sm80.append("instantiations/flash_fwd_hdim128_team_sm80.cu")
+    if USE_PPU and 128 in HEAD_DIMENSIONS_BWD:
         sources_bwd_sm80.append("instantiations/flash_bwd_hdim128_dense_sm80.cu")
         if not DISABLE_VARLEN:
             sources_bwd_sm80.append("instantiations/flash_bwd_hdim128_causal_varlen_sm80.cu")
@@ -278,7 +277,11 @@ class CachedWheelsCommand(_bdist_wheel):
 
 
 class PerSourceBuildExtension(BuildExtension):
-    """Apply per-source compiler flags to HD128 kernels."""
+    """
+    BuildExtension that adds -mllvm -ppu-register-margin=2 only for backward
+    headdim 128 CUDA sources. This is done by post-processing the ninja build
+    file to add per-source cuda_post_cflags overrides.
+    """
 
     def build_extensions(self):
         import torch.utils.cpp_extension as torch_ext
@@ -303,6 +306,7 @@ class PerSourceBuildExtension(BuildExtension):
             lines = f.read().splitlines()
 
         new_lines = []
+        margin_flags = f"-mllvm -ppu-register-margin=1"
         for line in lines:
             new_lines.append(line)
             # Match build statements for cuda_compile rules (e.g. cuda_compile,
@@ -313,11 +317,8 @@ class PerSourceBuildExtension(BuildExtension):
                 parts = line.split()
                 if len(parts) >= 4 and parts[2].startswith("cuda_compile"):
                     src = os.path.basename(parts[3])
-                    if src == "flash_fwd_hdim128_team_sm80.cu":
-                        new_lines.append("  cuda_post_cflags = $cuda_post_cflags -mllvm -ppu-patch-fence-ppu=true"
-                                         " -mllvm -ppu-pref-mma-reuse=true")
-                    elif src.startswith("flash_bwd_hdim128_") and src.endswith(".cu"):
-                        flags = "-mllvm -ppu-register-margin=1"
+                    if src.startswith("flash_bwd_hdim128_") and src.endswith(".cu"):
+                        flags = margin_flags
                         if src == "flash_bwd_hdim128_dense_sm80.cu":
                             flags += " -mllvm -misched-bottomup=true -mllvm -ppu-mma-result-tie-strictly-unique-use=true"
                         new_lines.append(f"  cuda_post_cflags = $cuda_post_cflags {flags}")

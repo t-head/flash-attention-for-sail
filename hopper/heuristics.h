@@ -7,64 +7,6 @@
 
 #include <vector>
 
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-#include <cmath>
-#include "flash.h"
-
-inline int64_t hd128_team_cta_count(int64_t seqlen_q, int h, int b) {
-    int64_t const m_blocks = (seqlen_q + 127) / 128;
-    if (h % 4 == 0) { return m_blocks * (h / 4) * b; }
-    if (h % 2 == 0) { return ((m_blocks + 1) / 2) * (h / 2) * b; }
-    return ((m_blocks + 3) / 4) * h * b;
-}
-
-inline bool should_use_hd128_team(Flash_fwd_params const& p, bool varlen) {
-    // When Q is longer than K, fully masked query tiles reduce the useful causal work.
-    int const min_seqlen_k = p.is_local ? 1024
-        : !p.is_causal ? 1536
-        : varlen ? 3072
-        : (p.is_bf16 && p.seqlen_q <= p.seqlen_k ? 768 : 3840);
-    int64_t const m_blocks = (int64_t(p.seqlen_q) + 127) / 128;
-    int64_t const m_groups = p.h % 4 == 0 ? m_blocks
-        : p.h % 2 == 0 ? (m_blocks + 1) / 2
-        : (m_blocks + 3) / 4;
-    if (p.h <= 0 || m_groups <= 0 || m_groups > 65535 || p.b > 65535) { return false; }
-    if (p.h % 4 != 0 && m_blocks < (p.h % 2 == 0 ? 2 : 4)) { return false; }
-    if (p.is_local && (int64_t(p.window_size_left) + p.window_size_right) < 512) { return false; }
-    int64_t const ctas = hd128_team_cta_count(p.seqlen_q, p.h, p.b);
-    bool const enough_ctas = (ctas * 100 >= 134LL * p.num_sm)
-        || (!p.is_causal && !p.is_local && !varlen && p.is_bf16 && p.seqlen_k >= 8192
-            && ctas * 100 >= 80LL * p.num_sm && ctas <= p.num_sm);
-    return p.d == 128 && p.dv == 128 && p.seqlen_k >= min_seqlen_k
-        && enough_ctas && p.scale_softmax > 0.f && std::isfinite(p.scale_softmax)
-        && !p.kv_batch_idx && !p.s_aux_ptr && !p.qv_ptr && !p.rotary_cos_ptr && !p.rotary_sin_ptr
-        && !p.attention_chunk && !p.leftpad_k;
-}
-
-inline bool should_use_hd128_paged_team(Flash_fwd_params const& p) {
-    if (p.d != 128 || p.dv != 128 || p.h <= 0 || p.h % 4 != 0) { return false; }
-    if (!p.page_table || p.page_size <= 0 || p.page_size % 16 != 0) { return false; }
-    if (!p.cu_seqlens_q || !p.seqused_k || p.cu_seqlens_k || p.seqused_q) { return false; }
-    if (!p.is_causal && !p.is_local) { return false; }
-    if (p.is_local && ((int64_t(p.window_size_left) + p.window_size_right) < 1024 || p.seqlen_q < 1024)) { return false; }
-    if (p.is_e4m3) { return false; }
-    int const min_sq = (p.h >= 8 * p.h_k) ? 2048 : 512;
-    if (p.seqlen_q < min_sq || p.total_q < 512) { return false; }
-    // Keep mixed decode+prefill (D+P) on PackGQA (including long-KV decode alongside prefill).
-    if (p.total_q * 2 < int64_t(p.b) * p.seqlen_q) { return false; }
-    if (p.b > 1 && int64_t(p.seqlen_k) > 2LL * p.seqlen_q) { return false; }
-    int64_t const m_blocks = (int64_t(p.seqlen_q) + 127) / 128;
-    if (m_blocks <= 0 || m_blocks > 65535 || p.b > 65535) { return false; }
-    int64_t const est_m = (int64_t(p.total_q) + 127LL * p.b) / 128;
-    if (est_m * (p.h / 4) < int64_t(p.num_sm)) { return false; }
-    return p.scale_softmax > 0.f && std::isfinite(p.scale_softmax)
-        && !p.kv_batch_idx && !p.s_aux_ptr && !p.qv_ptr && !p.rotary_cos_ptr && !p.rotary_sin_ptr
-        && !p.attention_chunk && !p.leftpad_k && !p.knew_ptr && !p.is_qsa && p.num_splits == 1
-        && p.softcap == 0.f && !p.use_kblockm_16 && p.v_dim_stride == 1;
-}
-
-#endif
-
 #ifdef USE_PPU
 inline bool should_pack_gqa(bool varlen_q, int seqlen_q, int num_qhead, int num_khead, int blockM_nopack, int blockM_pack, int num_SMs) {
     // If varlen, we don't actually know seqlen_q but only max_seqlen_q.

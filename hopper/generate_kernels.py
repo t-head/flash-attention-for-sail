@@ -122,6 +122,7 @@ void run_mha_bwd_<86, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, 
 #endif
 """
 
+
 KERNEL_IMPL_TEMPLATE_HD128_SM89 = """#include "flash_{DIRECTION}_launch_template.h"
 
 #if {GUARD}
@@ -262,40 +263,38 @@ def main(output_dir: Optional[str]) -> None:
         write_kernel(kernel, output_dir)
     for kernel in batch_softcap(kernels_all):
         write_kernel(kernel, output_dir)
-    def fmt_launchers(direction, launchers, dtype):
-        lines = []
-        for entry in launchers:
-            launcher, lguard = (entry, None) if isinstance(entry, str) else entry
-            stmt = f"template void {launcher.format(dtype=dtype)}(Flash_{direction}_params &params, hggcStream_t stream);"
-            if lguard:
-                lines.extend((f"#if {lguard}", stmt, "#endif"))
-            else:
-                lines.append(stmt)
-        return "\n".join(lines)
-
-    for direction, variant, guard, launchers in (
-        ("fwd", "team", "defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)", (
-            "run_mha_fwd_hdim128_team_sm89<{dtype}>",
-            ("run_mha_fwd_hdim128_paged_team_sm89<{dtype}>",
-             "!defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN)"),
-        )),
-        ("bwd", "dense", "defined(USE_PPU)", (
-            "run_mha_bwd_hdim128_dense_sm89<{dtype}>",
-        )),
-        ("bwd", "causal_varlen", "defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_VARLEN)", (
-            "run_mha_bwd_hdim128_tuned_sm89<{dtype}, true, false, true>",
-            ("run_mha_bwd_hdim128_tuned_sm89<{dtype}, false, true, true>",
-             "!defined(FLASHATTENTION_DISABLE_LOCAL)"),
-        )),
-    ):
-        bf16_lines = fmt_launchers(direction, launchers, "cutlass::bfloat16_t")
-        fp16_lines = fmt_launchers(direction, launchers, "cutlass::half_t")
-        template = KERNEL_IMPL_TEMPLATE_HD128_SM89.format(
-            DIRECTION=direction, GUARD=guard, BF16=bf16_lines, FP16=fp16_lines,
+    for filename, direction, guard, bf16, fp16 in [
+        (
+            "flash_bwd_hdim128_dense_sm80.cu",
+            "bwd",
+            "defined(USE_PPU)",
+            "template void run_mha_bwd_hdim128_dense_sm89<cutlass::bfloat16_t>(Flash_bwd_params &params, hggcStream_t stream);",
+            "template void run_mha_bwd_hdim128_dense_sm89<cutlass::half_t>(Flash_bwd_params &params, hggcStream_t stream);",
+        ),
+        (
+            "flash_bwd_hdim128_causal_varlen_sm80.cu",
+            "bwd",
+            "defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_VARLEN)",
+            "template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, true, false, true>(Flash_bwd_params &params, hggcStream_t stream);\n"
+            "#if !defined(FLASHATTENTION_DISABLE_LOCAL)\n"
+            "template void run_mha_bwd_hdim128_tuned_sm89<cutlass::bfloat16_t, false, true, true>(Flash_bwd_params &params, hggcStream_t stream);\n"
+            "#endif",
+            "template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, true, false, true>(Flash_bwd_params &params, hggcStream_t stream);\n"
+            "#if !defined(FLASHATTENTION_DISABLE_LOCAL)\n"
+            "template void run_mha_bwd_hdim128_tuned_sm89<cutlass::half_t, false, true, true>(Flash_bwd_params &params, hggcStream_t stream);\n"
+            "#endif",
+        ),
+    ]:
+        write_kernel(
+            KERNEL_BATCH(
+                KERNEL_IMPL_TEMPLATE_HD128_SM89.format(
+                    DIRECTION=direction, GUARD=guard, BF16=bf16, FP16=fp16
+                ),
+                filename,
+            ),
+            output_dir,
+            copyright_notice="// Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.\n",
         )
-        kernel = KERNEL_BATCH(template, f"flash_{direction}_hdim128_{variant}_sm80.cu")
-        write_kernel(kernel, output_dir,
-                     copyright_notice="// Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.\n")
 
 
 if __name__ == "__main__":

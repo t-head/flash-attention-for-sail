@@ -37,7 +37,8 @@ def round_multiple(x, m):
     return (x + m - 1) // m * m
 
 
-def _flash_attn_forward_impl(
+@torch.library.custom_op("flash_attn_3_ops::_flash_attn_forward", mutates_args=(), device_types="cuda")
+def _flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -130,23 +131,6 @@ def _flash_attn_forward_impl(
     out_accum = rest[0] if len(rest) > 0 and rest[0] is not None else torch.tensor([], device=out.device)
     softmax_lse_accum = rest[1] if len(rest) > 1 and rest[1] is not None else torch.tensor([], device=out.device)
     return out, softmax_lse, out_accum, softmax_lse_accum
-
-
-_flash_attn_forward_op = torch.library.custom_op(
-    "flash_attn_3_ops::_flash_attn_forward", _flash_attn_forward_impl, mutates_args=(), device_types="cuda",
-)
-
-
-def _flash_attn_forward(q, k, v, k_new=None, v_new=None, qv=None, out_=None, *args, **kwargs):
-    if out_ is not None:
-        # A functional custom op cannot return its caller's output buffer.
-        if torch.compiler.is_compiling() or (torch.is_grad_enabled() and any(
-            isinstance(t, torch.Tensor) and t.requires_grad
-            for t in (q, k, v, k_new, v_new, qv, out_, *args, *kwargs.values())
-        )):
-            raise NotImplementedError("preallocated FA3 output is supported in eager inference")
-        return _flash_attn_forward_impl(q, k, v, k_new, v_new, qv, out_, *args, **kwargs)
-    return _flash_attn_forward_op(q, k, v, k_new, v_new, qv, None, *args, **kwargs)
 
 
 @torch.library.register_fake("flash_attn_3_ops::_flash_attn_forward")
@@ -348,21 +332,20 @@ def _flash_attn_backward_fake(
     if not is_varlen_q:
         batch_size = q.size(0)
         seqlen_q = q.size(1)
+        seqlen_k = k.size(1)
         total_q = batch_size * q.size(1)
     else:
         batch_size = cu_seqlens_q.size(0) - 1
         total_q = q.size(0)
         seqlen_q = max_seqlen_q
+        seqlen_k = max_seqlen_k
 
     head_size = q.size(-1)
     head_size_v = v.size(-1)
     head_size_rounded = round_up_headdim(max(head_size, head_size_v))
 
+    # PPU kBlockM: matches the hdim64/96 backward tiles in mha_bwd (hdim64 softcap keeps 128)
     kBlockM = 128 if head_size_rounded <= 64 and softcap > 0.0 else 64
-    # Match tile_size_bwd_sm89_hdim128_m for the exact HD128 tile.
-    if head_size == head_size_v == 128 and (softcap > 0.0 or (deterministic and is_varlen and q.size(-2) == k.size(-2))):
-        if q.is_cuda and torch.cuda.get_device_capability(q.device) == (8, 9):
-            kBlockM = 48
 
     num_heads = q.shape[-2]
     seqlen_q_rounded = round_multiple(seqlen_q, kBlockM)
@@ -516,7 +499,7 @@ def _backward(ctx, dout, *grads):
     return dq, dk, dv, *((None,) * (ninputs - 3))
 
 
-_flash_attn_forward_op.register_autograd(_backward, setup_context=setup_context)
+_flash_attn_forward.register_autograd(_backward, setup_context=setup_context)
 
 
 class FlashAttnQKVPackedFunc(torch.autograd.Function):

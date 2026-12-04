@@ -29,6 +29,42 @@
 namespace cute {
 
 // Forward declaration (primary template)
+#if USE_AIU
+// Rebase each partition once per warp so the fragment loads use static offsets.
+struct HD128TsmBase {
+    int address;
+    void* smem;
+    CUTE_HOST_DEVICE void* get() const { return smem; }
+};
+
+// TSM loads use 16-byte addresses and offsets in 16-bit elements.
+CUTE_HOST_DEVICE int tsm_load_address(void const* base, int offset) {
+    return reinterpret_cast<uintptr_t>(static_cast<uint16_t const*>(base) + offset) >> 4;
+}
+
+CUTE_HOST_DEVICE int tsm_load_address(int base, int offset) {
+    return base + (offset >> 3);
+}
+
+template<class Op, bool Opaque, class Tensor, int... I>
+CUTE_HOST_DEVICE auto hd128_rebase_tsm(Tensor const& src, seq<I...>) {
+    auto const& it = src.data();
+    using Coord = std::decay_t<decltype(it.coord_)>;
+    auto runtime = [](auto x) { return is_static<decltype(x)>::value ? 0 : int(x); };
+    auto clear_runtime = [](auto&& x) { if constexpr (!is_static<std::decay_t<decltype(x)>>::value) { x = 0; } };
+    int address = (reinterpret_cast<uintptr_t>(it.ptr_.get()) >> 4) + (Op::offset(runtime(get<I>(it.coord_))...) >> 3);
+    if constexpr (Opaque) { asm volatile("" : "+r"(address)); }
+    Coord coord = it.coord_;
+    (clear_runtime(get<I>(coord)), ...);
+    return make_tensor(PtrArithmeticTupleMixIterator<Coord, HD128TsmBase>(coord, HD128TsmBase{address, it.ptr_.get()}), src.layout());
+}
+
+template<class Op, bool Opaque = true, class Tensor>
+CUTE_HOST_DEVICE auto hd128_rebase_tsm(Tensor const& src) {
+    return hd128_rebase_tsm<Op, Opaque>(src, tuple_seq<std::decay_t<decltype(src.data().coord_)>>{});
+}
+#endif
+
 template <typename Element, int CUBE_H, int CUBE_W, int BlockH, int BlockW,
           bool Swap, bool Trans, int InstNum, bool Cvt,
           int LBO, int SBO, bool SHUFFLING_GAIT = false>
@@ -187,11 +223,59 @@ CUTLASS_DEVICE void copy_cvt_piece(Element* smem, Element const* gmem, Descripto
 }
 #endif
 
+template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
+         int PrefetchK=0, bool BPreloaded=false,
+         typename Tensor0, typename Tensor1,
+         typename Tensor2, typename Tensor3, typename Tensor4,
+         typename TiledMma, typename TiledCopyA, typename TiledCopyB,
+         typename ThrCopyA, typename ThrCopyB, typename Hook = std::nullptr_t>
+CUTLASS_DEVICE void gemm_sm80_bwd(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsA,
+                                  Tensor4 const& tCsB, TiledMma tiled_mma,
+                                  TiledCopyA smem_tiled_copy_A, TiledCopyB smem_tiled_copy_B,
+                                  ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B, Hook fn) {
+    if constexpr (PrefetchK == 0 && !BPreloaded) {
+        flash::gemm_sm80<A_in_regs, B_in_regs, SwapAB>(
+            acc, tCrA, tCrB, tCsA, tCsB, tiled_mma,
+            smem_tiled_copy_A, smem_tiled_copy_B, smem_thr_copy_A, smem_thr_copy_B, fn);
+    } else if constexpr (SwapAB) {
+        static_assert(!BPreloaded);
+        gemm_sm80_bwd<B_in_regs, A_in_regs, false, PrefetchK, false>(
+            acc, tCrB, tCrA, tCsB, tCsA, tiled_mma,
+            smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
+    } else {
+        CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(acc));
+        CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(acc));
+        CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));
+        Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
+        CUTE_STATIC_ASSERT_V(size<1>(tCsA) == size<1>(tCrA_copy_view));
+        Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
+        CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));
+        constexpr int Depth = PrefetchK > 0 ? PrefetchK : 1;
+        #pragma unroll
+        for (int i = 0; i < cute::min(Depth, int(size<2>(tCrA))); ++i) {
+            if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i), tCrA_copy_view(_, _, i)); }
+            if (!B_in_regs && (!BPreloaded || i != 0)) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i)); }
+        }
+        #pragma unroll
+        for (int i = 0; i < size<2>(tCrA); ++i) {
+            if (i + Depth < size<2>(tCrA)) {
+                if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i + Depth), tCrA_copy_view(_, _, i + Depth)); }
+                if (!B_in_regs) { cute::copy(smem_tiled_copy_B, tCsB(_, _, i + Depth), tCrB_copy_view(_, _, i + Depth)); }
+            }
+            if constexpr (!std::is_same_v<Hook, std::nullptr_t>) {
+                if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, int(size<2>(tCrA))); }
+                else if (i == 0) { fn(); }
+            }
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    }
+}
+
 template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false, bool TunedSchedule=false, bool CheckTail=TunedSchedule>
+        bool V_in_regs=false, bool TunedSchedule=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -1313,7 +1397,7 @@ struct CollectiveMainloopBwdSm80 {
                             rows_left - n * kAiuTileH);
                     }
                 };
-                if constexpr (CheckTail) {
+                if constexpr (TunedSchedule) {
                     if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
@@ -1369,7 +1453,7 @@ struct CollectiveMainloopBwdSm80 {
                             rows_left - n * kAiuTileH);
                     }
                 };
-                if constexpr (CheckTail) {
+                if constexpr (TunedSchedule) {
                     if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
@@ -1478,7 +1562,7 @@ struct CollectiveMainloopBwdSm80 {
                         offset += kSmemMHalfDelta;
                     }
                 };
-                if constexpr (CheckTail) {
+                if constexpr (TunedSchedule) {
                     if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
@@ -1581,7 +1665,7 @@ struct CollectiveMainloopBwdSm80 {
                         offset += kSmemMHalfDelta;
                     }
                 };
-                if constexpr (CheckTail) {
+                if constexpr (TunedSchedule) {
                     if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
@@ -1735,7 +1819,7 @@ struct CollectiveMainloopBwdSm80 {
             // if (cute::thread0()) { print(tiled_mma_SdP); print(tSrS); printf("\n"); print(tSrQ); printf("\n"); print(tSrK); printf("\n"); print(tSsQ); printf("\n"); print(tSsK); printf("\n"); }
             /** recompute s=Q*K^T */
             auto score_gemm = [&](auto hook) {
-                flash::gemm_sm80<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB, 1, TunedSchedule ? 1 : 0, false, TunedSchedule>(
+                flash::gemm_sm80_bwd<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB, TunedSchedule ? 1 : 0, TunedSchedule>(
                     tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
                     tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
             };
@@ -1823,7 +1907,7 @@ struct CollectiveMainloopBwdSm80 {
             }();
             Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
             Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
-            flash::gemm_sm80<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB, 1, HD128PrefetchDP>(
+            flash::gemm_sm80_bwd<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB, HD128PrefetchDP>(
                 tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
             /** D=rowsum(dO) step1: reduce row data inside a warp range*/
@@ -1900,7 +1984,7 @@ struct CollectiveMainloopBwdSm80 {
                     flash::gemm_rs_sm80(tdVrdV, tdVrP, tdVrdO, tdVsdO_cur, tiled_mma_dKV, smem_tiled_copy_QdOt, smem_thr_copy_QdOt);
                 } else {
                     Tensor tdVrP = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(thr_mma_dKV, sPt);
-                    flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, dKV_swapAB, 1, HD128PrefetchDKV>(
+                    flash::gemm_sm80_bwd<false /*A_in_regs*/, false /*B_in_regs*/, dKV_swapAB, HD128PrefetchDKV>(
                         tdVrdV, tdVrP, tdVrdO, tdVsPt, tdVsdO_cur,
                         tiled_mma_dKV, smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt, hook);
                 }
@@ -1920,7 +2004,7 @@ struct CollectiveMainloopBwdSm80 {
                 clear(tdQrdQ);
                 Tensor tdQrdS = mma_partition_fragment_AB</*A=*/!dQ_swapAB>(thr_mma_dQ, sdS);
                 Tensor tdQrK = mma_partition_fragment_AB</*A=*/dQ_swapAB>(thr_mma_dQ, sKt);
-                flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, dQ_swapAB, 1, HD128PrefetchDQ>(
+                flash::gemm_sm80_bwd<false /*A_in_regs*/, false /*B_in_regs*/, dQ_swapAB, HD128PrefetchDQ>(
                     tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                     // smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, load_dO_next);
                     smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
@@ -2002,7 +2086,7 @@ struct CollectiveMainloopBwdSm80 {
                     flash::gemm_rs_sm80(tdKrdK, tdKrdS, tdKrQ, tdKsQ_cur, tiled_mma_dKV, smem_tiled_copy_QdOt, smem_thr_copy_QdOt);
                 } else {
                     Tensor tdKrdS = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(thr_mma_dKV, sdSt);
-                    flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, dKV_swapAB, 1, HD128PrefetchDKV>(
+                    flash::gemm_sm80_bwd<false /*A_in_regs*/, false /*B_in_regs*/, dKV_swapAB, HD128PrefetchDKV>(
                         tdKrdK, tdKrdS, tdKrQ, tdKsdSt, tdKsQ_cur,
                         tiled_mma_dKV, smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt, hook);
                 }
@@ -2112,7 +2196,7 @@ struct CollectiveMainloopBwdSm80 {
             if constexpr (TunedSchedule) {
                 if (partial_k || ((Is_causal || Is_local) && m_block < diagonal_end)
                     || (Is_local && m_block >= local_left_start)) {
-                    mask.template apply<true, Is_causal, Is_local, false /*Has_chunk*/>(tSrS, m_block, n_block);
+                    mask.template apply<true, Is_causal, Is_local>(tSrS, m_block, n_block);
                 }
             } else { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); }
         };
