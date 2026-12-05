@@ -186,6 +186,10 @@ if not SKIP_CUDA_BUILD:
         + (sources_fwd_sm80 if not DISABLE_SM8x else [])
         + (sources_bwd_sm80 if not DISABLE_SM8x else [])
     )
+    if not (DISABLE_SM8x or DISABLE_HDIM256 or DISABLE_VARLEN):
+        sources += ["flash_fwd_d256_training_sm89.cu"]
+        if not DISABLE_BACKWARD:
+            sources += ["flash_bwd_d256_training_sm89.cu"]
     if not DISABLE_SPLIT:
         sources += ["flash_fwd_combine.cu"]
     sources += ["flash_prepare_scheduler.cu"]
