@@ -329,8 +329,11 @@ class PerSourceBuildExtension(BuildExtension):
                 if len(parts) >= 4 and parts[2].startswith("cuda_compile"):
                     src = parts[3]
                     if "flash_bwd_hdim128_" in src and src.endswith(".cu"):
+                        flags = margin_flags
+                        if "_softcap_" not in src:
+                            flags += " -mllvm -misched-bottomup=true -mllvm -ppu-mma-result-tie-strictly-unique-use=true"
                         new_lines.append(
-                            f"  cuda_post_cflags = $cuda_post_cflags {margin_flags}"
+                            f"  cuda_post_cflags = $cuda_post_cflags {flags}"
                         )
 
         with open(path, "w") as f:

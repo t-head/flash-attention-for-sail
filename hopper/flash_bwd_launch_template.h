@@ -35,7 +35,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-          bool V_in_regs=false>
+          bool V_in_regs=false, bool TunedSchedule=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     using ElementAccum = float;
@@ -98,13 +98,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, TunedSchedule>
     >;
 #else
     using CollectiveMainloop =
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, TunedSchedule>;
 #endif
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
@@ -332,13 +332,26 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 
 }
 
+#ifdef USE_PPU
+template<typename T, bool Is_causal, bool Is_local>
+void run_mha_bwd_hdim128_tuned_sm89(Flash_bwd_params &params, hggcStream_t stream) {
+    VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
+        BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
+            run_flash_bwd<89, 128, 64, 128, T, Is_causal, Is_local, false /*Has_softcap*/,
+                Varlen, false /*Deterministic*/, GQA, 1, 2, false, false, false, 2, 2, 2, 2, false,
+                true /*TunedSchedule*/>(params, stream);
+        });
+    });
+}
+#endif
+
 template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_causal, bool Is_local, bool Has_softcap,
          int Stages_dO=2, int Stages_dS_or_QSm80=2,
          bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
          int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
          bool V_in_regs=false>
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
-    VARLEN_SWITCH(params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr, Varlen, [&] {
+    VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
         BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
             // Sliding-window (local) tiles skip a different m_block range per n_block, which the
             // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
@@ -422,7 +435,22 @@ void run_mha_bwd_hdim128(Flash_bwd_params &params, hggcStream_t stream) {
             // (e.g. headdim 64 with headdim_v 128).  flash_api.cpp mirrors this condition when it
             // computes kBlockM / kBlockN.
             if (params.d == 128 && params.dv == 128) {
-                run_mha_bwd_dispatch<Arch, T, 48, 128, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 1, 2, 1, false>(params, stream);
+                if constexpr (Arch == 89 && !Has_softcap) {
+                    if constexpr (Is_local) {
+                        run_mha_bwd_hdim128_tuned_sm89<T, Is_causal, Is_local>(params, stream);
+                    } else if (!params.deterministic) {
+                        run_mha_bwd_hdim128_tuned_sm89<T, Is_causal, Is_local>(params, stream);
+                    } else {
+                        VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
+                            BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
+                                run_flash_bwd<89, 128, 48, 128, T, Is_causal, false /*Is_local*/, false /*Has_softcap*/,
+                                    Varlen, true /*Deterministic*/, GQA, 1, 2, false, false, false, 2, 1, 2, 1, false>(params, stream);
+                            });
+                        });
+                    }
+                } else {
+                    run_mha_bwd_dispatch<Arch, T, 48, 128, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 1, 2, 1, false>(params, stream);
+                }
             } else {
                 run_mha_bwd_dispatch<Arch, T, 64, 96, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 4, 2, 2, false>(params, stream);
             }

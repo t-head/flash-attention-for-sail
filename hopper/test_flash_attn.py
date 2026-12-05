@@ -1163,6 +1163,84 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+
+@pytest.mark.skipif(DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE" or 128 not in COMPILED_HDIMS, reason="requires backward and varlen")
+@pytest.mark.parametrize("packed", [(False, False, False), (True, False, False), (False, True, True)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_flash_attn_bwd_seqused(packed, causal):
+    # Backward with seqused_q/seqused_k, both padded and mixed with cu_seqlens.
+    torch.manual_seed(0)
+    q_lengths = [64, 17, 131]
+    k_lengths = [70, 33, 195]
+    batch_size, max_q, max_k, heads, kv_heads, d = len(q_lengths), 192, 256, 4, 2, 128
+    padded = [torch.randn(batch_size, s, h, d, device="cuda", dtype=torch.bfloat16)
+              for s, h in ((max_q, heads), (max_k, kv_heads), (max_k, kv_heads))]
+    dout = torch.randn_like(padded[0])
+    cu_q = torch.tensor([0, *itertools.accumulate(q_lengths)], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, *itertools.accumulate(k_lengths)], device="cuda", dtype=torch.int32)
+    seq_q = torch.tensor(q_lengths, device="cuda", dtype=torch.int32)
+    seq_k = torch.tensor(k_lengths, device="cuda", dtype=torch.int32)
+
+    def pack(tensor, lengths, is_packed):
+        if not is_packed:
+            return tensor.detach().clone()
+        return torch.cat([tensor[i, :n] for i, n in enumerate(lengths)], dim=0).detach().clone()
+
+    def valid(tensor, batch, lengths, is_packed):
+        if not is_packed:
+            return tensor[batch : batch + 1, : lengths[batch]]
+        start = sum(lengths[:batch])
+        return tensor[start : start + lengths[batch]].unsqueeze(0)
+
+    inputs = [pack(x, ls, p).requires_grad_() for x, ls, p in zip(padded, (q_lengths, k_lengths, k_lengths), packed)]
+    dout_in = pack(dout, q_lengths, packed[0])
+    if any(packed):
+        out = flash_attn_varlen_func(
+            *inputs,
+            cu_q if packed[0] else None,
+            cu_k if packed[1] else None,
+            max(q_lengths),
+            max(k_lengths),
+            seqused_q=None if packed[0] else seq_q,
+            seqused_k=None if packed[1] else seq_k,
+            causal=causal,
+        )
+        grads = torch.autograd.grad(out, inputs, dout_in)
+    else:
+        out, lse = torch.ops.flash_attn_3.fwd(
+            *inputs,
+            seqused_q=seq_q,
+            seqused_k=seq_k,
+            softmax_scale=d ** -0.5,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=0 if causal else -1,
+            num_splits=1,
+        )[:2]
+        dq, dk, dv = [torch.empty_like(x) for x in inputs]
+        torch.ops.flash_attn_3.bwd(
+            dout_in, *inputs, out, lse, dq, dk, dv,
+            seqused_q=seq_q,
+            seqused_k=seq_k,
+            softmax_scale=d ** -0.5,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=0 if causal else -1,
+        )
+        grads = (dq, dk, dv)
+
+    lengths = (q_lengths, k_lengths, k_lengths)
+    for batch in range(batch_size):
+        refs = [valid(x, batch, ls, False).float().requires_grad_() for x, ls in zip(padded, lengths)]
+        out_ref, _ = attention_ref(*refs, causal=causal)
+        grads_ref = torch.autograd.grad(out_ref, refs, valid(dout, batch, q_lengths, False))
+        for got, want, ls, p in zip(grads, grads_ref, lengths, packed):
+            actual = valid(got, batch, ls, p).float()
+            assert (actual - want).norm() < 0.015 * want.norm()
+        for grad, ls, p in zip(grads, lengths, packed):
+            if not p:
+                assert grad[batch, ls[batch]:].count_nonzero() == 0
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.
