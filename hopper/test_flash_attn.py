@@ -1163,6 +1163,34 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+@pytest.mark.skipif(
+    cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires SM89 D256 varlen backward",
+)
+def test_d256_varlen_bwd_accumulator_contract():
+    seqlen = 32768
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    q = torch.randn(seqlen, 16, 256, **options)
+    k = torch.randn(seqlen, 2, 256, **options)
+    v = torch.randn_like(k)
+    cu = torch.tensor([0, seqlen], device=q.device, dtype=torch.int32)
+    out, lse = flash_attn_varlen_func(q, k, v, cu, cu, seqlen, seqlen, causal=True, return_attn_probs=True)
+    dout = torch.randn_like(out)
+    bwd_options = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=seqlen, max_seqlen_k=seqlen,
+                       is_causal=True, deterministic=True)
+
+    accumulators = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **bwd_options)[5:]
+    assert tuple(t.shape for t in accumulators) == (
+        (16, (seqlen + 64) * 256), (2, seqlen + 128, 256), (2, seqlen + 128, 256)
+    )
+    assert all(t.dtype == torch.float32 for t in accumulators)
+    del accumulators
+
+    result = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **bwd_options, return_accumulators=False)
+    assert result[5:] == (None, None, None)
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.
