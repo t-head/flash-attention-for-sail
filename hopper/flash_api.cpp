@@ -1050,6 +1050,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         , bool qsa_allow_aiu = false
         , bool deterministic = false
         ) {
+    CHECK_DEVICE(q);
+    const at::cuda::CUDAGuard device_guard(q.device());
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     bool is_sm89 = (dprops->major == 8) && (dprops->minor == 9);
@@ -1067,7 +1069,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
     TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
 
-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(k); CHECK_DEVICE(v);
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -1328,10 +1330,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     int const head_size_v_rounded = head_size_v == head_size ? head_size_rounded : round_up_headdimv(head_size_v);
     int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
     int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
-
-    // Otherwise the kernel will be launched from device 0
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
 
     at::Tensor softmax_lse;
 #ifndef FA3_HLLM_BUILD
@@ -1882,11 +1880,18 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
+        bool launched = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-        bool const launched_tail = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
-        if (!launched_tail)
+        launched = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
 #endif
-        { run_mha_fwd(params, stream); }
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+        // The four-team single-tile grid cannot honor a reduced CU budget.
+        if (!launched && sm_margin == 0) {
+            launched = try_d256_training_fwd(params, stream);
+        }
+#endif
+        if (!launched) { run_mha_fwd(params, stream); }
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
@@ -2011,13 +2016,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     int64_t window_size_right,
     double softcap,
     bool deterministic,
-    int64_t sm_margin
+    int64_t sm_margin,
+    bool return_accumulators
 ) {
 
     #ifdef FLASHATTENTION_DISABLE_BACKWARD
         TORCH_CHECK(false, "This flash attention build does not support backward.");
     #endif
 
+    CHECK_DEVICE(q);
+    const at::cuda::CUDAGuard device_guard(q.device());
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
@@ -2030,7 +2038,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     TORCH_CHECK(out.dtype() == q_type, "query and out must have the same dtype");
     TORCH_CHECK(dout.dtype() == q_type, "query and dout must have the same dtype");
 
-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(k); CHECK_DEVICE(v);
     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -2089,7 +2097,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // If we don't have is_causal here matching params.is_causal, we might get the wrong kBlockM (and cause IMA).
     is_causal = window_size_left < 0 && window_size_right == 0;
 
-    int const arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
+    int const arch = dprops->major * 10 + dprops->minor;
     int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
     int const head_size_v_rounded = head_size_rounded;
 #ifdef USE_PPU
@@ -2229,10 +2237,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         dv = torch::empty_like(v);
     }
 
-    // Otherwise the kernel will be launched from device 0
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
-
     auto opts = q.options();
     // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
     // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
@@ -2242,8 +2246,27 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // Only enable on sm89 with hdim128/256 and when the CVT tiles are actually used (see
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    // The specialized kernels use private accumulator layouts.
+    bool const d256_training = !return_accumulators && arch == 89 && q_type == torch::kBFloat16
+        && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
+        && is_varlen_q && is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && batch_size == 1 && total_q == total_k && total_q == seqlen_q && total_k == seqlen_k
+        && total_q >= 32768 && total_q <= 131072 && is_causal && softcap == 0.0;
+#else
+    constexpr bool d256_training = false;
+#endif
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 128 || head_size_rounded == 256);
+    const auto aligned_contiguous = [](at::Tensor const& tensor) {
+        // Contiguous views can have a storage offset that breaks vector-load alignment.
+        return tensor.is_contiguous() && reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0;
+    };
+    bool const unpadded_d256 = d256_training && aligned_contiguous(q) && aligned_contiguous(k)
+        && aligned_contiguous(v) && aligned_contiguous(dout) && aligned_contiguous(out);
+    bool const enable_bwd_seqlen_padding = !unpadded_d256 && arch == 89 && use_cvt_tiles
+        && (head_size_rounded == 128 || head_size_rounded == 256);
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2300,12 +2323,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_lse_log2 = torch::empty({num_heads, total_q_padded_rounded}, opts.dtype(at::kFloat));
     }
     at::Tensor dq_accum, dk_accum, dv_accum;
-    if (!is_varlen) {
+    bool const phased_d256 = d256_training && deterministic;
+    if (!phased_d256 && !is_varlen) {
         dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
-    } else {
+    } else if (!phased_d256) {
         dq_accum = torch::empty({num_heads, total_q_padded_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     }
-    if (num_heads_k != num_heads) {  // MQA / GQA
+    if (num_heads_k != num_heads && !phased_d256) {  // MQA / GQA
         if (!is_varlen) {
             dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
@@ -2328,9 +2352,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                      !is_varlen_k ? nullptr : cu_seqlens_k.data_ptr(),
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
-                     dq_accum.data_ptr(),
-                     num_heads_k != num_heads ? dk_accum.data_ptr() : nullptr,
-                     num_heads_k != num_heads ? dv_accum.data_ptr() : nullptr,
+                     dq_accum.defined() ? dq_accum.data_ptr() : nullptr,
+                     dk_accum.defined() ? dk_accum.data_ptr() : nullptr,
+                     dv_accum.defined() ? dv_accum.data_ptr() : nullptr,
                      softmax_lse.data_ptr(),
                      softmax_d.data_ptr(),
                      /*p_dropout=*/0.f,
@@ -2353,7 +2377,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     at::Tensor dq_semaphore = torch::empty({(seqlen_q + kBlockM - 1) / kBlockM, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
     at::Tensor dk_semaphore, dv_semaphore;
-    if (num_heads_k != num_heads && params.deterministic) {
+    if (num_heads_k != num_heads && params.deterministic && !phased_d256) {
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,
         // so these must start at zero. They also have to outlive this block because the kernel is
         // launched further below.
@@ -2372,7 +2396,77 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 
     if (total_q > 0 && total_k > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
-        run_mha_bwd(params, stream);
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+        if (d256_training) {
+            if (params.deterministic) {
+                constexpr int partitions = 9;
+                int64_t const q_elements = int64_t(total_q_padded_rounded) * head_size_rounded;
+                int64_t const k_elements = int64_t(total_k_padded_rounded) * head_size_rounded;
+                auto const fp32 = opts.dtype(at::kFloat);
+                // Process one GQA group at a time so both groups can reuse
+                // the same FP32 planes on the caller's stream.
+                int const heads_per_kv = num_heads / num_heads_k;
+                constexpr int query_heads = 4;
+                TORCH_INTERNAL_ASSERT(heads_per_kv % query_heads == 0);
+                dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
+                auto dk_parts = torch::empty({query_heads, k_elements}, fp32);
+                auto dv_parts = torch::empty_like(dk_parts);
+                bool const multiple_passes = query_heads < heads_per_kv;
+                auto dk_total = multiple_passes ? torch::empty({k_elements}, fp32) : dk_parts;
+                auto dv_total = multiple_passes ? torch::empty_like(dk_total) : dv_parts;
+                D256OrderedBwdWorkspace workspace{
+                    dk_parts.data_ptr<float>(), dv_parts.data_ptr<float>(), partitions
+                };
+                auto offset_bf16 = [](void* address, int64_t elements) {
+                    return static_cast<void*>(static_cast<at::BFloat16*>(address) + elements);
+                };
+                auto offset_float = [](void* address, int64_t elements) {
+                    return static_cast<void*>(static_cast<float*>(address) + elements);
+                };
+                int const passes_per_kv = heads_per_kv / query_heads;
+                // Each phase overwrites the same valid dQ tiles through first-writes,
+                // and directly publishes its dK/dV tiles. Zero the untouched entries once.
+                dq_accum.zero_();
+                dk_parts.zero_();
+                dv_parts.zero_();
+                for (int pass = 0; pass < num_heads_k * passes_per_kv; ++pass) {
+                    int const kv_head = pass / passes_per_kv;
+                    int const group = pass % passes_per_kv;
+                    int const q_head = kv_head * heads_per_kv + group * query_heads;
+                    workspace.accumulate_kv = group != 0;
+                    workspace.final_kv = group + 1 == passes_per_kv;
+                    auto phase = params;
+                    phase.h = query_heads;
+                    phase.h_k = 1;
+                    phase.q_ptr = offset_bf16(params.q_ptr, q_head * params.q_head_stride);
+                    phase.do_ptr = offset_bf16(params.do_ptr, q_head * params.do_head_stride);
+                    phase.o_ptr = offset_bf16(params.o_ptr, q_head * params.o_head_stride);
+                    phase.dq_ptr = offset_bf16(params.dq_ptr, q_head * params.dq_head_stride);
+                    phase.k_ptr = offset_bf16(params.k_ptr, kv_head * params.k_head_stride);
+                    phase.v_ptr = offset_bf16(params.v_ptr, kv_head * params.v_head_stride);
+                    phase.dk_ptr = offset_bf16(params.dk_ptr, kv_head * params.dk_head_stride);
+                    phase.dv_ptr = offset_bf16(params.dv_ptr, kv_head * params.dv_head_stride);
+                    phase.softmax_lse_ptr = offset_float(params.softmax_lse_ptr, int64_t(q_head) * total_q);
+                    phase.softmax_lse_log2_ptr = offset_float(params.softmax_lse_log2_ptr,
+                                                             int64_t(q_head) * total_q_padded_rounded);
+                    phase.dsoftmax_sum = offset_float(params.dsoftmax_sum,
+                                                       int64_t(q_head) * total_q_padded_rounded);
+                    phase.dq_accum_ptr = dq_accum.data_ptr();
+                    phase.dk_accum_ptr = dk_total.data_ptr();
+                    phase.dv_accum_ptr = dv_total.data_ptr();
+                    phase.dq_semaphore = nullptr;
+                    run_d256_ordered_bwd(phase, workspace, stream);
+                }
+            } else {
+                run_d256_pipelined_bwd(params, stream);
+            }
+        } else
+#endif
+        {
+            run_mha_bwd(params, stream);
+        }
     } else if (total_k > 0 && num_heads_k > 0) {
         // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
         dk.zero_();
@@ -2383,6 +2477,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_d.zero_();
     }
 
+    if (!return_accumulators) {
+        return { dq, dk, dv, softmax_d, softmax_lse_log2, at::Tensor{}, at::Tensor{}, at::Tensor{} };
+    }
     return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
 }
 
@@ -2864,7 +2961,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int window_size_right = -1,"
         "float softcap = 0.0,"
         "bool deterministic = False,"
-        "int sm_margin = 0) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
+        "int sm_margin = 0, *, bool return_accumulators = True) "
+        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
     m.def("qsa_bwd("
         "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
         "Tensor indices, Tensor cu_seqlens_q, int max_seqlen_q,"

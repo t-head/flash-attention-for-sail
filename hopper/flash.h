@@ -238,7 +238,27 @@ struct Flash_bwd_params : public Flash_fwd_params {
     index_t dq_accum_split_stride;
 };
 
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+struct D256OrderedBwdWorkspace {
+    float* dk_partials;
+    float* dv_partials;
+    int partitions;
+    bool accumulate_kv = false;
+    bool final_kv = true;
+};
+void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);
+void run_d256_pipelined_bwd(Flash_bwd_params&, hggcStream_t);
+#endif
+
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+bool try_d256_training_fwd(Flash_fwd_params&, hggcStream_t);
+#endif
 
 template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA=false>
 void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream);

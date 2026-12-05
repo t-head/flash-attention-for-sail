@@ -557,6 +557,49 @@ public:
 
 };
 
+#ifdef USE_PPU
+// One CTA owns each (Q head, K partition) for all tiles in that partition.
+template<int kBlockN>
+class BwdKeyPartitionScheduler {
+public:
+    using SharedStorage = int;
+    struct Params {
+        int blocks, heads, batches, partitions;
+    };
+    CUTLASS_DEVICE explicit BwdKeyPartitionScheduler(SharedStorage*) {}
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        Params p{args.num_blocks, args.num_head, args.num_batch, args.num_splits};
+        return p;
+    }
+    static dim3 get_grid_shape(Params const& p, int) {
+        return {uint32_t(p.partitions), uint32_t(p.heads), uint32_t(p.batches)};
+    }
+    CUTLASS_DEVICE static int partition_index() {
+        return blockIdx.x;
+    }
+    CUTLASS_DEVICE static int head_index() {
+        return blockIdx.y;
+    }
+    struct WorkTileInfo {
+        int block;
+        CUTLASS_DEVICE bool is_valid(Params const& p) const { return block < p.blocks; }
+        CUTLASS_DEVICE auto get_block_coord(Params const&) const {
+            return cute::make_tuple(block, head_index(), int(blockIdx.z), partition_index());
+        }
+    };
+    CUTLASS_DEVICE void init_consumer() const {}
+    CUTLASS_DEVICE void prefetch_next_work(Params const&, WorkTileInfo&) const {}
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {partition_index()};
+    }
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& tile) const {
+        return {tile.block + p.partitions};
+    }
+};
+#endif
+
 ///////////////////////////////////////////////////////////////////////////////
 
 class SingleTileBwdLPTScheduler {

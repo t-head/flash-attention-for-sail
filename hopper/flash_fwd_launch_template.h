@@ -28,6 +28,9 @@
 #include "flash_fwd_kernel_sm90.h"
 #endif
 #include "flash_fwd_kernel_sm80.h"
+#if defined(USE_PPU) && USE_AIU
+#include "flash_fwd_d256_team_sm89.h"
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
 #include "mainloop_fwd_sm90_tma_gmma_ws.hpp"
 #endif
@@ -123,9 +126,10 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           bool PackGQA, bool Split, bool V_colmajor, bool kBlockM128, bool kBlockM16, bool kBlockN16, bool Is_QSA=false
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
+          , bool D256Team = false
           >
 #else
-          bool PackGQA, bool Split, bool V_colmajor>
+          bool PackGQA, bool Split, bool V_colmajor, bool D256Team = false>
 #endif
 void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
@@ -148,7 +152,11 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
     // Using PackGQA=true routine (using cp.aync) has impact on tiling (concerning vreg amount).
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
-        if constexpr (QsaConfig::M) {
+        if constexpr (D256Team) {
+            static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+                && Is_causal && Varlen && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
+            return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
+        } else if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
@@ -238,7 +246,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifndef FLASHATTENTION_DISABLE_SM90
     static constexpr bool UsePersistentScheduler = Arch >= 90 ? !(Split && !Varlen) : ((Is_causal && !Varlen) || (Varlen && Split));
     using Scheduler = std::conditional_t<!UsePersistentScheduler, SchedulerSingleTile, SchedulerPersistent>;
-    using AttnKernel = std::conditional_t<
+    using RegularAttnKernel = std::conditional_t<
         Arch >= 90,
         flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
@@ -250,7 +258,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         flash::QsaSingleTileScheduler<Varlen, Split,
             QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
         std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>;
-    using AttnKernel = std::conditional_t<
+    using RegularAttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
@@ -258,8 +266,15 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #else
     static constexpr bool UsePersistentScheduler = (Is_causal && !Varlen) || (Varlen && Split);
     using Scheduler = std::conditional_t<!UsePersistentScheduler, SchedulerSingleTile, SchedulerPersistent>;
-    using AttnKernel = flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+    using RegularAttnKernel = flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
 #endif
+#endif
+#if defined(USE_PPU) && USE_AIU
+    using AttnKernel = std::conditional_t<D256Team,
+        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile>>,
+        RegularAttnKernel>;
+#else
+    using AttnKernel = RegularAttnKernel;
 #endif
 
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -358,7 +373,8 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
         params.is_varlen_q /* varlen_q */, params.total_q / params.b < 0.5 * params.seqlen_q /* extreme_varlen_q */,
 #endif
-        num_blocks_m, !PackGQA ? params.h : params.h_k, params.b, params.num_splits,
+        num_blocks_m, D256Team ? params.h / 4 : (!PackGQA ? params.h : params.h_k),
+        params.b, params.num_splits,
         params.h / params.h_k,
         params.seqlen_q,
         params.seqlen_k, params.d, params.dv, sizeof(Element),
