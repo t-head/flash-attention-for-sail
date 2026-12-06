@@ -18,6 +18,7 @@
 #include "flash_bwd_preprocess_kernel.h"
 #include "flash_bwd_postprocess_kernel.h"
 #include "tile_scheduler.hpp"
+#include "r2_group_scheduler.hpp"
 #ifndef FLASHATTENTION_DISABLE_SM90
 #include "mainloop_bwd_sm90_tma_gmma_ws.hpp"
 #endif
@@ -56,8 +57,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     int batch_q = !is_varlen_q ? params.b : 1;
     int batch_k = !is_varlen_k ? params.b : 1;
 
+    constexpr bool HeadMajorDqFlags = Varlen && Deterministic && Is_causal && !Is_local && GQA && Arch == 89
+        && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
-    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen>;
+    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags>;
     typename PreprocessKernel::Arguments preprocess_args {
         static_cast<Element const*>(params.o_ptr),
         {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -98,24 +101,28 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, GQA, HeadMajorDqFlags>
     >;
 #else
     using CollectiveMainloop =
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, GQA, HeadMajorDqFlags>;
 #endif
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
     >;
-    using Scheduler = std::conditional_t<
+    using DefaultScheduler = std::conditional_t<
         Is_causal && !Varlen,
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
     >;
+    using Scheduler = std::conditional_t<
+        Deterministic && Is_causal && !Is_local && GQA && Arch == 89 && kHeadDim == 256
+        && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>,
+        flash::SingleTileBwdGroupScheduler<Varlen, kBlockN>, DefaultScheduler>;
 #ifndef FLASHATTENTION_DISABLE_SM90
     using AttnKernel = std::conditional_t<
         Arch >= 90,
@@ -163,6 +170,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         params.cu_seqlens_q, params.cu_seqlens_k,
         params.seqused_q, params.seqused_k
     };
+    if constexpr (HeadMajorDqFlags) {
+        // For packed Q the logical maximum bounds each sequence's flags, independently of total_q.
+        mainloop_args.dq_flag_m_blocks = num_m_block;
+    }
     // The case work with GQA is ugly but idk how to fix it.
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<typename CollectiveEpilogue::Element*>(!GQA ? params.dk_ptr : params.dk_accum_ptr),
