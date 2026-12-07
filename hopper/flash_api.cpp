@@ -2249,10 +2249,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 #if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
     && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
     && !defined(FLASHATTENTION_DISABLE_BACKWARD)
-    // The specialized kernels use private accumulator layouts.
+    // The ordered dQ reduction uses a shared Q/K timeline for its causal
+    // partition bounds. Equal buffer sizes do not imply equal live lengths.
     bool const d256_training = !return_accumulators && arch == 89 && q_type == torch::kBFloat16
         && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
         && is_varlen_q && is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && (!deterministic || cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr())
         && batch_size == 1 && total_q == total_k && total_q == seqlen_q && total_k == seqlen_k
         && total_q >= 32768 && total_q <= 131072 && is_causal && softcap == 0.0;
 #else

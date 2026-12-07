@@ -1195,6 +1195,37 @@ def test_d256_varlen_bwd_accumulator_contract():
     assert result[5:] == (None, None, None)
 
 
+@requires_sm89_d256_varlen_backward
+def test_d256_varlen_bwd_distinct_cu_seqlens():
+    torch.random.manual_seed(0)
+    capacity = 32768
+    live_q = capacity - 128
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    q, k, v = (torch.randn(capacity, heads, 256, **options) for heads in (16, 2, 2))
+    cu_q = torch.tensor([0, live_q], device=q.device, dtype=torch.int32)
+    cu_k = torch.tensor([0, capacity], device=q.device, dtype=torch.int32)
+
+    # Equal buffer sizes hide the live length difference. With bottom-right
+    # causal alignment, the first Q tile already sees the second K partition.
+    out, lse = flash_attn_varlen_func(
+        q, k, v, cu_q, cu_k, capacity, capacity, causal=True, pack_gqa=False,
+        sm_margin=1, return_attn_probs=True,
+    )
+    dout = torch.randn_like(out)
+    options = dict(
+        cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=capacity,
+        max_seqlen_k=capacity, is_causal=True, deterministic=True,
+    )
+    reference = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options, return_accumulators=True)[:3]
+    actual = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options, return_accumulators=False)
+    assert actual[5:] == (None, None, None)
+    for name, tensor, expected in zip(
+        ("dQ", "dK", "dV"), (actual[0][:live_q], actual[1], actual[2]),
+        (reference[0][:live_q], reference[1], reference[2]),
+    ):
+        assert torch.equal(tensor.view(torch.int16), expected.view(torch.int16)), name
+
+
 def _d256_varlen_forward(qkv, cu, deterministic, *, sm_margin=0, max_seqlen=None):
     max_seqlen = qkv[0].shape[0] if max_seqlen is None else max_seqlen
     return flash_attn_varlen_func(
