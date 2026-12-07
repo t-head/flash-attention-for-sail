@@ -1163,11 +1163,15 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
-@pytest.mark.skipif(
-    cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256
+requires_sm89_d256_varlen_backward = pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_BACKWARD or DISABLE_HDIM256
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
-    reason="requires SM89 D256 varlen backward",
+    reason="requires PPU SM89 D256 varlen backward",
 )
+
+
+@requires_sm89_d256_varlen_backward
 def test_d256_varlen_bwd_accumulator_contract():
     seqlen = 32768
     options = {"device": "cuda", "dtype": torch.bfloat16}
@@ -1189,6 +1193,99 @@ def test_d256_varlen_bwd_accumulator_contract():
 
     result = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **bwd_options, return_accumulators=False)
     assert result[5:] == (None, None, None)
+
+
+def _d256_varlen_forward(qkv, cu, deterministic, *, sm_margin=0):
+    seqlen = qkv[0].shape[0]
+    return flash_attn_varlen_func(
+        *qkv, cu, cu, seqlen, seqlen, causal=True, pack_gqa=False,
+        deterministic=deterministic, sm_margin=sm_margin, return_attn_probs=True,
+    )
+
+
+def _d256_varlen_step(qkv, cu, dout, deterministic):
+    out, lse = _d256_varlen_forward(qkv, cu, deterministic)
+    return (out.detach(), lse, *torch.autograd.grad(out, qkv, dout))
+
+
+def _assert_d256_close(actual, reference, name):
+    assert actual.shape == reference.shape
+    reference = reference.float()
+    error = torch.linalg.vector_norm(actual.float() - reference)
+    relative_l2 = error / torch.linalg.vector_norm(reference).clamp_min(1e-12)
+    assert relative_l2.item() <= 0.01, f"{name} relative L2 error: {relative_l2.item():.6g}"
+
+
+def _assert_d256_bitwise(actual, reference):
+    for name, tensor, expected in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
+        bits = torch.int32 if tensor.dtype == torch.float32 else torch.int16
+        assert torch.equal(tensor.contiguous().view(bits), expected.contiguous().view(bits)), name
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
+def test_d256_varlen_general_bwd_deterministic(dtype):
+    torch.random.manual_seed(0)
+    seqlen = 513
+    qkv = tuple(
+        torch.randn(seqlen, heads, 256, device="cuda", dtype=dtype, requires_grad=True)
+        for heads in (4, 2, 2)
+    )
+    cu = torch.tensor([0, seqlen], device=qkv[0].device, dtype=torch.int32)
+    dout = torch.randn_like(qkv[0])
+
+    actual = _d256_varlen_step(qkv, cu, dout, deterministic=True)
+    _assert_d256_bitwise(actual, _d256_varlen_step(qkv, cu, dout, deterministic=True))
+
+    # The short sequence takes the general SM89 backward path. Use dense FP32
+    # attention here so the gradient reference is independent of that kernel.
+    ref_qkv = tuple(t.detach().float().requires_grad_() for t in qkv)
+    ref_out, _ = attention_ref(*(t.unsqueeze(0) for t in ref_qkv), causal=True)
+    ref_grads = torch.autograd.grad(ref_out.squeeze(0), ref_qkv, dout.float())
+    for name, result, reference in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                       (ref_out.squeeze(0), *ref_grads)):
+        _assert_d256_close(result, reference, name)
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("seqlen", [32768, 32769])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_d256_varlen_training_numerics(seqlen, deterministic):
+    torch.random.manual_seed(0)
+    qkv = tuple(
+        torch.randn(seqlen, heads, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for heads in (16, 2, 2)
+    )
+    cu = torch.tensor([0, seqlen], device=qkv[0].device, dtype=torch.int32)
+    dout = torch.randn_like(qkv[0])
+
+    # Reserve a CU to force the general forward path. Request the legacy
+    # accumulator buffers to force the general backward path for the oracle.
+    with torch.no_grad():
+        ref_out, ref_lse = _d256_varlen_forward(qkv, cu, deterministic=True, sm_margin=1)
+        ref_grads = torch.ops.flash_attn_3.bwd(
+            dout, *qkv, ref_out, ref_lse, cu_seqlens_q=cu, cu_seqlens_k=cu,
+            max_seqlen_q=seqlen, max_seqlen_k=seqlen, is_causal=True,
+            deterministic=True, return_accumulators=True,
+        )[:3]
+
+    def check(gradient):
+        actual = _d256_varlen_step(qkv, cu, gradient, deterministic)
+        torch.testing.assert_close(actual[1], ref_lse, rtol=1e-5, atol=1e-4)
+        for name, result, reference in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                           (ref_out, *ref_grads)):
+            _assert_d256_close(result, reference, name)
+        if deterministic:
+            _assert_d256_bitwise(actual, _d256_varlen_step(qkv, cu, gradient, deterministic))
+
+    check(dout)
+    if seqlen == 32769:
+        # The aligned inputs and the offset view have identical values, but
+        # the latter forces the specialized backward to stage padded inputs.
+        offset_dout = dout.new_empty(dout.numel() + 1)[1:].view_as(dout)
+        offset_dout.copy_(dout)
+        assert offset_dout.is_contiguous() and offset_dout.data_ptr() % 16 != 0
+        check(offset_dout)
 
 
 def test_flash3_bw_compatibility() -> None:

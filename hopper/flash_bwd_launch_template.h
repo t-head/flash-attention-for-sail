@@ -145,11 +145,18 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256>;
 #endif
+    static constexpr bool UseSwizzledDkvAccum = [] {
+        if constexpr (Arch < 90 && kHeadDim == 256) {
+            return CollectiveMainloop::Use_CVT_SWZL_LD;
+        } else {
+            return false;
+        }
+    }();
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic && !OrderedD256,
-             kHeadDim == 256 && CollectiveMainloop::Use_CVT_SWZL_LD,
+             UseSwizzledDkvAccum,
              OrderedD256>
     >;
     using DefaultScheduler = std::conditional_t<

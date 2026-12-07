@@ -2413,9 +2413,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                 dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
                 auto dk_parts = torch::empty({query_heads, k_elements}, fp32);
                 auto dv_parts = torch::empty_like(dk_parts);
-                bool const multiple_passes = query_heads < heads_per_kv;
-                auto dk_total = multiple_passes ? torch::empty({k_elements}, fp32) : dk_parts;
-                auto dv_total = multiple_passes ? torch::empty_like(dk_total) : dv_parts;
+                // Keep the per-head inputs and the running totals in separate buffers.
+                auto dk_total = torch::empty({k_elements}, fp32);
+                auto dv_total = torch::empty_like(dk_total);
                 D256OrderedBwdWorkspace workspace{
                     dk_parts.data_ptr<float>(), dv_parts.data_ptr<float>(), partitions
                 };
