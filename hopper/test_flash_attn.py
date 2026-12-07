@@ -1229,7 +1229,7 @@ def test_d256_varlen_bwd_distinct_cu_seqlens():
 def _d256_varlen_forward(qkv, cu, deterministic, *, sm_margin=0, max_seqlen=None):
     max_seqlen = qkv[0].shape[0] if max_seqlen is None else max_seqlen
     return flash_attn_varlen_func(
-        *qkv, cu, cu, max_seqlen, max_seqlen, causal=True, pack_gqa=False,
+        *qkv, cu, cu, max_seqlen, max_seqlen, causal=True,
         deterministic=deterministic, sm_margin=sm_margin, return_attn_probs=True,
     )
 
@@ -1285,7 +1285,7 @@ def test_d256_varlen_general_bwd_deterministic(dtype, lengths):
 
 
 @requires_sm89_d256_varlen_backward
-@pytest.mark.parametrize("seqlen", [32768, 32769])
+@pytest.mark.parametrize("seqlen", [1, 129, 32767, 32768, 32769, 131073])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_d256_varlen_training_numerics(seqlen, deterministic):
     torch.random.manual_seed(0)
@@ -1311,7 +1311,11 @@ def test_d256_varlen_training_numerics(seqlen, deterministic):
         torch.testing.assert_close(actual[1], ref_lse, rtol=1e-5, atol=1e-4)
         for name, result, reference in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
                                            (ref_out, *ref_grads)):
-            _assert_d256_close(result, reference, name)
+            if seqlen == 1 and name in ("dQ", "dK"):
+                # A one-key softmax is constant. Check residual roundoff against zero.
+                torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=1e-5)
+            else:
+                _assert_d256_close(result, reference, name)
         if deterministic:
             _assert_d256_bitwise(actual, _d256_varlen_step(qkv, cu, gradient, deterministic))
 

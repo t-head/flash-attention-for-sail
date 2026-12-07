@@ -8,13 +8,16 @@
 #if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
     && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
 bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
+    // The API can normalize causal into an unmasked window for one query.
+    // With one key, that window is identical to the causal mask.
+    bool const singleton = p.seqlen_q == 1 && p.seqlen_k == 1;
     if (!(p.arch == 89 && p.is_bf16 && p.b == 1 && p.h == 16 && p.h_k == 2
             && p.d == 256 && p.dv == 256 && p.v_dim_stride == 1
-            && p.is_causal && !p.is_local && p.cu_seqlens_q && p.cu_seqlens_k
-            && p.seqlen_q >= 32768 && p.seqlen_q <= 131072
+            && (p.is_causal || singleton) && !p.is_local && p.cu_seqlens_q && p.cu_seqlens_k
+            && p.seqlen_q > 0
             && p.seqlen_q == p.total_q && p.seqlen_k == p.total_k && p.total_q == p.total_k
             && p.window_size_left == p.seqlen_k - 1 && p.window_size_right == 0
-            && p.p_dropout == 1.f && p.softcap == 0.f && p.num_splits == 1 && !p.pack_gqa
+            && p.p_dropout == 1.f && p.softcap == 0.f && p.num_splits == 1
             && !p.page_table && !p.seqused_q && !p.seqused_k && !p.is_qsa
             && !p.leftpad_k && !p.kv_batch_idx && !p.attention_chunk
             && !p.knew_ptr && !p.vnew_ptr && !p.qv_ptr && !p.s_aux_ptr

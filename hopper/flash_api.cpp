@@ -1887,7 +1887,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
     && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
         // The four-team single-tile grid cannot honor a reduced CU budget.
-        if (!launched && sm_margin == 0) {
+        // Its unpacked layout takes precedence over automatic PackGQA selection.
+        if (!launched && sm_margin == 0 && !pack_gqa_.value_or(false)) {
             launched = try_d256_training_fwd(params, stream);
         }
 #endif
@@ -2256,7 +2257,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         && is_varlen_q && is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
         && (!deterministic || cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr())
         && batch_size == 1 && total_q == total_k && total_q == seqlen_q && total_k == seqlen_k
-        && total_q >= 32768 && total_q <= 131072 && is_causal && softcap == 0.0;
+        && total_q > 0 && is_causal && softcap == 0.0;
 #else
     constexpr bool d256_training = false;
 #endif
@@ -2410,7 +2411,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                 // Process one GQA group at a time so both groups can reuse
                 // the same FP32 planes on the caller's stream.
                 int const heads_per_kv = num_heads / num_heads_k;
-                constexpr int query_heads = 4;
+                int const key_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
+                // When every partition owns at most one tile, process a whole
+                // GQA group in one launch phase to amortize the short backward.
+                int const query_heads = key_blocks <= partitions ? heads_per_kv : 4;
                 TORCH_INTERNAL_ASSERT(heads_per_kv % query_heads == 0);
                 dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
                 auto dk_parts = torch::empty({query_heads, k_elements}, fp32);
@@ -2419,7 +2423,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                 auto dk_total = torch::empty({k_elements}, fp32);
                 auto dv_total = torch::empty_like(dk_total);
                 D256OrderedBwdWorkspace workspace{
-                    dk_parts.data_ptr<float>(), dv_parts.data_ptr<float>(), partitions
+                    dk_parts.data_ptr<float>(), dv_parts.data_ptr<float>(), std::min(key_blocks, partitions)
                 };
                 auto offset_bf16 = [](void* address, int64_t elements) {
                     return static_cast<void*>(static_cast<at::BFloat16*>(address) + elements);
