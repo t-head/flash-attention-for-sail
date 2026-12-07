@@ -20,7 +20,7 @@ CUTLASS_DEVICE void d256_team_wait_fragment(Fragment&& fragment) {
 }
 
 // Prefetch the next group of B fragments while the current group issues its MMAs.
-template <int Group, bool Bound, int ReleaseGroup = -1,
+template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false,
           class Acc, class A, class B, class Mma, class Load, class Hook>
 CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hook hook) {
     using namespace cute;
@@ -46,6 +46,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
                 d256_team_wait_fragment(b(_, i % n_tiles, i / n_tiles));
             });
             load_group(Int<g + 1>{});
+            if constexpr (HookBeforeLastMma && g + 1 == total / Group) { hook(); }
             for_each(make_int_sequence<Group>{}, [&](auto offset) {
                 constexpr int i = g * Group + decltype(offset)::value;
                 #pragma unroll
@@ -280,8 +281,8 @@ private:
             clear(rS);
             d256_team_gemm<6, true, 4>(rS, rQ, rK, mma, load_k_fragment, release);
         };
-        auto pv = [&]() CUTLASS_LAMBDA_FUNC_INLINE {
-            d256_team_gemm<8, false>(output, rP, rV, mma, load_v_fragment, [] {});
+        auto pv = [&](auto before_last_mma) CUTLASS_LAMBDA_FUNC_INLINE {
+            d256_team_gemm<8, false, -1, true>(output, rP, rV, mma, load_v_fragment, before_last_mma);
         };
 
         auto softmax_step = [&](auto first, auto mask_mode, auto check_inf, int key_block) CUTLASS_LAMBDA_FUNC_INLINE {
@@ -337,12 +338,14 @@ private:
         auto step = [&](int key_block, int phase) CUTLASS_LAMBDA_FUNC_INLINE {
             flash::cp_async_wait<1>();
             begin_gemm(phase);
-            pv();
-            __ppu_sched_bound();
-            flash::cp_async_wait<0>();
-            team_sync(_0{});
-            load_v(key_block);
-            cute::cp_async_fence();
+            pv([&] {
+                // The final PV group has its V fragments in registers. Wait
+                // for the other warps before reusing the shared-memory tile.
+                flash::cp_async_wait<0>();
+                team_sync(_0{});
+                load_v(key_block);
+                cute::cp_async_fence();
+            });
             qk([&] { end_gemm(phase); });
             team_sync(_0{});
             if (key_block - 1 >= n_min) { load_k(key_block - 1); }
@@ -365,7 +368,7 @@ private:
         begin_gemm(phase);
         flash::cp_async_wait<1>();
         team_sync(_0{});
-        pv();
+        pv([] {});
         end_gemm(phase);
         auto scale = softmax.finalize(1.f);
         softmax.rescale_o(output, scale);
