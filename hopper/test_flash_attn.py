@@ -1195,16 +1195,16 @@ def test_d256_varlen_bwd_accumulator_contract():
     assert result[5:] == (None, None, None)
 
 
-def _d256_varlen_forward(qkv, cu, deterministic, *, sm_margin=0):
-    seqlen = qkv[0].shape[0]
+def _d256_varlen_forward(qkv, cu, deterministic, *, sm_margin=0, max_seqlen=None):
+    max_seqlen = qkv[0].shape[0] if max_seqlen is None else max_seqlen
     return flash_attn_varlen_func(
-        *qkv, cu, cu, seqlen, seqlen, causal=True, pack_gqa=False,
+        *qkv, cu, cu, max_seqlen, max_seqlen, causal=True, pack_gqa=False,
         deterministic=deterministic, sm_margin=sm_margin, return_attn_probs=True,
     )
 
 
-def _d256_varlen_step(qkv, cu, dout, deterministic):
-    out, lse = _d256_varlen_forward(qkv, cu, deterministic)
+def _d256_varlen_step(qkv, cu, dout, deterministic, *, max_seqlen=None):
+    out, lse = _d256_varlen_forward(qkv, cu, deterministic, max_seqlen=max_seqlen)
     return (out.detach(), lse, *torch.autograd.grad(out, qkv, dout))
 
 
@@ -1224,26 +1224,32 @@ def _assert_d256_bitwise(actual, reference):
 
 @requires_sm89_d256_varlen_backward
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
-def test_d256_varlen_general_bwd_deterministic(dtype):
+@pytest.mark.parametrize("lengths", [(513,), (257, 513)], ids=["single-sequence", "two-sequences"])
+def test_d256_varlen_general_bwd_deterministic(dtype, lengths):
     torch.random.manual_seed(0)
-    seqlen = 513
+    offsets = list(itertools.accumulate(lengths, initial=0))
     qkv = tuple(
-        torch.randn(seqlen, heads, 256, device="cuda", dtype=dtype, requires_grad=True)
+        torch.randn(offsets[-1], heads, 256, device="cuda", dtype=dtype, requires_grad=True)
         for heads in (4, 2, 2)
     )
-    cu = torch.tensor([0, seqlen], device=qkv[0].device, dtype=torch.int32)
+    cu = torch.tensor(offsets, device=qkv[0].device, dtype=torch.int32)
     dout = torch.randn_like(qkv[0])
+    max_seqlen = max(lengths)
 
-    actual = _d256_varlen_step(qkv, cu, dout, deterministic=True)
-    _assert_d256_bitwise(actual, _d256_varlen_step(qkv, cu, dout, deterministic=True))
+    actual = _d256_varlen_step(qkv, cu, dout, deterministic=True, max_seqlen=max_seqlen)
+    repeated = _d256_varlen_step(qkv, cu, dout, deterministic=True, max_seqlen=max_seqlen)
+    _assert_d256_bitwise(actual, repeated)
 
-    # The short sequence takes the general SM89 backward path. Use dense FP32
-    # attention here so the gradient reference is independent of that kernel.
+    # Run dense FP32 attention separately for each sequence as the reference
+    # for the general SM89 backward path.
     ref_qkv = tuple(t.detach().float().requires_grad_() for t in qkv)
-    ref_out, _ = attention_ref(*(t.unsqueeze(0) for t in ref_qkv), causal=True)
-    ref_grads = torch.autograd.grad(ref_out.squeeze(0), ref_qkv, dout.float())
+    ref_out = torch.cat([
+        attention_ref(*(t.unsqueeze(0) for t in seq), causal=True)[0].squeeze(0)
+        for seq in zip(*(t.split(lengths) for t in ref_qkv))
+    ])
+    ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout.float())
     for name, result, reference in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
-                                       (ref_out.squeeze(0), *ref_grads)):
+                                       (ref_out, *ref_grads)):
         _assert_d256_close(result, reference, name)
 
 

@@ -32,9 +32,8 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     }
 
     using Bf16 = cutlass::bfloat16_t;
-    run_flash_fwd<89, 256, 256, 1, Bf16, Bf16,
+    return run_flash_fwd<89, 256, 256, 1, Bf16, Bf16,
         true, false, false, true, false, false, 1, false, false,
         false, false, false, false, false, false, false, flash::QsaConfig, false, true>(p, stream);
-    return true;
 }
 #endif

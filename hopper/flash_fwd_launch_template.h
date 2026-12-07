@@ -131,7 +131,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
 #else
           bool PackGQA, bool Split, bool V_colmajor, bool D256Team = false>
 #endif
-void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
+std::conditional_t<D256Team, bool, void> run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
     static_assert(!QsaConfig::M || (Is_QSA && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
@@ -153,7 +153,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     // Using PackGQA=true routine (using cp.aync) has impact on tiling (concerning vreg amount).
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
         if constexpr (D256Team) {
-            static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+            static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256 && ClusterM == 1
                 && Is_causal && Varlen && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
             return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
         } else if constexpr (QsaConfig::M) {
@@ -419,7 +419,24 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     } else {
         auto kernel = cutlass::device_kernel<AttnKernel>;
         if (smem_size >= 48 * 1024) {
-            CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            auto const status = hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (D256Team) {
+                // The CUDA compatibility SDK aliases hggcSuccess to cudaSuccess.
+#ifdef hggcSuccess
+                bool const unsupported = status == cudaErrorInvalidValue || status == cudaErrorNotSupported;
+#else
+                bool const unsupported = status == hggcErrorInvalidValue || status == hggcErrorNotSupported;
+#endif
+                if (unsupported) {
+                    // Let the caller use the general kernel when this kernel cannot opt in.
+                    auto const last_status = hggcGetLastError();
+                    if (last_status != status) { CHECK_CUDA(last_status); }
+                    return false;
+                }
+            }
+#endif
+            CHECK_CUDA(status);
         }
 #ifdef USE_PPU
         int blocks_per_sm;
@@ -442,6 +459,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                                            Arch >= 90 && Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation /*launch_with_pdl*/);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
+    if constexpr (D256Team) { return true; }
 }
 
 template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA>

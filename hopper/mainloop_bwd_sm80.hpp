@@ -2096,7 +2096,7 @@ struct CollectiveMainloopBwdSm80 {
                 } else {
                     if constexpr (EarlyDout) { do_mma_dQ(nullptr); }
                     else if constexpr (kStages > 1) { do_mma_dQ(load_dO_next); }
-                    do_mma_dK(cute::conditional_return<(kStages > 1)>(nullptr, load_dO_next));
+                    do_mma_dK(cute::conditional_return<(kStages > 1 || Load_dO_in_S)>(nullptr, load_dO_next));
                 }
                 if constexpr (kStages == 1) {
                     __syncthreads();
