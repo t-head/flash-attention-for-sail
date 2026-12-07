@@ -18,6 +18,9 @@
 #include "mask.h"
 #include "softmax.h"
 #include "utils.h"
+#if defined(USE_PPU) && USE_AIU
+#include "paired_kv_fwd_sm80.hpp"
+#endif
 
 // ============================================================================
 // Local override of PPU0015_TSM_LD_SWZL_CVT for rapid iteration without
@@ -1437,6 +1440,16 @@ struct CollectiveMainloopBwdSm80 {
                 if (bounded) {
                     input_desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(params.stride_Q));
                 }
+                if constexpr (OwnsDqPartition) {
+                    using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
+                    static_assert(kBlockM == Loader::Rows && kHeadDim == Loader::Bands * Loader::BandWidth);
+                    static_assert(NumMmaWarps == Loader::Bands * (Loader::Rows / Loader::StripeRows));
+                    const int stripe = warp_idx / Loader::Bands;
+                    auto* stage = cute::raw_pointer_cast(sQ_AIU_COPY_CVT.data()) + smem_pipe_write * Loader::StageElements;
+                    Loader::copy_stripe(stage, head, input_desc, stripe, warp_idx % Loader::Bands,
+                                        logical_row + stripe * Loader::StripeRows);
+                    return;
+                }
                 static constexpr int kAiuTileH = 8;
                 static constexpr int kAiuTileW = 64;                                     // AIU atom width
                 static constexpr int kNumKTilesTotal = kHeadDim / kAiuTileW;             // 4 for hdim256, 2 for hdim128
@@ -1538,6 +1551,16 @@ struct CollectiveMainloopBwdSm80 {
                 const Element* head = mdO.data().get() + seqlen_info.offset_q * get<0>(params.stride_dO);
                 if (bounded) {
                     input_desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(params.stride_dO));
+                }
+                if constexpr (OwnsDqPartition) {
+                    using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
+                    static_assert(kBlockM == Loader::Rows && kHeadDim == Loader::Bands * Loader::BandWidth);
+                    static_assert(NumMmaWarps == Loader::Bands * (Loader::Rows / Loader::StripeRows));
+                    const int stripe = warp_idx / Loader::Bands;
+                    auto* stage = cute::raw_pointer_cast(sdO_AIU_COPY_CVT.data()) + smem_pipe_write * Loader::StageElements;
+                    Loader::copy_stripe(stage, head, input_desc, stripe, warp_idx % Loader::Bands,
+                                        logical_row + stripe * Loader::StripeRows);
+                    return;
                 }
                 static constexpr int kAiuTileH = 8;
                 static constexpr int kAiuTileW = 64;                                     // AIU atom width
