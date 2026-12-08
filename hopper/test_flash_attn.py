@@ -1272,3 +1272,91 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or DISABLE_HDIM128 or DISABLE_BACKWARD,
+    reason="requires backward with head dimension 128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]),
+)
+@pytest.mark.parametrize("kv_heads", [4, 2])
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("packed", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(
+        os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
+        reason="varlen disabled",
+    )),
+])
+@pytest.mark.parametrize("causal,window,softcap", [
+    (False, (-1, -1), 0.0),
+    (True, (-1, -1), 0.0),
+    pytest.param(False, (63, 7), 0.0, marks=pytest.mark.skipif(
+        DISABLE_LOCAL, reason="local disabled",
+    )),
+    pytest.param(True, (-1, -1), 50.0, marks=pytest.mark.skipif(
+        DISABLE_SOFTCAP, reason="softcap disabled",
+    )),
+])
+def test_flash_attn_hd128_backward(
+    dtype, kv_heads, deterministic, packed, causal, window, softcap,
+):
+    torch.manual_seed(311)
+    heads = 4
+    lens = [(11, 17), (129, 257), (313, 509)] if packed else [(129, 257)] * 2
+    opts = dict(causal=causal, window_size=window, softcap=softcap)
+
+    def make(*shape):
+        return torch.randn(
+            *shape, 128, device="cuda", dtype=dtype, requires_grad=True,
+        )
+
+    def i32(vals):
+        return torch.tensor(vals, device="cuda", dtype=torch.int32)
+
+    if packed:
+        ql, kl = zip(*lens)
+        qs, ks = [n + 7 for n in ql], [n + 13 for n in kl]
+        q = make(sum(qs), heads)
+        k, v = make(sum(ks), kv_heads), make(sum(ks), kv_heads)
+        out = flash_attn_varlen_func(
+            q, k, v, i32([0, *itertools.accumulate(qs)]),
+            i32([0, *itertools.accumulate(ks)]), max(qs), max(ks),
+            seqused_q=i32(ql), seqused_k=i32(kl),
+            deterministic=deterministic, **opts,
+        )
+    else:
+        q = make(len(lens), lens[0][0], heads)
+        k = make(len(lens), lens[0][1], kv_heads)
+        v = make(len(lens), lens[0][1], kv_heads)
+        out = flash_attn_func(q, k, v, deterministic=deterministic, **opts)
+
+    dout = torch.randn_like(out)
+    ordered = deterministic and window == (-1, -1)
+    grads = torch.autograd.grad(out, (q, k, v), dout, retain_graph=ordered)
+    rep = torch.autograd.grad(out, (q, k, v), dout) if ordered else None
+
+    qo, ko = 0, 0
+    for b, (q_len, k_len) in enumerate(lens):
+        qr = slice(qo, qo + q_len) if packed else b
+        kr = slice(ko, ko + k_len) if packed else b
+        rows = (qr, kr, kr)
+        ins = [t[r].detach().float().requires_grad_()
+               for t, r in zip((q, k, v), rows)]
+        ref, _ = attention_ref(*(t.unsqueeze(0) for t in ins), **opts)
+        exp = torch.autograd.grad(ref[0], ins, dout[qr].float())
+        for i, r in enumerate(rows):
+            act = grads[i][r]
+            torch.testing.assert_close(
+                act.float(), exp[i],
+                rtol=0.04 if dtype == torch.bfloat16 else 0.006,
+                atol=0.012 if dtype == torch.bfloat16 else 0.002,
+            )
+            if ordered:
+                assert torch.equal(
+                    act.view(torch.int16), rep[i][r].view(torch.int16)
+                )
+        if packed:
+            qo, ko = qo + qs[b], ko + ks[b]

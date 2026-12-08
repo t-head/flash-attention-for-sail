@@ -82,17 +82,20 @@ public:
     static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
 
     // Kernel level shared memory storage
-    struct SharedStorage {
+    struct SharedStorageNoScheduler {
         struct CUTE_ALIGNAS(128) TensorStorage {
             union {
                 typename CollectiveMainloop::TensorStorage mainloop;
                 typename CollectiveEpilogue::TensorStorage epilogue;
             };
         } tensors;
-
-        alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
-
     };
+    struct SharedStorageWithScheduler : SharedStorageNoScheduler {
+        alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
+    };
+    using SharedStorage = std::conditional_t<CollectiveMainloop::DirectStatsNoSched,
+        SharedStorageNoScheduler, SharedStorageWithScheduler>;
+    static_assert(!CollectiveMainloop::DirectStatsNoSched || sizeof(SharedStorage) == 128 * 1024);
 
     // Pad the per-block dynamic smem request up to the arch's budget; never shrink below
     // what SharedStorage actually occupies.
@@ -172,7 +175,13 @@ public:
         CollectiveMainloop mainloop;
         CollectiveEpilogue epilogue;
 
-        TileScheduler scheduler(reinterpret_cast<typename TileScheduler::SharedStorage*>(&shared_storage.smem_scheduler));
+        TileScheduler scheduler([&] {
+            if constexpr (CollectiveMainloop::DirectStatsNoSched) {
+                return static_cast<typename TileScheduler::SharedStorage*>(nullptr);
+            } else {
+                return &shared_storage.smem_scheduler;
+            }
+        }());
         // Initialize matmul objects.
         TiledMmadKV tiled_mma_dKV;
 

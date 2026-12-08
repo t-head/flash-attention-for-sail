@@ -2128,7 +2128,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
     //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
-    //      128       64,  96            48, 128
+    //      128       64, 128            48, 128   (Arch == 80 softcap: 64, 96)
     //      192       64,  64           128, 128
     //      256       64,  64            64, 128
     // The Arch >= 89 hdim128 / hdim256 tiles (kBlockN == 128) turn on the CVT + swizzled smem load
@@ -2138,14 +2138,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // at runtime to the Arch == 80 tile, so mirror that fallback here too.
     bool const is_arch80 = arch == 80;
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
-    bool const hdim64_softcap = softcap > 0.0;
-    int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
+    bool const has_softcap = softcap > 0.0;
+    int const kBlockM = head_size_rounded <= 64 ? (has_softcap ? 128 : 64)
         : (head_size_rounded <= 96 ? 64
            : (head_size_rounded <= 128 ? (use_cvt_tiles ? 48 : 64)
               : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
-    int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
+    int const kBlockN = head_size_rounded <= 64 ? (has_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128
-           : (head_size_rounded <= 128 ? (use_cvt_tiles ? 128 : 96)
+           : (head_size_rounded <= 128 ? (((is_arch80 && !has_softcap) || use_cvt_tiles) ? 128 : 96)
               : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128)
                  : (use_cvt_tiles ? 128 : 64))));
     // One dispatch per (headdim, arch), so the semaphore block counts use the same tiles.
