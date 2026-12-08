@@ -41,8 +41,14 @@ public:
         int batch = p.kvheads_divmod.divmod(kvhead, group);
         WorkTileInfo w{n_block,kvhead * p.ratio + head_in_group,batch};
         if constexpr (Varlen) {
-            int length = p.seqused ? __ld_smem(&p.seqused[batch])
-                : (p.cu_seqlens ? __ld_smem(&p.cu_seqlens[batch+1]) - __ld_smem(&p.cu_seqlens[batch]) : p.seqlen);
+            int const length = p.seqused
+#ifdef USE_PPU
+                ? __ld_smem(&p.seqused[batch])
+                : (p.cu_seqlens ? __ld_smem(&p.cu_seqlens[batch + 1]) - __ld_smem(&p.cu_seqlens[batch]) : p.seqlen);
+#else
+                ? p.seqused[batch]
+                : (p.cu_seqlens ? p.cu_seqlens[batch + 1] - p.cu_seqlens[batch] : p.seqlen);
+#endif
             if (n_block * kBlock >= length) w.bidb = -1;
         }
         return w;
