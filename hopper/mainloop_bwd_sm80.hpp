@@ -897,8 +897,8 @@ struct CollectiveMainloopBwdSm80 {
         // per (m_block, batch, head), mirroring the SM90 mainloop. The semaphore is zeroed by the
         // backward preprocess kernel and indexed exactly the same way there.
         //
-        // For causal attention m_block_min is monotonic in n_block, so every predecessor of a
-        // participating CTA also participates in that m_block and the counter can reach n_block.
+        // Full and causal masks start at K tile 0. For a local mask each Q tile has
+        // its own contiguous range of contributing K tiles.
         int const dq_num_batch = params.num_batch;
         int const dq_num_head = get<2>(params.shape_Q);
         static constexpr bool SkipDqSemaphoreEnds = DirectRowStats && UseDqSemaphore;
@@ -1978,19 +1978,24 @@ struct CollectiveMainloopBwdSm80 {
                 }
                 // if (cute::thread0()) { print_tensor(tdVrdV); }
             };
+            auto wait_dq = [&] {
+                // SyncwarpSync requires the lane index so every warp observes the predecessor.
+                int dq_rank = n_block;
+                if constexpr (Is_local) {
+                    constexpr int kBlockN = get<1>(TileShape_MNK{});
+                    // Invert BlockMN_t::get_m_block_min_max's left-window bound.
+                    // Skipped K tiles never advance this Q tile's semaphore.
+                    int const first_key = m_block * kBlockM + seqlen_k - seqlen_q - params.window_size_left;
+                    dq_rank -= std::max(0, first_key / kBlockN);
+                }
+                if ((!SkipDqSemaphoreEnds && !Is_local) || dq_rank != 0) {
+                    DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                       m_block * dq_num_batch * dq_num_head, dq_rank);
+                }
+            };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (UseDqSemaphore) {
-                    // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
-                    // wait is then propagated inside that warp, so the per-warp lane index has
-                    // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
-                    // and race on the dQ atomicAdd.
-                    // The first K tile has no predecessor in the causal schedule.
-                    if (!SkipDqSemaphoreEnds || n_block != 0) {
-                        DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                           m_block * dq_num_batch * dq_num_head, n_block);
-                    }
-                }
+                if constexpr (UseDqSemaphore && !Is_local) { wait_dq(); }
                 auto fresh_dq = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
 #if defined(USE_PPU) && USE_AIU
                 auto& tdQrdQ = [&]() -> auto& {
@@ -2007,6 +2012,7 @@ struct CollectiveMainloopBwdSm80 {
                     tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                     // smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, load_dO_next);
                     smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+                if constexpr (UseDqSemaphore && Is_local) { wait_dq(); }
                 // if (cute::thread0()) { print_tensor(tdQrdQ); }
                 // We can reuse r2s_thr_copy_dQaccum for this partitioning
                 Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
@@ -2160,11 +2166,13 @@ struct CollectiveMainloopBwdSm80 {
         // deterministic dK/dV epilogue).
         auto dq_deterministic_arrive = [&](int mb) {
             if constexpr (UseDqSemaphore) {
-                if constexpr (SkipDqSemaphoreEnds) {
+                if constexpr (SkipDqSemaphoreEnds || Is_local) {
                     int const q_end = std::min((mb + 1) * kBlockM, seqlen_q);
                     int const k_end = (n_block + 1) * get<1>(TileShape_MNK{});
-                    // No later K tile can contribute to this causal Q tile.
-                    if (k_end >= q_end + seqlen_k - seqlen_q) { return; }
+                    int const limit = q_end + seqlen_k - seqlen_q;
+                    int const last_key_end = Is_local ? std::min(seqlen_k, limit + params.window_size_right) : limit;
+                    // The last contributing K tile has no successor to release.
+                    if (k_end >= last_key_end) { return; }
                 }
                 __syncthreads();
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has

@@ -182,10 +182,17 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
              UseSwizzledDkvAccum,
              OrderedD256>
     >;
+    // Interleave independent query heads so a wave of local CTAs does not
+    // queue behind a single head's ordered dQ writes.
+#ifdef USE_PPU
+    static constexpr bool HeadFirst = Arch == 89 && kHeadDim == 256 && Is_local && Deterministic;
+#else
+    static constexpr bool HeadFirst = false;
+#endif
     using DefaultScheduler = std::conditional_t<
         Is_causal && (!Varlen || D256Batched),
         flash::SingleTileBwdLPTScheduler,
-        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
+        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadFirst>
     >;
 #ifdef USE_PPU
     using Scheduler = std::conditional_t<OrderedD256, flash::BwdKeyPartitionScheduler<kBlockN>,
@@ -447,12 +454,14 @@ template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_c
          int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
          bool V_in_regs=false>
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
+#ifdef USE_PPU
+    static constexpr bool SupportsLocalDeterminism = Arch == 89 && kHeadDim == 256;
+#else
+    static constexpr bool SupportsLocalDeterminism = false;
+#endif
     VARLEN_SWITCH(params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr, Varlen, [&] {
         BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
-            // Sliding-window (local) tiles skip a different m_block range per n_block, which the
-            // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
-            // local attention non-deterministic until that is implemented.
-            BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
+            BOOL_SWITCH(params.deterministic && (!Is_local || SupportsLocalDeterminism), Deterministic, [&] {
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });

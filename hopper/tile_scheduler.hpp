@@ -34,8 +34,10 @@ struct TileSchedulerArguments {
 
 ///////////////////////////////////////////////////////////////////////////////
 
-template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128>
+template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128, bool HeadFirst=false>
 class SingleTileScheduler {
+    static_assert(!HeadFirst || !Split);
+    static constexpr int MaxGridY = 65535;
 
 public:
 
@@ -65,6 +67,11 @@ public:
 
     static dim3
     get_grid_shape(Params const& params, int num_sm) {
+        if constexpr (HeadFirst) {
+            if (params.num_blocks <= MaxGridY) {
+                return {uint32_t(params.num_head), uint32_t(params.num_blocks), uint32_t(params.num_batch)};
+            }
+        }
         return {uint32_t(params.num_blocks), uint32_t((!Split ? 1 : params.num_splits) * params.num_head), uint32_t(params.num_batch)};
     }
 
@@ -96,6 +103,12 @@ public:
     WorkTileInfo
     get_initial_work(Params const& params) const {
         WorkTileInfo work_info {int(blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
+        if constexpr (HeadFirst) {
+            if (params.num_blocks <= MaxGridY) {
+                work_info.block_idx = int(blockIdx.y);
+                work_info.bidh = int(blockIdx.x);
+            }
+        }
         if constexpr (Split) {
             int split_idx;
             work_info.bidh = params.nsplits_divmod.divmod(split_idx, work_info.bidh);

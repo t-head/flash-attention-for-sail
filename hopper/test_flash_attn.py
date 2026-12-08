@@ -1398,6 +1398,41 @@ def test_d256_varlen_general_bwd_deterministic(dtype, lengths):
 
 
 @requires_sm89_d256_varlen_backward
+@pytest.mark.skipif(DISABLE_LOCAL, reason="local attention is disabled")
+@pytest.mark.parametrize("q_lengths,k_lengths,dtype,window", [
+    pytest.param((8193,), (8193,), torch.bfloat16, (512, 128), id="middle-of-kv"),
+    pytest.param(
+        (513, 0, 257, 1025), (1025, 129, 0, 257), torch.float16, (0, 128),
+        id="asymmetric-with-empty-sequences",
+        marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled"),
+    ),
+])
+def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype, window):
+    torch.random.manual_seed(0)
+    dev = "cuda"
+    q_offsets = list(itertools.accumulate(q_lengths, initial=0))
+    k_offsets = list(itertools.accumulate(k_lengths, initial=0))
+    qkv = tuple(
+        torch.randn(tokens, heads, 256, device=dev, dtype=dtype, requires_grad=True)
+        for tokens, heads in ((q_offsets[-1], 16), (k_offsets[-1], 2), (k_offsets[-1], 2))
+    )
+    cu_q = torch.tensor(q_offsets, device=dev, dtype=torch.int32)
+    cu_k = torch.tensor(k_offsets, device=dev, dtype=torch.int32)
+    dout = torch.randn_like(qkv[0])
+
+    def step():
+        out, lse = flash_attn_varlen_func(
+            *qkv, cu_q, cu_k, max(q_lengths), max(k_lengths), window_size=window,
+            deterministic=True, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    expected = step()
+    for _ in range(4):
+        _assert_d256_bitwise(step(), expected)
+
+
+@requires_sm89_d256_varlen_backward
 @pytest.mark.parametrize("seqlen", [1, 129, 32767, 32768, 32769, 131073])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_d256_varlen_training_numerics(seqlen, deterministic):
