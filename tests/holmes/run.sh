@@ -43,11 +43,22 @@ FA_HOLMES_ABI_TEST=1 \
 python setup.py bdist_wheel --dist-dir "$OUT/dist" --bdist-dir "$OUT/bdist" 2>&1 | tee "$OUT/build.log"
 python - <<'PY'
 import hashlib,os,pathlib,zipfile
+from email.parser import BytesParser
+from packaging.version import Version
 out=pathlib.Path(os.environ['OUT'])
 wheels=list((out/'dist').glob('*.whl'))
 assert len(wheels)==1,wheels
 with zipfile.ZipFile(wheels[0]) as z:
     names=z.namelist()
+    metadata_path, = (name for name in names if name.endswith('.dist-info/METADATA'))
+    metadata = BytesParser().parsebytes(z.read(metadata_path))
+    assert Version(metadata['Metadata-Version']) >= Version('2.4')
+    assert metadata.get_all('License-Expression') == ['BSD-3-Clause']
+    assert 'License' not in metadata
+    dist_info = metadata_path.rsplit('/', 1)[0]
+    for notice in ('LICENSE', 'AUTHORS'):
+        assert notice in metadata.get_all('License-File', [])
+        assert z.read(f'{dist_info}/licenses/{notice}') == pathlib.Path(notice).read_bytes()
     assert not any('bridge' in x or 'tests/holmes' in x for x in names),names
     sos=[x for x in names if x.endswith('.so')]
     assert len(sos)==1 and pathlib.Path(sos[0]).name.startswith('flashattn2_holmes'),sos

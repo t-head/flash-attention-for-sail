@@ -8,6 +8,7 @@
 #endif // FA3_HLLM_BUILD
 
 #include <cmath>
+#include <ATen/EmptyTensor.h>
 
 #include <torch/nn/functional/padding.h>
 #include <ATen/cuda/CUDAContextLight.h>
@@ -19,6 +20,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
+#include "flash_fwd_hd128_dispatch.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
@@ -625,6 +627,9 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 }
 
 inline bool get_pack_gqa(Flash_fwd_params const& params) {
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+    if (should_use_hd128_team(params) || should_use_hd128_paged_team(params)) { return false; }
+#endif
 #if defined(USE_PPU) && USE_AIU
     if ((params.is_local && params.h > params.h_k) || params.num_splits > 1) { return true; }
 #else
@@ -1052,6 +1057,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         , bool qsa_allow_aiu = false
         , bool deterministic = false
         ) {
+    CHECK_DEVICE(q);
+    // Select Q's device before reading its properties and launching the kernel.
+    at::cuda::CUDAGuard device_guard{q.device()};
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     bool is_sm89 = (dprops->major == 8) && (dprops->minor == 9);
@@ -1069,7 +1077,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
     TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
 
-    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v);
+    CHECK_DEVICE(k); CHECK_DEVICE(v);
 
     TORCH_CHECK(q.stride(-1) == 1, "Input tensor must have contiguous last dimension");
     TORCH_CHECK(k.stride(-1) == 1, "Input tensor must have contiguous last dimension");
@@ -1308,6 +1316,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 
     auto opts = q.options();
     auto out_type = q_type == at::ScalarType::Float8_e4m3fn ? at::ScalarType::BFloat16 : q_type;
+    bool const hd128_sm89 = is_sm89 && !is_fp8 && head_size == 128 && head_size_v == 128;
     at::Tensor out;
     if (out_.has_value()) {
         out = out_.value();
@@ -1318,6 +1327,23 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             CHECK_SHAPE(out, batch_size, seqlen_q, num_heads, head_size_v);
         } else {
             CHECK_SHAPE(out, total_q, num_heads, head_size_v);
+        }
+        if (hd128_sm89) {
+            // Check byte ranges: DLPack views may overlap without sharing an ATen Storage.
+            auto byte_range = [](const at::Tensor& tensor) {
+                auto begin = reinterpret_cast<std::uintptr_t>(tensor.const_data_ptr());
+                auto size = at::detail::computeStorageNbytes(tensor.sizes(), tensor.strides(), tensor.element_size());
+                return std::make_pair(begin, begin + size);
+            };
+            const auto output_range = byte_range(out);
+            auto overlaps_output = [&](const at::Tensor& input) {
+                auto [begin, end] = byte_range(input);
+                return begin < output_range.second && output_range.first < end;
+            };
+            // Other tiles in the CTA grid may still read overlapping input memory.
+            if (overlaps_output(q) || overlaps_output(k) || overlaps_output(v)) {
+                out = seqused_q_.has_value() ? out.clone() : at::empty_like(out);
+            }
         }
     } else {
         out = !is_varlen_q
@@ -1330,10 +1356,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     int const head_size_v_rounded = head_size_v == head_size ? head_size_rounded : round_up_headdimv(head_size_v);
     int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
     int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
-
-    // Otherwise the kernel will be launched from device 0
-    // Cast to char to avoid compiler warning about narrowing
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
 
     at::Tensor softmax_lse;
 #ifndef FA3_HLLM_BUILD
@@ -1356,7 +1378,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 #endif // FA3_HLLM_BUILD
 
-    if (deterministic_qsa && seqused_q_.has_value()) {
+    if ((deterministic_qsa || hd128_sm89) && seqused_q_.has_value()) {
         // The kernel skips padded query rows. Preserve a caller-provided output;
         // define those rows when we allocated the result ourselves.
         if (!out_.has_value()) { out.zero_(); }
@@ -1515,6 +1537,25 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef USE_PPU
     params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
 #endif
+    if (kv_batch_idx_.has_value()) {
+        auto kv_batch_idx = kv_batch_idx_.value();
+        CHECK_DEVICE(kv_batch_idx); CHECK_CONTIGUOUS(kv_batch_idx);
+        TORCH_CHECK(kv_batch_idx.scalar_type() == torch::kInt32, "kv_batch_idx must have dtype int32");
+        params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
+    }
+
+    if (s_aux_.has_value()) {
+        auto s_aux = s_aux_.value();
+        TORCH_CHECK(s_aux.scalar_type() == at::ScalarType::BFloat16,
+            "We only support bf16 dtype for S extra.");
+        CHECK_DEVICE(s_aux);
+        CHECK_SHAPE(s_aux, num_heads);
+        CHECK_CONTIGUOUS(s_aux);
+        params.s_aux_ptr = s_aux.data_ptr();
+    } else {
+        params.s_aux_ptr = nullptr;
+    }
+
     // Always enable PackGQA for Split, and get_pack_gqa requires params.num_splits to decide
     params.pack_gqa = pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params);
 #ifdef USE_PPU
@@ -1731,13 +1772,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 #endif // FA3_HLLM_BUILD
 
-    if (kv_batch_idx_.has_value()) {
-        auto kv_batch_idx = kv_batch_idx_.value();
-        CHECK_DEVICE(kv_batch_idx); CHECK_CONTIGUOUS(kv_batch_idx);
-        TORCH_CHECK(kv_batch_idx.scalar_type() == torch::kInt32, "kv_batch_idx must have dtype int32");
-        params.kv_batch_idx = reinterpret_cast<int *>(kv_batch_idx.data_ptr());
-    }
-
     at::Tensor out_accum, softmax_lse_accum;
     auto outaccum_type = at::ScalarType::Float;
     if (params.num_splits > 1) {
@@ -1822,18 +1856,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else {
             params.v_descale_ptr = nullptr;
         }
-    }
-
-    if(s_aux_.has_value()) {
-        auto s_aux = s_aux_.value();
-        TORCH_CHECK(s_aux.scalar_type() == at::ScalarType::BFloat16,
-            "We only support bf16 dtype for S extra.");
-        CHECK_DEVICE(s_aux);
-        CHECK_SHAPE(s_aux, num_heads);
-        CHECK_CONTIGUOUS(s_aux);
-        params.s_aux_ptr = s_aux.data_ptr();
-    } else {
-        params.s_aux_ptr = nullptr;
     }
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL
@@ -1921,6 +1943,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif // FA3_HLLM_BUILD
 #endif
     // return {out, softmax_lse};
+    if (out_.has_value() && !out.is_same(*out_)) { out = out_->copy_(out); }
     return {out, softmax_lse, out_accum, softmax_lse_accum};
 }
 
