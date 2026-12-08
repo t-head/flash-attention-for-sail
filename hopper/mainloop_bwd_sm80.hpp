@@ -175,7 +175,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false, bool GQA=false, bool HeadMajorDqFlags=false>
+        bool V_in_regs=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -200,6 +200,9 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+    static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && Is_causal && !Is_local
+        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+        && std::is_same_v<Element, cutlass::bfloat16_t>;
 
     using SeqlenInfo_t = flash::SeqlenInfoQK<Varlen, kBlockM>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local>;
@@ -851,7 +854,7 @@ struct CollectiveMainloopBwdSm80 {
             : params.dq_semaphore + dq_bh * (HeadMajorDqFlags ? params.dq_flag_m_blocks : 1);
 
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-        static constexpr bool UseCursor = !Varlen && Stagger_dQ_dV && Deterministic && GQA && Is_causal && !Is_local
+        static constexpr bool UseCursor = !Varlen && Stagger_dQ_dV && Deterministic && Is_causal && !Is_local
             && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
             && std::is_same_v<Element, cutlass::bfloat16_t>;
 #else
@@ -1902,22 +1905,17 @@ struct CollectiveMainloopBwdSm80 {
                                   && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
                                   && std::is_same_v<Element, cutlass::bfloat16_t>) {
-                        if constexpr (GQA) {
-                            // Same full first-warp synchronization as arrive_inc().
-                            cutlass::detail::SyncwarpSync::sync();
-                            if (thread_idx == 0) {
-                                int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
-                                int const next = UseCursor ? mb + 1 : n_block + 1;
-                                // Dense publishes the last completed Q tile plus one. Packed
-                                // publishes the next KV contributor to this Q tile. The GPU
-                                // fence orders all writes preceding the full-CTA barrier.
-                                asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
-                                asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
-                                              :: "l"(flag), "r"(next) : "memory");
-                            }
-                        } else {
-                            DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                                  mb * dq_m_stride);
+                        // Same full first-warp synchronization as arrive_inc().
+                        cutlass::detail::SyncwarpSync::sync();
+                        if (thread_idx == 0) {
+                            int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
+                            int const next = UseCursor ? mb + 1 : n_block + 1;
+                            // Dense publishes the last completed Q tile plus one. Packed
+                            // publishes the next KV contributor to this Q tile. The GPU
+                            // fence orders all writes preceding the full-CTA barrier.
+                            asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
+                            asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
+                                          :: "l"(flag), "r"(next) : "memory");
                         }
                     } else {
                         DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
@@ -1950,9 +1948,9 @@ struct CollectiveMainloopBwdSm80 {
 
         auto mask_fn = [&](auto& tSrS, int m_block) {
             if constexpr (Deterministic && Is_causal && !Is_local && !Has_softcap
-        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
-        && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
-        && std::is_same_v<Element, cutlass::bfloat16_t> && GQA) {
+                          && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
+                          && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
+                          && std::is_same_v<Element, cutlass::bfloat16_t>) {
                 // All columns are valid and even the first query row can see
                 // the last key. Mask::apply would leave every score unchanged.
                 // Keep the original mask for partial K tiles and unequal-length
