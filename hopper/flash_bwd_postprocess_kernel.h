@@ -204,7 +204,9 @@ public:
             const int64_t tile = int64_t(m_block) * tile_vectors;
             const int64_t first = (tile * heads + bidh * tile_vectors) * parts;
             constexpr int part_stride = tile_vectors;
-            const int last_valid_part = m_block * kBlockM / key_tile;
+            // Dense phases clear scratch before the first query chunk. Each
+            // later chunk starts after all nine partitions have become active.
+            const int last_valid_part = is_varlen ? m_block * kBlockM / key_tile : parts - 1;
             #pragma unroll
             for (int i = thread_idx; i < tile_vectors; i += kNThreads) {
                 const float4* first_part = source + first + i;

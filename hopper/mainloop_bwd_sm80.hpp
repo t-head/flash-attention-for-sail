@@ -718,8 +718,10 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool ShuffledPsum = SdP_swapAB && false;
 
     static constexpr bool DirectRowStats = kHeadDim == 256 && kBlockN == 128
-        && kStages == 2 && ArchTag::kMinComputeCapability >= 89 && Varlen && Is_causal && !Has_softcap
+        && kStages == 2 && ArchTag::kMinComputeCapability >= 89
+        && (Varlen || UseDqSemaphore) && Is_causal && !Has_softcap
         && !SdP_swapAB && std::is_same_v<Element, cutlass::bfloat16_t>;
+    static constexpr bool PackedOrderedWrites = DirectRowStats && UseDqSemaphore && Varlen;
     static constexpr bool Share_QV_Smem = V_in_regs;
     using SmemP_t = std::conditional_t<Mma_dKV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>>>;
 
@@ -876,6 +878,10 @@ struct CollectiveMainloopBwdSm80 {
             bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
+        if constexpr (PackedOrderedWrites) {
+            // LPT schedules the maximum number of K tiles for each sequence.
+            if (n_block * kBlockN >= seqlen_info.seqlen_k) { return false; }
+        }
         auto m_block_min_max = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb,
             params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
@@ -895,6 +901,7 @@ struct CollectiveMainloopBwdSm80 {
         // participating CTA also participates in that m_block and the counter can reach n_block.
         int const dq_num_batch = params.num_batch;
         int const dq_num_head = get<2>(params.shape_Q);
+        static constexpr bool SkipDqSemaphoreEnds = DirectRowStats && UseDqSemaphore;
         using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
         int *dq_lock_ptr = !UseDqSemaphore ? nullptr
             : params.dq_semaphore + bidb * dq_num_head + bidh;
@@ -1701,7 +1708,8 @@ struct CollectiveMainloopBwdSm80 {
         }
 
 #if defined(USE_PPU) && USE_AIU
-        static constexpr bool DeferDq = DirectRowStats && Use_CVT_SWZL_LD && !KV_in_regs;
+        // A semaphore must stay held until this tile's dQ updates are issued.
+        static constexpr bool DeferDq = DirectRowStats && Use_CVT_SWZL_LD && !KV_in_regs && !UseDqSemaphore;
         auto deferred_dq = cute::conditional_return<DeferDq>(
             partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{})),
             nullptr);
@@ -1977,8 +1985,11 @@ struct CollectiveMainloopBwdSm80 {
                     // wait is then propagated inside that warp, so the per-warp lane index has
                     // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
                     // and race on the dQ atomicAdd.
-                    DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_num_batch * dq_num_head, n_block);
+                    // The first K tile has no predecessor in the causal schedule.
+                    if (!SkipDqSemaphoreEnds || n_block != 0) {
+                        DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                           m_block * dq_num_batch * dq_num_head, n_block);
+                    }
                 }
                 auto fresh_dq = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
 #if defined(USE_PPU) && USE_AIU
@@ -2001,6 +2012,14 @@ struct CollectiveMainloopBwdSm80 {
                 Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
                 static_assert(CUTE_STATIC_V(size(tdQrdQ_atomic)) == CUTE_STATIC_V(size(tdQgdQaccum(_, _, 0))));
 #if defined(USE_PPU) && USE_AIU
+                if constexpr (PackedOrderedWrites && Use_CVT_SWZL_LD && !KV_in_regs) {
+                    // Each element has exactly one writer in the first K tile.
+                    // Subsequent tiles wait for it before accumulating.
+                    if (n_block == 0) {
+                        publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::true_type{});
+                        return;
+                    }
+                }
                 if constexpr (DeferDq) {
                     if (first_dq_in_partition) {
                         publish_dq(deferred_dq, dq_base(m_block), _0{}, size(deferred_dq), cute::true_type{});
@@ -2141,6 +2160,12 @@ struct CollectiveMainloopBwdSm80 {
         // deterministic dK/dV epilogue).
         auto dq_deterministic_arrive = [&](int mb) {
             if constexpr (UseDqSemaphore) {
+                if constexpr (SkipDqSemaphoreEnds) {
+                    int const q_end = std::min((mb + 1) * kBlockM, seqlen_q);
+                    int const k_end = (n_block + 1) * get<1>(TileShape_MNK{});
+                    // No later K tile can contribute to this causal Q tile.
+                    if (k_end >= q_end + seqlen_k - seqlen_q) { return; }
+                }
                 __syncthreads();
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()

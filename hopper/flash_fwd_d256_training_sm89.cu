@@ -11,11 +11,23 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     // The API can normalize causal into an unmasked window for one query.
     // With one key, that window is identical to the causal mask.
     bool const singleton = p.seqlen_q == 1 && p.seqlen_k == 1;
-    if (!(p.arch == 89 && p.is_bf16 && p.b == 1 && p.h == 16 && p.h_k == 2
+    // For one sequence the dense storage has the same rows and LSE layout.
+    // Null cumulative lengths use the extent carried in the kernel parameters.
+    bool const same_layout = (p.cu_seqlens_q == nullptr) == (p.cu_seqlens_k == nullptr);
+    bool const single_sequence = p.b == 1 && same_layout
+        && p.seqlen_q == p.total_q && p.seqlen_k == p.total_k && p.total_q == p.total_k;
+    bool const packed_sequences = p.b > 1 && p.cu_seqlens_q && p.cu_seqlens_k;
+    bool const fixed_batch = p.b > 1 && !p.cu_seqlens_q && !p.cu_seqlens_k;
+    // Short cross-attention and large batches of short sequences have enough
+    // work for the smaller persistent CTA to hide its setup cost.
+    bool const prefer_persistent = packed_sequences && p.seqlen_q <= 1024
+        && p.seqlen_k <= 1024 && (p.b >= 32 || p.cu_seqlens_q != p.cu_seqlens_k);
+    if (!(p.arch == 89 && p.is_bf16 && p.h == 16 && p.h_k == 2
             && p.d == 256 && p.dv == 256 && p.v_dim_stride == 1
-            && (p.is_causal || singleton) && !p.is_local && p.cu_seqlens_q && p.cu_seqlens_k
-            && p.seqlen_q > 0
-            && p.seqlen_q == p.total_q && p.seqlen_k == p.total_k && p.total_q == p.total_k
+            && (p.is_causal || singleton) && !p.is_local
+            && (single_sequence || packed_sequences || fixed_batch)
+            && !prefer_persistent
+            && p.seqlen_q > 0 && p.seqlen_k > 0
             && p.window_size_left == p.seqlen_k - 1 && p.window_size_right == 0
             && p.p_dropout == 1.f && p.softcap == 0.f && p.num_splits == 1
             && !p.page_table && !p.seqused_q && !p.seqused_k && !p.is_qsa
@@ -33,10 +45,20 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
             || !aligned(p.o_ptr, p.o_row_stride, p.o_head_stride)) {
         return false;
     }
+    if (fixed_batch && (p.q_batch_stride % 8 != 0 || p.k_batch_stride % 8 != 0
+            || p.v_batch_stride % 8 != 0 || p.o_batch_stride % 8 != 0)) {
+        return false;
+    }
 
     using Bf16 = cutlass::bfloat16_t;
-    return run_flash_fwd<89, 256, 256, 1, Bf16, Bf16,
-        true, false, false, true, false, false, 1, false, false,
-        false, false, false, false, false, false, false, flash::QsaConfig, false, true>(p, stream);
+    auto launch = [&](auto varlen, auto packed) {
+        return run_flash_fwd<89, 256, 256, 1, Bf16, Bf16,
+            true, false, false, decltype(varlen)::value, false, false, 1, false, false,
+            false, false, false, false, false, false, false, flash::QsaConfig, false, true,
+            decltype(packed)::value>(p, stream);
+    };
+    if (fixed_batch) { return launch(std::false_type{}, std::false_type{}); }
+    return packed_sequences ? launch(std::true_type{}, std::true_type{})
+                            : launch(std::true_type{}, std::false_type{});
 }
 #endif

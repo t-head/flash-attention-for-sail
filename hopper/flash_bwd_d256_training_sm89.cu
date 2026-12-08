@@ -13,8 +13,19 @@ void run_d256_ordered_bwd(Flash_bwd_params& params, D256OrderedBwdWorkspace cons
 }
 
 void run_d256_pipelined_bwd(Flash_bwd_params& params, hggcStream_t stream) {
-    run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
-                  true, false, false, true, false, true,
-                  1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
+    if (params.deterministic && (params.cu_seqlens_q || params.b > 1)) {
+        run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
+                      true, false, false, true, true, true,
+                      1, 2, false, false, false, 4, 4, 2, 2, false,
+                      false /*OrderedD256*/, true /*D256Batched*/>(params, stream);
+    } else if (params.deterministic) {
+        run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
+                      true, false, false, false, true, true,
+                      1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
+    } else {
+        run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
+                      true, false, false, true, false, true,
+                      1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
+    }
 }
 #endif

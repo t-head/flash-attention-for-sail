@@ -127,6 +127,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
           , bool D256Team = false
+          , bool D256Packed = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor, bool D256Team = false>
@@ -154,7 +155,8 @@ std::conditional_t<D256Team, bool, void> run_flash_fwd(Flash_fwd_params &params,
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
         if constexpr (D256Team) {
             static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256 && ClusterM == 1
-                && Is_causal && Varlen && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
+                && Is_causal && (!D256Packed || Varlen)
+                && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
             return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
         } else if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
@@ -271,7 +273,7 @@ std::conditional_t<D256Team, bool, void> run_flash_fwd(Flash_fwd_params &params,
 #endif
 #if defined(USE_PPU) && USE_AIU
     using AttnKernel = std::conditional_t<D256Team,
-        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile>>,
+        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256Packed>>,
         RegularAttnKernel>;
 #else
     using AttnKernel = RegularAttnKernel;

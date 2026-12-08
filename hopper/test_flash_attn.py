@@ -1254,6 +1254,119 @@ def _assert_d256_bitwise(actual, reference):
 
 
 @requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("batch,seqlen_q,seqlen_k", [
+    (2, 129, 129),
+    (4, 2048, 2048),
+    (2, 4097, 4097),
+    (3, 129, 257),
+    (2, 257, 129),
+])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_d256_batched_fixed_training(batch, seqlen_q, seqlen_k, deterministic):
+    torch.random.manual_seed(0)
+    options = {"device": "cuda", "dtype": torch.bfloat16, "requires_grad": True}
+    qkv = tuple(torch.randn(batch, rows, heads, 256, **options) for rows, heads in (
+        (seqlen_q, 16), (seqlen_k, 2), (seqlen_k, 2)
+    ))
+    dout = torch.randn_like(qkv[0])
+
+    def step():
+        out, lse = flash_attn_func(*qkv, causal=True, deterministic=deterministic, return_attn_probs=True)
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    packed = tuple(t.detach().flatten(0, 1).requires_grad_() for t in qkv)
+    cu_q = torch.arange(0, (batch + 1) * seqlen_q, seqlen_q, device=dout.device, dtype=torch.int32)
+    cu_k = cu_q if seqlen_q == seqlen_k else torch.arange(
+        0, (batch + 1) * seqlen_k, seqlen_k, device=dout.device, dtype=torch.int32
+    )
+    ref_out, ref_lse = flash_attn_varlen_func(
+        *packed, cu_q, cu_k, seqlen_q, seqlen_k,
+        causal=True, deterministic=True, return_attn_probs=True,
+    )
+    ref_grads = torch.autograd.grad(ref_out, packed, dout.flatten(0, 1))
+    ref_tensors = [tensor.reshape_as(qkv[i]) for i, tensor in enumerate(ref_grads)]
+    actual = step()
+    torch.testing.assert_close(
+        actual[1], ref_lse.reshape(16, batch, seqlen_q).transpose(0, 1),
+        rtol=1e-5, atol=1e-4,
+    )
+    for name, result, reference in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                       (ref_out.reshape_as(dout), *ref_tensors)):
+        _assert_d256_close(result, reference, name)
+    if deterministic:
+        _assert_d256_bitwise(actual, step())
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("q_lengths,k_lengths", [
+    ((0, 63, 512, 513, 7), None),
+    ((0, 31, 129, 257, 65), (96, 0, 257, 194, 65)),
+    ((3, 3, 2049, 3, 3, 3, 3, 3), None),
+], ids=["packed-gaps", "independent-q-k", "packed-skew"])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_d256_packed_varlen_training(q_lengths, k_lengths, deterministic):
+    torch.random.manual_seed(0)
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    q_offsets = list(itertools.accumulate(q_lengths, initial=0))
+    k_offsets = q_offsets if k_lengths is None else list(itertools.accumulate(k_lengths, initial=0))
+    max_q, max_k = max(q_lengths), max(q_lengths if k_lengths is None else k_lengths)
+    qkv = tuple(torch.randn(rows, heads, 256, **options, requires_grad=True) for rows, heads in (
+        (q_offsets[-1], 16), (k_offsets[-1], 2), (k_offsets[-1], 2)
+    ))
+    cu_q = torch.tensor(q_offsets, device="cuda", dtype=torch.int32)
+    cu_k = cu_q if k_lengths is None else torch.tensor(k_offsets, device="cuda", dtype=torch.int32)
+    dout = torch.randn_like(qkv[0])
+    args = (*qkv, cu_q, cu_k, max_q, max_k)
+
+    def step():
+        out, lse = flash_attn_varlen_func(*args, causal=True, deterministic=deterministic, return_attn_probs=True)
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    with torch.no_grad():
+        ref_out, ref_lse = flash_attn_varlen_func(*args, causal=True, sm_margin=1, return_attn_probs=True)
+        ref_grads = torch.ops.flash_attn_3.bwd(
+            dout, *qkv, ref_out, ref_lse, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+            max_seqlen_q=max_q, max_seqlen_k=max_k, is_causal=True, deterministic=True,
+            return_accumulators=True,
+        )[:3]
+    actual = step()
+    torch.testing.assert_close(actual[1], ref_lse, rtol=1e-5, atol=1e-4)
+    for name, result, reference in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                       (ref_out, *ref_grads)):
+        _assert_d256_close(result, reference, name)
+    if deterministic:
+        _assert_d256_bitwise(actual, step())
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("seqlen", [1, 513, 2048, 4096, 4097, 8192, 8193])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_d256_fixed_training_numerics(seqlen, deterministic):
+    torch.random.manual_seed(0)
+    qkv = tuple(torch.randn(1, seqlen, heads, 256, device="cuda",
+                            dtype=torch.bfloat16, requires_grad=True) for heads in (16, 2, 2))
+    dout = torch.randn_like(qkv[0])
+    cu = torch.tensor([0, seqlen], device=dout.device, dtype=torch.int32)
+
+    def fixed_step():
+        out, lse = flash_attn_func(*qkv, causal=True, deterministic=deterministic, return_attn_probs=True)
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    actual = fixed_step()
+    flat = tuple(t.detach().squeeze(0).requires_grad_() for t in qkv)
+    reference = tuple(t.unsqueeze(0) for t in _d256_varlen_step(flat, cu, dout.squeeze(0), deterministic))
+    torch.testing.assert_close(actual[1], reference[1], rtol=1e-6, atol=5e-6)
+    for name, got, expected in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                  (reference[0], *reference[2:])):
+        if seqlen == 1 and name in ("dQ", "dK"):
+            torch.testing.assert_close(got, expected, rtol=0, atol=5e-6)
+        else:
+            _assert_d256_close(got, expected, name)
+    if deterministic:
+        _assert_d256_bitwise(actual, fixed_step())
+
+
+@requires_sm89_d256_varlen_backward
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
 @pytest.mark.parametrize("lengths", [(513,), (257, 513)], ids=["single-sequence", "two-sequences"])
 def test_d256_varlen_general_bwd_deterministic(dtype, lengths):

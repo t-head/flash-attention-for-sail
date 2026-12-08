@@ -245,6 +245,8 @@ struct D256OrderedBwdWorkspace {
     float* dk_partials;
     float* dv_partials;
     int partitions;
+    int lse_head_stride;
+    int stats_head_stride;
     bool accumulate_kv = false;
     bool final_kv = true;
 };

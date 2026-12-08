@@ -63,7 +63,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
 
 // Four 128-thread teams handle four Q heads of the same query tile. Teams 0/2
 // and 1/3 share tensor units, alternating GEMMs while their partner runs softmax.
-template <class Mainloop, class Epilogue, class Scheduler>
+template <class Mainloop, class Epilogue, class Scheduler, bool Packed = false>
 struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     using Base = FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler>;
     using Params = typename Base::Params;
@@ -88,18 +88,51 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     static_assert(cute::size<0>(TileShape{}) == kQueryRows && cute::size<1>(TileShape{}) == kKeyRows);
     static_assert(cute::size<2>(TileShape{}) == kHeadDim && SharedStorageSize <= 256 * 1024);
     static_assert(Mainloop::NumMmaThreads == kTeamThreads && Mainloop::Share_QV_Smem);
-    static_assert(Mainloop::Is_causal && Mainloop::Varlen && !Mainloop::PackGQA && !Mainloop::PagedKV);
+    static_assert(Mainloop::Is_causal && (!Packed || Mainloop::Varlen) && !Mainloop::PackGQA && !Mainloop::PagedKV);
 
     static dim3 get_block_shape() { return dim3(NumThreads, 1, 1); }
+
+    static dim3 get_grid_shape(Params const& params, int /*blocks_per_sm*/ = 1) {
+        dim3 grid = Base::get_grid_shape(params);
+        if constexpr (Packed) {
+            int const total_rows = cute::get<0>(params.mainloop.shape_Q);
+            // Each sequence starts at floor(offset / kQueryRows) + sequence.
+            // The extra slot keeps successive tails disjoint without a scan.
+            int const tiles = cute::ceil_div(total_rows, kQueryRows) + params.scheduler.num_batch - 1;
+            if (3 * int64_t(tiles) < 2 * int64_t(grid.x) * grid.z) {
+                grid.x = tiles;
+                grid.z = 1;
+            }
+        }
+        return grid;
+    }
 
     CUTLASS_DEVICE void operator()(Params const& params, char* smem_buf) {
         using namespace cute;
         int const team = __ppu_read_firstlane(threadIdx.x / kTeamThreads);
         int const tid = threadIdx.x % kTeamThreads;
-        int const flat_tile = int(blockIdx.x) + params.scheduler.num_blocks * int(blockIdx.y);
-        int const m_block = params.scheduler.num_blocks - 1 - flat_tile / int(gridDim.y);
+        int const flat_tile = int(blockIdx.x) + int(gridDim.x) * int(blockIdx.y);
+        int m_block = params.scheduler.num_blocks - 1 - flat_tile / int(gridDim.y);
         int const bidh = flat_tile % int(gridDim.y) * kTeams + team;
-        int const bidb = blockIdx.z;
+        int bidb = blockIdx.z;
+        if constexpr (Packed) {
+            if (gridDim.z == 1) {
+                int const slot = flat_tile / int(gridDim.y);
+                int const* cu = params.scheduler.cu_seqlens;
+                auto tile_start = [&](int sequence) {
+                    return __ldg(cu + sequence) / kQueryRows + sequence;
+                };
+                int end = params.scheduler.num_batch;
+                while (bidb + 1 < end) {
+                    int const mid = bidb + (end - bidb) / 2;
+                    if (tile_start(mid) <= slot) { bidb = mid; }
+                    else { end = mid; }
+                }
+                int const rows = __ldg(cu + bidb + 1) - __ldg(cu + bidb);
+                m_block = cute::ceil_div(rows, kQueryRows) - 1 - (slot - tile_start(bidb));
+                if (m_block < 0) { return; }
+            }
+        }
         SeqlenInfo seqlen_info{
             bidb, get<0>(params.mainloop.shape_Q), size<0>(params.mainloop.shape_K),
             get<0>(params.mainloop.shape_K_new), params.mainloop.cu_seqlens_q,
@@ -151,14 +184,15 @@ private:
         auto sV = make_tensor(make_smem_ptr(shared_v), typename Mainloop::SmemLayoutV{});
         auto sVt = make_tensor(make_smem_ptr(shared_v), typename Mainloop::SmemLayoutVt{});
 
+        int const batch = Mainloop::Varlen ? 0 : bidb;
         auto mQ = make_tensor(make_gmem_ptr(params.ptr_Q + seqlen.offset_q * get<0>(params.stride_Q)),
-                              params.shape_Q_packed, params.stride_Q_packed)(_, _, bidh, 0);
+                              params.shape_Q_packed, params.stride_Q_packed)(_, _, bidh, batch);
         auto mK = make_tensor(make_gmem_ptr(params.ptr_K + seqlen.offset_k * get<0>(params.stride_K)),
-                              params.shape_K, params.stride_K)(_, _, bidh_kv, 0);
+                              params.shape_K, params.stride_K)(_, _, bidh_kv, batch);
         auto shape_v = make_shape(get<0>(params.shape_K), params.headdim_v,
                                   get<2>(params.shape_K), get<3>(params.shape_K));
         auto mV = make_tensor(make_gmem_ptr(params.ptr_V + seqlen.offset_k * get<0>(params.stride_V)),
-                              shape_v, params.stride_V)(_, _, bidh_kv, 0);
+                              shape_v, params.stride_V)(_, _, bidh_kv, batch);
         auto gQ = local_tile(make_mix_tensor_like(mQ), select<0, 2>(TileShape{}), make_coord(m_block, _0{}));
         auto gK = local_tile(make_mix_tensor_like(mK), select<1, 2>(TileShape{}), make_coord(_, _0{}));
         auto gV = local_tile(make_mix_tensor_like(mV), select<2, 1>(TileShapePV{}), make_coord(_, _0{}));
