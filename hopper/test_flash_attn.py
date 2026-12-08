@@ -1272,3 +1272,83 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+@pytest.mark.skipif(DISABLE_HDIM128, reason="hdim 128 is disabled")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]),
+)
+@pytest.mark.parametrize("varlen", [False, True], ids=["fixed", "varlen"])
+@pytest.mark.parametrize("kv_heads,causal,pack_gqa,softcap,seq_q", [
+    (32, False, False, 0.0, 513),
+    (8, False, False, 0.0, 513),
+    (32, True, False, 0.0, 513),
+    pytest.param(4, False, True, 50.0, 48, marks=pytest.mark.skipif(
+        DISABLE_PACKGQA or DISABLE_SOFTCAP,
+        reason="pack_gqa or softcap is disabled",
+    )),
+    pytest.param(4, False, True, 50.0, 513, marks=pytest.mark.skipif(
+        DISABLE_PACKGQA or DISABLE_SOFTCAP,
+        reason="pack_gqa or softcap is disabled",
+    )),
+])
+@torch.inference_mode()
+def test_flash_attn_hd128_forward(
+    dtype, varlen, kv_heads, causal, pack_gqa, softcap, seq_q,
+):
+    if varlen and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE":
+        pytest.skip("varlen is disabled")
+    torch.manual_seed(700)
+    heads, seq_k = 32, 577 if causal else 257
+    q = (4.0 if softcap > 0 else 1.0) * torch.randn(
+        2, seq_q, heads, 128, device="cuda", dtype=dtype,
+    )
+    k = torch.randn(2, seq_k, kv_heads, 128, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    opts = dict(
+        causal=causal, pack_gqa=pack_gqa, softcap=softcap,
+        num_splits=1, return_attn_probs=True,
+    )
+    if varlen:
+        q0, q2, k0, k2 = seq_q, seq_q - 5, seq_k, seq_k - 9
+        cu_q = torch.tensor(
+            [0, q0, q0, q0 + q2], device="cuda", dtype=torch.int32
+        )
+        cu_k = torch.tensor(
+            [0, k0, k0, k0 + k2], device="cuda", dtype=torch.int32
+        )
+        out, lse = flash_attn_varlen_func(
+            q.flatten(0, 1)[:q0 + q2], k.flatten(0, 1)[:k0 + k2],
+            v.flatten(0, 1)[:k0 + k2], cu_q, cu_k, seq_q, seq_k, **opts,
+        )
+        items = [
+            (out[:q0].unsqueeze(0), lse[:, :q0].unsqueeze(0),
+             q[:1], k[:1], v[:1]),
+            (out[q0:].unsqueeze(0), lse[:, q0:].unsqueeze(0),
+             q[1:, :q2], k[1:, :k2], v[1:, :k2]),
+        ]
+    else:
+        out, lse = flash_attn_func(q, k, v, **opts)
+        items = [(out, lse, q, k, v)]
+
+    tol = 2e-2 if dtype == torch.bfloat16 else 3e-3
+    for out_i, lse_i, q_i, k_i, v_i in items:
+        out_ref, _ = attention_ref(
+            q_i.float(), k_i.float(), v_i.float(),
+            causal=causal, softcap=softcap,
+        )
+        assert torch.isfinite(out_i).all() and torch.isfinite(lse_i).all()
+        assert (out_i.float() - out_ref).abs().max().item() < tol
+        k_rep = repeat(
+            k_i.float(), "b s h d -> b s (h g) d", g=heads // kv_heads
+        )
+        scores = torch.einsum("bqhd,bkhd->bhqk", q_i.float(), k_rep) / 128**0.5
+        if softcap > 0:
+            scores = torch.tanh(scores / softcap) * softcap
+        if causal:
+            sq_i, sk_i = q_i.shape[1], k_i.shape[1]
+            mask = torch.ones((sq_i, sk_i), dtype=torch.bool, device=q.device)
+            scores = scores.masked_fill(
+                mask.triu(sk_i - sq_i + 1), float("-inf")
+            )
+        assert (lse_i - scores.logsumexp(dim=-1)).abs().max().item() <= 1e-2
