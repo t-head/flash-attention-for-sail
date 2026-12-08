@@ -2110,7 +2110,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
     //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
-    //      128       64,  96            64, 128   (softcap or deterministic non-local: 48, 128 on SM89)
+    //      128       64,  96            64, 128
     //      192       64,  64           128, 128
     //      256       64,  64            64, 128
     // The Arch >= 89 hdim128 / hdim256 tiles (kBlockN == 128) turn on the CVT + swizzled smem load
@@ -2121,13 +2121,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     bool const is_arch80 = arch == 80;
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
     bool const hdim64_softcap = softcap > 0.0;
-    bool const is_local = (window_size_left >= 0 || window_size_right >= 0) && !is_causal;
-    bool const tuned_hd128 = arch == 89 && use_cvt_tiles && head_size_rounded == 128
-        && softcap <= 0.0 && (!deterministic || is_local);
     int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
-        : (head_size_rounded <= 96 ? 64
-           : (head_size_rounded <= 128 ? (use_cvt_tiles && !tuned_hd128 ? 48 : 64)
-              : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
+        : (head_size_rounded <= 128 ? 64
+           : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64));
     int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128
            : (head_size_rounded <= 128 ? (use_cvt_tiles ? 128 : 96)
@@ -2247,7 +2243,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && !tuned_hd128 && (head_size_rounded == 128 || head_size_rounded == 256);
+    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
