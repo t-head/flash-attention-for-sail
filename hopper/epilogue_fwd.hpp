@@ -256,7 +256,7 @@ struct CollectiveEpilogueFwd {
     }
 
 #endif  // FLASHATTENTION_QSA_FP8
-    template <bool PairedVColumns = false, typename SharedStorage, typename FrgTensorO,
+    template <bool PairedVColumns = false, bool TeamStorage = false, typename SharedStorage, typename FrgTensorO,
               typename FrgTensorLSE, typename TiledMma, typename TiledMmaLSE = TiledMma>
     CUTLASS_DEVICE void
 #ifdef FLASHATTENTION_QSA_FP8
@@ -270,7 +270,7 @@ struct CollectiveEpilogueFwd {
           TiledMma tiled_mma,
           int thread_idx,
           cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord,
-          TiledMmaLSE tiled_mma_lse = {},
+          TiledMmaLSE tiled_mma_lse = {}, int team_barrier = 0,
           cutlass::arch::ReservedNamedBarriers barrier = cutlass::arch::ReservedNamedBarriers::EpilogueBarrier
           ) {
         static_assert(!PairedVColumns || (Use_smem && !Split && sizeof(Element) == 2));
@@ -306,7 +306,14 @@ struct CollectiveEpilogueFwd {
         // Technically we don't need this if we're not using smem, but the mainloop makes the assumption that
         // all epilogue threads sync at least once during the epilogue (so that we can start loading Q with
         // cp.async if we need).
-        flash::named_barrier_sync(NumEpilogueThreads, barrier);
+        auto sync_output = [&] {
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (TeamStorage) { __ppu_barrier_sync(team_barrier, NumEpilogueThreads, 1); }
+            else
+#endif
+            { flash::named_barrier_sync(NumEpilogueThreads, barrier); }
+        };
+        sync_output();
 
         // Step 1: Write O from rmem -> smem
         if constexpr (Use_smem) {
@@ -342,7 +349,7 @@ struct CollectiveEpilogueFwd {
                     cutlass::arch::NamedBarrier::arrive(NumEpilogueThreads + cutlass::NumThreadsPerWarp,
                                                         cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
                 } else {
-                    flash::named_barrier_sync(NumEpilogueThreads, barrier);
+                    sync_output();
                 }
             }
         } else {

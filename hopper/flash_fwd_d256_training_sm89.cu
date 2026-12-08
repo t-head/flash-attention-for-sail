@@ -54,7 +54,7 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     auto launch = [&](auto varlen, auto packed) {
         return run_flash_fwd<89, 256, 256, 1, Bf16, Bf16,
             true, false, false, decltype(varlen)::value, false, false, 1, false, false,
-            false, false, false, false, false, false, false, flash::QsaConfig, false, true,
+            false, false, false, false, false, false, false, flash::QsaConfig, false /*UseDecoupled*/, false /*TeamPingPong*/, true /*D256Team*/,
             decltype(packed)::value>(p, stream);
     };
     if (fixed_batch) { return launch(std::false_type{}, std::false_type{}); }

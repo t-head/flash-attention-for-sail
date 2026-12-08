@@ -152,7 +152,8 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         Epilogue epilogue;
         if (compute(params.mainloop, output, softmax, tid, seqlen_info, coord, storage, team)) {
             auto const barrier = static_cast<cutlass::arch::ReservedNamedBarriers>(4 + team);
-            epilogue.store(params.epilogue, output, softmax.row_sum, storage, mma, tid, coord, mma, barrier);
+            epilogue.store(params.epilogue, output, softmax.row_sum, storage, mma, tid, coord, mma,
+                           0 /*team_barrier*/, barrier);
         } else {
             epilogue.store_zero(params.epilogue, tid, coord);
         }
