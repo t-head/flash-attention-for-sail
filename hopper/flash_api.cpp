@@ -2375,7 +2375,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // Will be zero'ed out in the backward preprocess kernel
     int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
     int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
-    bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic && params.is_causal
+    bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
         && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
     at::Tensor dq_semaphore = use_cursor
         ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))

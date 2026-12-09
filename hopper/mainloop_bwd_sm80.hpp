@@ -200,7 +200,7 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
-    static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && Is_causal && !Is_local
+    static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
         && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
         && std::is_same_v<Element, cutlass::bfloat16_t>;
 
@@ -843,6 +843,7 @@ struct CollectiveMainloopBwdSm80 {
         // per (m_block, batch, head), mirroring the SM90 mainloop. The semaphore is zeroed by the
         // backward preprocess kernel and indexed exactly the same way there.
         //
+        // With a full window every valid KV block contributes to every Q tile.
         // For causal attention m_block_min is monotonic in n_block, so every predecessor of a
         // participating CTA also participates in that m_block and the counter can reach n_block.
         int const dq_num_batch = params.num_batch;
@@ -854,7 +855,7 @@ struct CollectiveMainloopBwdSm80 {
             : params.dq_semaphore + dq_bh * (HeadMajorDqFlags ? params.dq_flag_m_blocks : 1);
 
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-        static constexpr bool UseCursor = !Varlen && Stagger_dQ_dV && Deterministic && Is_causal && !Is_local
+        static constexpr bool UseCursor = !Varlen && Stagger_dQ_dV && Deterministic && !Is_local
             && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
             && std::is_same_v<Element, cutlass::bfloat16_t>;
 #else
@@ -1722,7 +1723,7 @@ struct CollectiveMainloopBwdSm80 {
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (Deterministic && !(Stagger_dQ_dV && Is_causal && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
+                if constexpr (Deterministic && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
                     // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
                     // wait is then propagated inside that warp, so the per-warp lane index has
                     // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
@@ -1826,7 +1827,7 @@ struct CollectiveMainloopBwdSm80 {
                 // the next iteration can be issued from inside the staggered region's first gemm.
                 do_mma_dK(nullptr);
                 __syncthreads();
-                if constexpr (Deterministic && Is_causal && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                if constexpr (Deterministic && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>) {
                     // One acquiring poller per CTA. The full-CTA barrier is outside
                     // the staggered region, so both halves have matching barriers.
                     // dQ still commits in exactly the original n_block order.
@@ -1901,7 +1902,7 @@ struct CollectiveMainloopBwdSm80 {
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-                    if constexpr (Stagger_dQ_dV && Is_causal && !Is_local
+                    if constexpr (Stagger_dQ_dV && !Is_local
                                   && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
                                   && std::is_same_v<Element, cutlass::bfloat16_t>) {
