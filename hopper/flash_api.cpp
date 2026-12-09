@@ -2047,8 +2047,11 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     #endif
 
 #ifdef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
-    CHECK_DEVICE(q);
-    const at::cuda::CUDAGuard device_guard(q.device());
+    std::optional<at::cuda::CUDAGuard> device_guard;
+    if constexpr (Autograd) {
+        CHECK_DEVICE(q);
+        device_guard.emplace(q.device());
+    }
 #endif
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
@@ -2062,9 +2065,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     TORCH_CHECK(out.dtype() == q_type, "query and out must have the same dtype");
     TORCH_CHECK(dout.dtype() == q_type, "query and dout must have the same dtype");
 
-#ifndef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
-    CHECK_DEVICE(q);
-#endif
+    if constexpr (!Autograd) { CHECK_DEVICE(q); }
     CHECK_DEVICE(k); CHECK_DEVICE(v);
     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
 
@@ -2264,7 +2265,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         dv = torch::empty_like(v);
     }
 
-#ifndef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
+#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
+    if constexpr (!Autograd) { device_guard.emplace((char)q.get_device()); }
+#else
     at::cuda::CUDAGuard device_guard{(char)q.get_device()};
 #endif
 

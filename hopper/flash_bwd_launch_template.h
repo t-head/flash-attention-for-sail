@@ -5,6 +5,14 @@
 
 #pragma once
 
+// Only the four existing SM80-family HD256 backward instantiations set this marker.
+#if defined(FLASHATTENTION_BWD_HDIM256) && defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) \
+    && defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+#define FLASHATTENTION_D256_BWD
+#endif
+
 #include "cute/tensor.hpp"
 
 #include "cutlass/device_kernel.h"  // For device_kernel
@@ -30,13 +38,16 @@
 
 using namespace cute;
 
-
+#ifdef FLASHATTENTION_D256_BWD
+namespace flash::d256_bwd {
+#endif
 
 template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool Deterministic, bool GQA,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
+#ifdef FLASHATTENTION_D256_BWD
           bool V_in_regs=false, bool OrderedD256=false, bool D256Batched=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
@@ -45,6 +56,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
                    , D256OrderedBwdWorkspace const* ordered = nullptr
 #endif
                    ) {
+#else
+          bool V_in_regs=false>
+void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
+#endif
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     using ElementAccum = float;
 #ifdef USE_PPU
@@ -63,6 +78,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
     int seqlen_k_rounded = !is_varlen_k ? params.seqlen_k_rounded : total_k_padded_rounded;
     int batch_q = !is_varlen_q ? params.b : 1;
     int batch_k = !is_varlen_k ? params.b : 1;
+#ifdef FLASHATTENTION_D256_BWD
     int lse_head_stride = seqlen_q;
     int stats_head_stride = seqlen_q_rounded;
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
@@ -115,6 +131,37 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
     } else {
         launch_preprocess(std::bool_constant<!OrderedD256>{});
     }
+#else
+
+    using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
+    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen>;
+    typename PreprocessKernel::Arguments preprocess_args {
+        static_cast<Element const*>(params.o_ptr),
+        {seqlen_q, params.dv, params.h, batch_q},  // shape_O
+        {params.o_row_stride, _1{}, params.o_head_stride, !is_varlen_q ? params.o_batch_stride : 0},  // stride_O
+        static_cast<Element const*>(params.do_ptr),
+        {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0},  // stride_dO
+        static_cast<float*>(params.dsoftmax_sum),
+        {seqlen_q_rounded, params.h, batch_q},  // shape_dPsum
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_dPsum
+        static_cast<float*>(params.softmax_lse_ptr),
+        {_1{}, seqlen_q, !is_varlen_q ? params.h * params.seqlen_q : 0},  // stride_LSE
+        static_cast<float*>(params.softmax_lse_log2_ptr),
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
+        static_cast<ElementAccum*>(params.dq_accum_ptr),
+        {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
+        {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * seqlen_q_rounded * params.h : 0},  // stride_dQaccum
+        params.b,
+        params.dq_semaphore,
+        params.cu_seqlens_q,
+        params.seqused_q
+    };
+    typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
+    int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
+    dim3 grid_m(num_m_block, params.h, params.b);
+    cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/);
+    CHECK_CUDA_KERNEL_LAUNCH();
+#endif
 
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using ClusterShape = cute::Shape<_1, Int<1>, _1>;  // Currently doesn't not support cluster
@@ -127,16 +174,29 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
         flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::PPU0015,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+#ifdef FLASHATTENTION_D256_BWD
+        CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256>
+#else
+        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+#endif
     >;
 #else
     using CollectiveMainloop =
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+#ifdef FLASHATTENTION_D256_BWD
+        CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256>;
+#else
+        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
 #endif
+#endif
+#ifdef FLASHATTENTION_D256_BWD
     static constexpr bool UseSwizzledDkvAccum = [] {
         if constexpr (Arch < 90 && kHeadDim == 256) {
             return CollectiveMainloop::Use_CVT_SWZL_LD;
@@ -147,7 +207,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
-        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic && !OrderedD256,
+        CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic && !OrderedD256,
              UseSwizzledDkvAccum,
              OrderedD256>
     >;
@@ -161,30 +221,56 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
     using DefaultScheduler = std::conditional_t<
         Is_causal && (!Varlen || D256Batched),
         flash::SingleTileBwdLPTScheduler,
-        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadFirst>
+        std::conditional_t<HeadFirst, HeadFirstBwdTileScheduler<Varlen, kBlockN>,
+            flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>>
     >;
 #ifdef USE_PPU
-    using Scheduler = std::conditional_t<OrderedD256, flash::BwdKeyPartitionScheduler<kBlockN>,
+    using Scheduler = std::conditional_t<OrderedD256, BwdKeyPartitionScheduler<kBlockN>,
         DefaultScheduler>;
 
 #else
     using Scheduler = DefaultScheduler;
 #endif
+#else
+    using CollectiveEpilogue = std::conditional_t<
+        !GQA,
+        flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
+        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
+    >;
+    using Scheduler = std::conditional_t<
+        Is_causal && !Varlen,
+        flash::SingleTileBwdLPTScheduler,
+        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
+    >;
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
     using AttnKernel = std::conditional_t<
         Arch >= 90,
         flash::enable_sm90_or_later<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
+#ifdef FLASHATTENTION_D256_BWD
+        flash::enable_sm80_to_sm89<FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+#else
         flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+#endif
     >;
 #else
 #ifdef USE_PPU
     using AttnKernel = std::conditional_t<
         Arch >= 89,
+#ifdef FLASHATTENTION_D256_BWD
+        flash::enable_sm89<FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
+        flash::enable_sm80<FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+#else
         flash::enable_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
         flash::enable_sm80<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+#endif
     >;
 #else
+#ifdef FLASHATTENTION_D256_BWD
+    using AttnKernel = flash::enable_sm80_to_sm89<FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+#else
     using AttnKernel = flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+#endif
 #endif
 #endif
 
@@ -206,9 +292,15 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
         {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0}, // stride_dQaccum
         static_cast<float*>(params.softmax_lse_log2_ptr),
         {seqlen_q_rounded, params.h, batch_q},  // shape_LSE
+#ifdef FLASHATTENTION_D256_BWD
         {_1{}, stats_head_stride, !is_varlen_q ? int64_t(params.h) * stats_head_stride : 0},  // stride_LSE_log2
         static_cast<float*>(params.dsoftmax_sum),
         {_1{}, stats_head_stride, !is_varlen_q ? int64_t(params.h) * stats_head_stride : 0},  // stride_dPsum
+#else
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
+        static_cast<float*>(params.dsoftmax_sum),
+        {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_dPsum
+#endif
         params.scale_softmax,
         params.window_size_left, params.window_size_right, 0 /*attention_chunk*/,
         params.softcap,
@@ -217,6 +309,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
         params.cu_seqlens_q, params.cu_seqlens_k,
         params.seqused_q, params.seqused_k
     };
+#ifdef FLASHATTENTION_D256_BWD
     void* dk_accum = params.dk_accum_ptr;
     void* dv_accum = params.dv_accum_ptr;
     int const k_accum_heads = OrderedD256 ? params.h : params.h_k;
@@ -232,11 +325,20 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
 #endif
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<typename CollectiveEpilogue::Element*>(!GQA ? params.dk_ptr : dk_accum),
+#else
+    // The case work with GQA is ugly but idk how to fix it.
+    typename CollectiveEpilogue::Arguments epilogue_args {
+        static_cast<typename CollectiveEpilogue::Element*>(!GQA ? params.dk_ptr : params.dk_accum_ptr),
+#endif
         [&] {
             if constexpr (!GQA) {
                 return typename CollectiveEpilogue::ShapedKV {seqlen_k, params.d, params.h, batch_k};  // shape_dK
             } else {
+#ifdef FLASHATTENTION_D256_BWD
                 return typename CollectiveEpilogue::ShapedKV {seqlen_k_rounded * params.d_rounded, k_accum_heads, batch_k};  // shape_dKaccum
+#else
+                return typename CollectiveEpilogue::ShapedKV {seqlen_k_rounded * params.d_rounded, params.h_k, batch_k};  // shape_dKaccum
+#endif
             }
         }(),
         [&] {
@@ -246,12 +348,20 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
                 return typename CollectiveEpilogue::StridedKV {_1{}, params.d_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.d_rounded * params.seqlen_k_rounded : 0};  // stride_dKaccum
             }
         }(),
+#ifdef FLASHATTENTION_D256_BWD
         static_cast<typename CollectiveEpilogue::Element*>(!GQA ? params.dv_ptr : dv_accum),
+#else
+        static_cast<typename CollectiveEpilogue::Element*>(!GQA ? params.dv_ptr : params.dv_accum_ptr),
+#endif
         [&] {
             if constexpr (!GQA) {
                 return typename CollectiveEpilogue::ShapedKV {seqlen_k, params.dv, params.h, batch_k};  // shape_dV
             } else {
+#ifdef FLASHATTENTION_D256_BWD
                 return typename CollectiveEpilogue::ShapedKV {seqlen_k_rounded * params.dv_rounded, k_accum_heads, batch_k};  // shape_dVaccum
+#else
+                return typename CollectiveEpilogue::ShapedKV {seqlen_k_rounded * params.dv_rounded, params.h_k, batch_k};  // shape_dVaccum
+#endif
             }
         }(),
         [&] {
@@ -275,11 +385,22 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
 #ifdef USE_PPU
         false /* varlen_q */, false /* extreme_varlen_q */,
 #endif
+#ifdef FLASHATTENTION_D256_BWD
         num_blocks_n, params.h, params.b, partitions,
+#else
+        num_blocks_n, params.h, params.b, 1 /*num_splits*/,
+#endif
         params.h / params.h_k,
         params.seqlen_k,
         params.seqlen_q, params.d, params.dv, sizeof(Element),
-        params.tile_count_semaphore, params.cu_seqlens_k, params.seqused_k
+#ifdef FLASHATTENTION_D256_BWD
+        // The LPT scheduler checks the pointer without reading a tile counter.
+        std::is_same_v<Scheduler, flash::SingleTileBwdLPTScheduler>
+            ? params.dq_semaphore : params.tile_count_semaphore,
+#else
+        params.tile_count_semaphore,
+#endif
+        params.cu_seqlens_k, params.seqused_k
     };
 
     int device;
@@ -324,6 +445,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
     }
     CHECK_CUDA_KERNEL_LAUNCH();
 
+#ifdef FLASHATTENTION_D256_BWD
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
@@ -335,11 +457,17 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
                                 seqlen_k_rounded * kHeadDim, params.h_k, group, stream, ordered->accumulate_kv);
     }
 #endif
-    using PostprocessKernel = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
+    using PostprocessKernel = FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
         AttnKernel::CollectiveMainloop::NumMmaThreads,
         typename AttnKernel::CollectiveMainloop::TiledMmadQ,
         AttnKernel::CollectiveMainloop::dQ_swapAB
         , false, OrderedD256
+#else
+    using PostprocessKernel = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
+        AttnKernel::CollectiveMainloop::NumMmaThreads,
+        typename AttnKernel::CollectiveMainloop::TiledMmadQ,
+        AttnKernel::CollectiveMainloop::dQ_swapAB
+#endif
         >;
     typename PostprocessKernel::Arguments postprocess_args {
         static_cast<ElementAccum const*>(params.dq_accum_ptr),
@@ -363,6 +491,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
     CHECK_CUDA_KERNEL_LAUNCH();
 
     if constexpr (GQA) {
+#ifdef FLASHATTENTION_D256_BWD
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
@@ -371,7 +500,11 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
         }
 #endif
         using TileShape_NK = cute::Shape<Int<kBlockN>, Int<kHeadDim>>;
+        using PostprocessKerneldKV = FlashAttnBwdPostprocessConvertdQ<TileShape_NK, Element, ElementAccum, ArchTag,
+#else
+        using TileShape_NK = cute::Shape<Int<kBlockN>, Int<kHeadDim>>;
         using PostprocessKerneldKV = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_NK, Element, ElementAccum, ArchTag,
+#endif
             AttnKernel::CollectiveEpilogue::NumEpilogueThreads,
             typename AttnKernel::CollectiveMainloop::TiledMmadKV,
             AttnKernel::CollectiveMainloop::dKV_swapAB,
@@ -423,6 +556,7 @@ template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_c
          int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
          bool V_in_regs=false>
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
+#ifdef FLASHATTENTION_D256_BWD
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD)
     static constexpr bool SupportsLocalDeterminism = Arch == 89 && kHeadDim == 256;
 #else
@@ -431,6 +565,14 @@ void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
     VARLEN_SWITCH(params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr, Varlen, [&] {
         BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
             BOOL_SWITCH(params.deterministic && (!Is_local || SupportsLocalDeterminism), Deterministic, [&] {
+#else
+    VARLEN_SWITCH(params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr, Varlen, [&] {
+        BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
+            // Sliding-window (local) tiles skip a different m_block range per n_block, which the
+            // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
+            // local attention non-deterministic until that is implemented.
+            BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
+#endif
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });
@@ -579,3 +721,7 @@ void run_mha_bwd_hdim256(Flash_bwd_params &params, hggcStream_t stream) {
 #endif
     });
 }
+
+#ifdef FLASHATTENTION_D256_BWD
+} // namespace flash::d256_bwd
+#endif

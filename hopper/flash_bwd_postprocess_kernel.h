@@ -26,8 +26,16 @@ using namespace cute;
 // atomicAdd destination across threads is not reliable on PPU), so the un-permutation happens here,
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+#endif
+
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
+#ifdef FLASHATTENTION_D256_BWD
           bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false>
+#else
+          bool Defer_CVT_HeaddimSwap = false>
+#endif
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -193,6 +201,7 @@ public:
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
 
         // Step 1: load dQaccum from gmem to smem
+#ifdef FLASHATTENTION_D256_BWD
         if constexpr (OrderedDq) {
             constexpr int parts = 9;
             constexpr int key_tile = 128;
@@ -256,6 +265,39 @@ public:
                 __syncthreads();
 #endif
         }
+#else
+        Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
+                                      params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
+        Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
+#ifndef FLASHATTENTION_DISABLE_SM90
+        if constexpr (IsSm90) {  // Use BulkCopy
+            static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
+            auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
+            // if (thread0()) { print(gdQaccum); printf("\n"); print(sdQaccum_flat); printf("\n"); }
+            if (thread_idx == 0) {
+                shared_storage.barrier_dQaccum.init(1 /*numThreads*/);
+                shared_storage.barrier_dQaccum.arrive_and_expect_tx(TmaTransactionBytesdQaccum);
+                copy(bulk_copy.with(*reinterpret_cast<uint64_t*>(&shared_storage.barrier_dQaccum)), gdQaccum, sdQaccum_flat);
+            }
+            __syncthreads();
+            shared_storage.barrier_dQaccum.wait(0);
+        } else {
+            G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+            __syncthreads();
+        }
+#else
+        G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+            __syncthreads();
+#endif
+#endif
 
         // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
 
@@ -325,5 +367,9 @@ public:
     }
 
 };
+
+#ifdef FLASHATTENTION_D256_BWD
+} // namespace d256_bwd
+#endif
 
 } // namespace flash

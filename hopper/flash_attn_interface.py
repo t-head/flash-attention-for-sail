@@ -273,7 +273,8 @@ def _flash_attn_backward(
 ) -> torch.Tensor:
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
-    bwd = _bwd_autograd if _bwd_autograd is not None else flash_attn_3_cuda.bwd
+    use_d256 = _bwd_autograd is not None and q.shape[-1] == v.shape[-1] == 256
+    bwd = _bwd_autograd if use_d256 else flash_attn_3_cuda.bwd
     result = bwd(
         dout,
         q,
@@ -298,7 +299,7 @@ def _flash_attn_backward(
         deterministic,
         sm_margin,
     )
-    return result if _bwd_autograd is not None else result[3]
+    return result if use_d256 else result[3]
 
 
 @torch.library.register_fake("flash_attn_3_ops::_flash_attn_backward")

@@ -34,10 +34,8 @@ struct TileSchedulerArguments {
 
 ///////////////////////////////////////////////////////////////////////////////
 
-template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128, bool HeadFirst=false>
+template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128>
 class SingleTileScheduler {
-    static_assert(!HeadFirst || !Split);
-    static constexpr int MaxGridY = 65535;
 
 public:
 
@@ -67,11 +65,6 @@ public:
 
     static dim3
     get_grid_shape(Params const& params, int num_sm) {
-        if constexpr (HeadFirst) {
-            if (params.num_blocks <= MaxGridY) {
-                return {uint32_t(params.num_head), uint32_t(params.num_blocks), uint32_t(params.num_batch)};
-            }
-        }
         return {uint32_t(params.num_blocks), uint32_t((!Split ? 1 : params.num_splits) * params.num_head), uint32_t(params.num_batch)};
     }
 
@@ -103,12 +96,6 @@ public:
     WorkTileInfo
     get_initial_work(Params const& params) const {
         WorkTileInfo work_info {int(blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
-        if constexpr (HeadFirst) {
-            if (params.num_blocks <= MaxGridY) {
-                work_info.block_idx = int(blockIdx.y);
-                work_info.bidh = int(blockIdx.x);
-            }
-        }
         if constexpr (Split) {
             int split_idx;
             work_info.bidh = params.nsplits_divmod.divmod(split_idx, work_info.bidh);
@@ -570,49 +557,6 @@ public:
 
 };
 
-#ifdef USE_PPU
-// One CTA owns each (Q head, K partition) for all tiles in that partition.
-template<int kBlockN>
-class BwdKeyPartitionScheduler {
-public:
-    using SharedStorage = int;
-    struct Params {
-        int blocks, heads, batches, partitions;
-    };
-    CUTLASS_DEVICE explicit BwdKeyPartitionScheduler(SharedStorage*) {}
-    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
-        Params p{args.num_blocks, args.num_head, args.num_batch, args.num_splits};
-        return p;
-    }
-    static dim3 get_grid_shape(Params const& p, int) {
-        return {uint32_t(p.partitions), uint32_t(p.heads), uint32_t(p.batches)};
-    }
-    CUTLASS_DEVICE static int partition_index() {
-        return blockIdx.x;
-    }
-    CUTLASS_DEVICE static int head_index() {
-        return blockIdx.y;
-    }
-    struct WorkTileInfo {
-        int block;
-        CUTLASS_DEVICE bool is_valid(Params const& p) const { return block < p.blocks; }
-        CUTLASS_DEVICE auto get_block_coord(Params const&) const {
-            return cute::make_tuple(block, head_index(), int(blockIdx.z), partition_index());
-        }
-    };
-    CUTLASS_DEVICE void init_consumer() const {}
-    CUTLASS_DEVICE void prefetch_next_work(Params const&, WorkTileInfo&) const {}
-    template<bool IsProducerWarp = false>
-    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
-        return {partition_index()};
-    }
-    template<bool IsProducerWarp = false>
-    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& tile) const {
-        return {tile.block + p.partitions};
-    }
-};
-#endif
-
 ///////////////////////////////////////////////////////////////////////////////
 
 class SingleTileBwdLPTScheduler {
@@ -646,9 +590,7 @@ public:
         // swizzle. Instead we want to divide by the remainder.
         int const num_hb_remainder = (args.num_head * args.num_batch) % swizzle;
         // printf("num_blocks = %d, num_head = %d, num_batch = %d, size_one_head = %d, ratio = %d, swizzle = %d, num_hb_remainder = %d\n", args.num_blocks, args.num_head, args.num_batch, size_one_head, size_l2 / size_one_head, swizzle, num_hb_remainder);
-#ifndef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
         assert(args.tile_count_semaphore != nullptr);
-#endif
         return {args.num_blocks * args.num_head * args.num_batch,
                 cutlass::FastDivmod(args.num_blocks), cutlass::FastDivmod(args.num_head),
                 cutlass::FastDivmod(swizzle), cutlass::FastDivmod(swizzle * args.num_blocks),
@@ -961,5 +903,83 @@ public:
 };
 
 ///////////////////////////////////////////////////////////////////////////////
+
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+
+// Arrange independent query heads before K tiles to spread ordered dQ work.
+template<bool Varlen, int kBlock>
+class HeadFirstBwdTileScheduler : public SingleTileScheduler<Varlen, false, false, kBlock> {
+    using Base = SingleTileScheduler<Varlen, false, false, kBlock>;
+    static constexpr int MaxGridY = 65535;
+
+public:
+    using Params = typename Base::Params;
+    using WorkTileInfo = typename Base::WorkTileInfo;
+    using Base::Base;
+
+    static dim3 get_grid_shape(Params const& params, int num_sm) {
+        if (params.num_blocks > MaxGridY) { return Base::get_grid_shape(params, num_sm); }
+        return {uint32_t(params.num_head), uint32_t(params.num_blocks), uint32_t(params.num_batch)};
+    }
+
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& params) const {
+        if (params.num_blocks > MaxGridY) { return Base::template get_initial_work<IsProducerWarp>(params); }
+        WorkTileInfo work{int(blockIdx.y), int(blockIdx.x), int(blockIdx.z), 0};
+        if constexpr (Varlen) {
+            int const seq = work.bidb;
+            int const seqlen = params.seqused ? __ld_smem(params.seqused + seq)
+                : (params.cu_seqlens ? __ld_smem(params.cu_seqlens + seq + 1)
+                                     - __ld_smem(params.cu_seqlens + seq) : params.seqlen);
+            if (work.block_idx * kBlock >= seqlen) { work.bidb = -1; }
+        }
+        return work;
+    }
+};
+
+// One CTA owns each (Q head, K partition) for all tiles in that partition.
+template<int kBlockN>
+class BwdKeyPartitionScheduler {
+public:
+    using SharedStorage = int;
+    struct Params {
+        int blocks, heads, batches, partitions;
+    };
+    CUTLASS_DEVICE explicit BwdKeyPartitionScheduler(SharedStorage*) {}
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        Params p{args.num_blocks, args.num_head, args.num_batch, args.num_splits};
+        return p;
+    }
+    static dim3 get_grid_shape(Params const& p, int) {
+        return {uint32_t(p.partitions), uint32_t(p.heads), uint32_t(p.batches)};
+    }
+    CUTLASS_DEVICE static int partition_index() {
+        return blockIdx.x;
+    }
+    CUTLASS_DEVICE static int head_index() {
+        return blockIdx.y;
+    }
+    struct WorkTileInfo {
+        int block;
+        CUTLASS_DEVICE bool is_valid(Params const& p) const { return block < p.blocks; }
+        CUTLASS_DEVICE auto get_block_coord(Params const&) const {
+            return cute::make_tuple(block, head_index(), int(blockIdx.z), partition_index());
+        }
+    };
+    CUTLASS_DEVICE void init_consumer() const {}
+    CUTLASS_DEVICE void prefetch_next_work(Params const&, WorkTileInfo&) const {}
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {partition_index()};
+    }
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& tile) const {
+        return {tile.block + p.partitions};
+    }
+};
+
+} // namespace d256_bwd
+#endif
 
 } // flash
