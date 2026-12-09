@@ -271,6 +271,9 @@ struct CollectiveEpilogueFwd {
           int thread_idx,
           cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord,
           TiledMmaLSE tiled_mma_lse = {}, int team_barrier = 0
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
+          , cutlass::arch::ReservedNamedBarriers barrier = cutlass::arch::ReservedNamedBarriers::EpilogueBarrier
+#endif
           ) {
         static_assert(!PairedVColumns || (Use_smem && !Split && sizeof(Element) == 2));
 #ifdef FLASHATTENTION_QSA_FP8
@@ -310,7 +313,11 @@ struct CollectiveEpilogueFwd {
             if constexpr (TeamStorage) { __ppu_barrier_sync(team_barrier, NumEpilogueThreads, 1); }
             else
 #endif
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
+            { flash::named_barrier_sync(NumEpilogueThreads, barrier); }
+#else
             { flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier); }
+#endif
         };
         sync_output();
 

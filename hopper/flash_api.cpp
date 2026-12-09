@@ -26,6 +26,7 @@
 #include "tile_size.h"
 #include "heuristics.h"
 #include "cuda_check.h"
+#include "flash_fwd_d256_dispatch.h"
 #ifdef USE_PPU
 #include "fmha_profiling_interface.hpp"
 #endif
@@ -1655,6 +1656,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         : ((params.is_causal && !is_varlen) || (is_varlen && params.num_splits > 1));
 #endif
     bool qsa_without_scheduler_metadata = false;
+    bool defer_d256_batch_scheduler_zero = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     // These private QSA kernels launch each tile directly. Keep the eligibility guard
     // shared with dispatch; the optional auxiliary pointers are assigned below.
@@ -1663,12 +1665,19 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
         && !q_v_.has_value() && !s_aux_.has_value();
 #endif
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+    defer_d256_batch_scheduler_zero = flash::is_d256_training_fwd_shape(params)
+        && params.b > 1 && is_varlen_q == is_varlen_k
+        && params.is_causal && params.num_splits == 1 && !use_dynamic_split && !params.is_qsa;
+#endif
     if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata) {
 #ifdef USE_PPU
         int metadata_size = int(scheduler_needs_semaphore) * 32 + int(use_dynamic_split) * (params.b + 1);
         params.skip_scheduler_metadata_computation = false;
         tile_count_semaphore = torch::empty({metadata_size}, opts.dtype(torch::kInt32));
-        tile_count_semaphore.zero_();
+        if (!defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
 #else
         int metadata_size = int(scheduler_needs_semaphore) + int(use_dynamic_split) * params.b;
         params.skip_scheduler_metadata_computation = scheduler_metadata_.has_value();
@@ -1904,11 +1913,23 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
+        bool launched = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-        bool const launched_tail = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
-        if (!launched_tail)
+        launched = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
 #endif
-        { run_mha_fwd(params, stream); }
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+        // The four-team single-tile grid cannot honor a reduced CU budget.
+        // Its unpacked layout takes precedence over automatic PackGQA selection.
+        if (!launched && sm_margin == 0 && !pack_gqa_.value_or(false)) {
+            launched = try_d256_training_fwd(params, stream);
+        }
+#endif
+        if (!launched) {
+            if (defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
+            run_mha_fwd(params, stream);
+        }
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
