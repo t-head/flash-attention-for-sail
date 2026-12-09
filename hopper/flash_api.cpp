@@ -16,6 +16,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <cutlass/numeric_types.h>
 #include "flash.h"
 #ifdef USE_PPU
@@ -2013,7 +2014,11 @@ void run_mha_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 // h: num_heads
 // h_k: num_heads_k
 // d: head_size
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
+using MhaBwdResult = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+
+template <bool Autograd>
+std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     at::Tensor dout,  // (b, s_q, h, dv) or (total_q, h, dv) if there is cu_seqlens_q
     at::Tensor q,     // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
     at::Tensor k,     // (b, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k
@@ -2035,8 +2040,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     int64_t window_size_right,
     double softcap,
     bool deterministic,
-    int64_t sm_margin,
-    bool return_accumulators
+    int64_t sm_margin
 ) {
 
     #ifdef FLASHATTENTION_DISABLE_BACKWARD
@@ -2285,7 +2289,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                         : sm_margin == 0);
     bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0)
         && (!deterministic || int64_t(batch_size) * num_heads * (seqlen_k_rounded / kBlockN) <= INT_MAX);
-    bool const d256_training_shape = !return_accumulators && arch == 89 && q_type == torch::kBFloat16
+    bool const d256_training_shape = Autograd && arch == 89 && q_type == torch::kBFloat16
         && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
         && (d256_single_sequence || d256_batch)
@@ -2570,10 +2574,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_d.zero_();
     }
 
-    if (!return_accumulators) {
-        return { dq, dk, dv, softmax_d, softmax_lse_log2, at::Tensor{}, at::Tensor{}, at::Tensor{} };
+    if constexpr (Autograd) {
+        return softmax_d;
+    } else {
+        return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
     }
-    return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
@@ -3054,8 +3059,17 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int window_size_right = -1,"
         "float softcap = 0.0,"
         "bool deterministic = False,"
-        "int sm_margin = 0, *, bool return_accumulators = True) "
-        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
+        "int sm_margin = 0) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    // The autograd wrapper supplies gradient buffers and consumes only softmax_d.
+    m.def("_bwd_autograd("
+        "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
+        "Tensor(dq!)? dq, Tensor(dk!)? dk, Tensor(dv!)? dv,"
+        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? seqused_q, Tensor? seqused_k,"
+        "int? max_seqlen_q, int? max_seqlen_k, float? softmax_scale, bool is_causal,"
+        "int window_size_left, int window_size_right, float softcap, bool deterministic,"
+        "int sm_margin) -> Tensor");
+#endif
     m.def("qsa_bwd("
         "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
         "Tensor indices, Tensor cu_seqlens_q, int max_seqlen_q,"
@@ -3095,7 +3109,10 @@ TORCH_LIBRARY(flash_attn_3, m) {
 
 TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
     m.impl("fwd", &mha_fwd);
-    m.impl("bwd", &mha_bwd);
+    m.impl("bwd", &mha_bwd<false>);
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    m.impl("_bwd_autograd", &mha_bwd<true>);
+#endif
     m.impl("qsa_bwd", &mha_qsa_bwd);
     m.impl("fwd_combine", &mha_combine);
     m.impl("get_scheduler_metadata", &mha_fwd_get_scheduler_metadata);

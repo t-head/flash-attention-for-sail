@@ -1274,27 +1274,16 @@ def test_flash3_bw_compatibility() -> None:
     ))
 
 
-@pytest.mark.skipif(
-    DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_HDIM128", "FALSE") == "TRUE",
-    reason="requires HD128 backward",
-)
-def test_flash3_bwd_accumulator_opt_out():
-    options = {"device": "cuda", "dtype": torch.bfloat16}
-    q = torch.randn(1, 128, 4, 128, **options)
-    k = torch.randn(1, 128, 2, 128, **options)
-    v = torch.randn_like(k)
-    out, lse = flash_attn_func(q, k, v, causal=True, return_attn_probs=True)
-    dout = torch.randn_like(out)
-    args = (dout, q, k, v, out, lse)
-    kwargs = {"is_causal": True, "deterministic": True}
-    legacy = torch.ops.flash_attn_3.bwd(*args, **kwargs)
-    with_opt_out = torch.ops.flash_attn_3.bwd(*args, **kwargs, return_accumulators=False)
-    assert all(t.dtype == torch.float32 for t in legacy[5:])
-    assert with_opt_out[5:] == (None, None, None)
-    for expected, actual in zip(legacy[:3], with_opt_out[:3]):
-        assert torch.equal(expected, actual)
-    for expected, actual in zip(legacy[3:5], with_opt_out[3:5]):
-        assert torch.equal(expected[..., :q.shape[1]], actual[..., :q.shape[1]])
+def test_flash3_bwd_public_schema():
+    expected = parse_schema(
+        "flash_attn_3::bwd(Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse, "
+        "Tensor(dq!)? dq=None, Tensor(dk!)? dk=None, Tensor(dv!)? dv=None, Tensor? cu_seqlens_q=None, "
+        "Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, Tensor? seqused_k=None, int? max_seqlen_q=None, "
+        "int? max_seqlen_k=None, float? softmax_scale=None, bool is_causal=False, int window_size_left=-1, "
+        "int window_size_right=-1, float softcap=0., bool deterministic=False, int sm_margin=0) "
+        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)"
+    )
+    assert str(torch.ops.flash_attn_3.bwd.default._schema) == str(expected)
 
 
 requires_sm89_d256_varlen_backward = pytest.mark.skipif(
@@ -1311,7 +1300,7 @@ def test_d256_varlen_bwd_distinct_cu_seqlens():
     torch.random.manual_seed(0)
     capacity = 32768
     live_q = capacity - 128
-    options = {"device": "cuda", "dtype": torch.bfloat16}
+    options = {"device": "cuda", "dtype": torch.bfloat16, "requires_grad": True}
     q, k, v = (torch.randn(capacity, heads, 256, **options) for heads in (16, 2, 2))
     cu_q = torch.tensor([0, live_q], device=q.device, dtype=torch.int32)
     cu_k = torch.tensor([0, capacity], device=q.device, dtype=torch.int32)
@@ -1320,18 +1309,20 @@ def test_d256_varlen_bwd_distinct_cu_seqlens():
     # causal alignment, the first Q tile already sees the second K partition.
     out, lse = flash_attn_varlen_func(
         q, k, v, cu_q, cu_k, capacity, capacity, causal=True, pack_gqa=False,
-        sm_margin=1, return_attn_probs=True,
+        sm_margin=1, deterministic=True, return_attn_probs=True,
     )
     dout = torch.randn_like(out)
     options = dict(
         cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=capacity,
         max_seqlen_k=capacity, is_causal=True, deterministic=True,
     )
-    reference = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options, return_accumulators=True)[:3]
-    actual = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options, return_accumulators=False)
-    assert actual[5:] == (None, None, None)
+    with torch.no_grad():
+        reference = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options)
+    assert len(reference) == 8
+    assert all(t.dtype == torch.float32 for t in reference[5:])
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
     for name, tensor, expected in zip(
-        ("dQ", "dK", "dV"), (actual[0][:live_q], actual[1], actual[2]),
+        ("dQ", "dK", "dV"), (dq[:live_q], dk, dv),
         (reference[0][:live_q], reference[1], reference[2]),
     ):
         assert torch.equal(tensor.view(torch.int16), expected.view(torch.int16)), name
@@ -1438,7 +1429,6 @@ def test_d256_packed_varlen_training(q_lengths, k_lengths, deterministic):
         ref_grads = torch.ops.flash_attn_3.bwd(
             dout, *qkv, ref_out, ref_lse, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
             max_seqlen_q=max_q, max_seqlen_k=max_k, is_causal=True, deterministic=True,
-            return_accumulators=True,
         )[:3]
     actual = step()
     torch.testing.assert_close(actual[1], ref_lse, rtol=1e-5, atol=1e-4)
@@ -1555,14 +1545,14 @@ def test_d256_varlen_training_numerics(seqlen, deterministic):
     cu = torch.tensor([0, seqlen], device=qkv[0].device, dtype=torch.int32)
     dout = torch.randn_like(qkv[0])
 
-    # Reserve a CU to force the general forward path. Request the legacy
-    # accumulator buffers to force the general backward path for the oracle.
+    # Reserve a CU for the general forward path and use the public backward
+    # operator for the oracle.
     with torch.no_grad():
         ref_out, ref_lse = _d256_varlen_forward(qkv, cu, deterministic=True, sm_margin=1)
         ref_grads = torch.ops.flash_attn_3.bwd(
             dout, *qkv, ref_out, ref_lse, cu_seqlens_q=cu, cu_seqlens_k=cu,
             max_seqlen_q=seqlen, max_seqlen_k=seqlen, is_causal=True,
-            deterministic=True, return_accumulators=True,
+            deterministic=True,
         )[:3]
 
     def check(gradient):
