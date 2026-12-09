@@ -27,7 +27,6 @@
 #include "tile_size.h"
 #include "heuristics.h"
 #include "cuda_check.h"
-#include "flash_bwd_d256_dispatch.h"
 #ifdef USE_PPU
 #include "fmha_profiling_interface.hpp"
 #endif
