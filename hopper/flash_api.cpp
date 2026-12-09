@@ -2034,7 +2034,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     int64_t window_size_right,
     double softcap,
     bool deterministic,
-    int64_t sm_margin
+    int64_t sm_margin,
+    bool return_accumulators
 ) {
 
     #ifdef FLASHATTENTION_DISABLE_BACKWARD
@@ -2406,6 +2407,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_d.zero_();
     }
 
+    if (!return_accumulators) {
+        return { dq, dk, dv, softmax_d, softmax_lse_log2, at::Tensor{}, at::Tensor{}, at::Tensor{} };
+    }
     return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
 }
 
@@ -2887,7 +2891,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int window_size_right = -1,"
         "float softcap = 0.0,"
         "bool deterministic = False,"
-        "int sm_margin = 0) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
+        "int sm_margin = 0, *, bool return_accumulators = True) "
+        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
     m.def("qsa_bwd("
         "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
         "Tensor indices, Tensor cu_seqlens_q, int max_seqlen_q,"

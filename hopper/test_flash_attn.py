@@ -1272,3 +1272,26 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+@pytest.mark.skipif(
+    DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_HDIM128", "FALSE") == "TRUE",
+    reason="requires HD128 backward",
+)
+def test_flash3_bwd_accumulator_opt_out():
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    q = torch.randn(1, 128, 4, 128, **options)
+    k = torch.randn(1, 128, 2, 128, **options)
+    v = torch.randn_like(k)
+    out, lse = flash_attn_func(q, k, v, causal=True, return_attn_probs=True)
+    dout = torch.randn_like(out)
+    args = (dout, q, k, v, out, lse)
+    kwargs = {"is_causal": True, "deterministic": True}
+    legacy = torch.ops.flash_attn_3.bwd(*args, **kwargs)
+    with_opt_out = torch.ops.flash_attn_3.bwd(*args, **kwargs, return_accumulators=False)
+    assert all(t.dtype == torch.float32 for t in legacy[5:])
+    assert with_opt_out[5:] == (None, None, None)
+    for expected, actual in zip(legacy[:3], with_opt_out[:3]):
+        assert torch.equal(expected, actual)
+    for expected, actual in zip(legacy[3:5], with_opt_out[3:5]):
+        assert torch.equal(expected[..., :q.shape[1]], actual[..., :q.shape[1]])
