@@ -91,6 +91,7 @@ public:
     struct SharedStorageWithScheduler {
         TensorStorage tensors;
         alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
+
     };
     struct SharedStorageWithoutScheduler {
         TensorStorage tensors;

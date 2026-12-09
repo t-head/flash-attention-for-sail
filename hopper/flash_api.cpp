@@ -2476,6 +2476,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                 int const query_heads = key_blocks <= partitions ? heads_per_kv : 4;
                 TORCH_INTERNAL_ASSERT(heads_per_kv % query_heads == 0);
                 dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
+                auto dq_initial = dq_accum;
+                if (!is_varlen_q) {
+                    // The ordered workspace is tile-major. After the first
+                    // partitions - 1 K tiles, every partition writes each Q
+                    // tile before the FP32 reduction reads it.
+                    int64_t const prefix_elements = int64_t(partitions - 1) * kBlockN * head_size_rounded;
+                    dq_initial = dq_accum.view({-1}).narrow(
+                        0, 0, partitions * query_heads * std::min(q_elements, prefix_elements));
+                }
                 auto dk_parts = torch::empty({query_heads, k_elements}, fp32);
                 auto dv_parts = torch::empty_like(dk_parts);
                 // Keep the per-head inputs and the running totals in separate buffers.
@@ -2499,7 +2508,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                 for (int batch_head = 0; batch_head < batch_size * num_heads_k; ++batch_head) {
                     int const batch = batch_head / num_heads_k;
                     int const kv_head = batch_head % num_heads_k;
-                    if (kv_head == 0 || chunked) { dq_accum.zero_(); }
+                    if (kv_head == 0 || chunked) { dq_initial.zero_(); }
                     if (chunked) {
                         // Prefixes grow in order and may add previously untouched K rows.
                         dk_total.zero_();

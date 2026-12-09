@@ -20,32 +20,37 @@ CUTLASS_DEVICE void d256_team_wait_fragment(Fragment&& fragment) {
 }
 
 // Prefetch the next group of B fragments while the current group issues its MMAs.
-template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false,
+template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false, int EarlyLoads = 0,
           class Acc, class A, class B, class Mma, class Load, class Hook>
 CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hook hook) {
     using namespace cute;
     constexpr int n_tiles = decltype(size<1>(b))::value;
     constexpr int total = n_tiles * decltype(size<2>(a))::value;
     static_assert(total % Group == 0);
-    auto load_group = [&](auto group) {
+    static_assert(EarlyLoads <= Group);
+    auto load_group = [&](auto group, auto begin, auto count) {
         constexpr int g = decltype(group)::value;
         if constexpr (g * Group < total) {
-            for_each(make_int_sequence<Group>{}, [&](auto offset) {
-                constexpr int i = g * Group + decltype(offset)::value;
+            for_each(make_int_sequence<decltype(count)::value>{}, [&](auto offset) {
+                constexpr int i = g * Group + decltype(begin)::value + decltype(offset)::value;
                 load(Int<i % n_tiles>{}, Int<i / n_tiles>{});
             });
         }
     };
     #pragma hggc mmatiestrictly
     {
-        load_group(_0{});
+        load_group(_0{}, _0{}, Int<Group>{});
         for_each(make_int_sequence<total / Group>{}, [&](auto group) {
             constexpr int g = decltype(group)::value;
+            if constexpr (EarlyLoads > 0) {
+                // Queue a few future B reads before consuming any of this group's registers.
+                load_group(Int<g + 1>{}, _0{}, Int<EarlyLoads>{});
+            }
             for_each(make_int_sequence<Group>{}, [&](auto offset) {
                 constexpr int i = g * Group + decltype(offset)::value;
                 d256_team_wait_fragment(b(_, i % n_tiles, i / n_tiles));
             });
-            load_group(Int<g + 1>{});
+            load_group(Int<g + 1>{}, Int<EarlyLoads>{}, Int<Group - EarlyLoads>{});
             if constexpr (HookBeforeLastMma && g + 1 == total / Group) { hook(); }
             for_each(make_int_sequence<Group>{}, [&](auto offset) {
                 constexpr int i = g * Group + decltype(offset)::value;
@@ -63,7 +68,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
 
 // Four 128-thread teams handle four Q heads of the same query tile. Teams 0/2
 // and 1/3 share tensor units, alternating GEMMs while their partner runs softmax.
-template <class Mainloop, class Epilogue, class Scheduler, bool Packed = false>
+template <class Mainloop, class Epilogue, class Scheduler, bool Packed = false, bool LateQkRelease = false>
 struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     using Base = FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler>;
     using Params = typename Base::Params;
@@ -222,6 +227,8 @@ private:
         int const team_barrier = 4 + team;
         int const first_barrier = 8 + 2 * (team & 1);
         int const second_barrier = first_barrier + 1;
+        // The packed loop knows its first and final handoff at each call site.
+        constexpr bool StaticTeamPhases = Packed;
         int const phases = n_max - n_min + 1;
         bool const first_team = team < 2;
         auto team_sync = [&](auto fence) CUTLASS_LAMBDA_FUNC_INLINE {
@@ -229,20 +236,22 @@ private:
             __ppu_barrier_sync(team_barrier, kTeamThreads, decltype(fence)::value);
             __ppu_sched_bound();
         };
-        auto begin_gemm = [&](int phase) CUTLASS_LAMBDA_FUNC_INLINE {
+        auto begin_gemm = [&](int phase, auto first) CUTLASS_LAMBDA_FUNC_INLINE {
             __ppu_sched_bound();
             if (first_team) {
-                if (phase > 0) { __ppu_barrier_sync(first_barrier, 2 * kTeamThreads, 0); }
+                if (StaticTeamPhases ? !decltype(first)::value : phase > 0) {
+                    __ppu_barrier_sync(first_barrier, 2 * kTeamThreads, 0);
+                }
             } else {
                 __ppu_barrier_sync(second_barrier, 2 * kTeamThreads, 0);
             }
             __ppu_sched_bound();
         };
-        auto end_gemm = [&](int phase) CUTLASS_LAMBDA_FUNC_INLINE {
+        auto end_gemm = [&](int phase, auto last) CUTLASS_LAMBDA_FUNC_INLINE {
             __ppu_sched_bound();
             if (first_team) {
                 __ppu_barrier_arrive(second_barrier, 2 * kTeamThreads, 0);
-            } else if (phase + 1 < phases) {
+            } else if (StaticTeamPhases ? !decltype(last)::value : phase + 1 < phases) {
                 __ppu_barrier_arrive(first_barrier, 2 * kTeamThreads, 0);
             }
         };
@@ -314,10 +323,12 @@ private:
         };
         auto qk = [&](auto release) CUTLASS_LAMBDA_FUNC_INLINE {
             clear(rS);
-            d256_team_gemm<6, true, 4>(rS, rQ, rK, mma, load_k_fragment, release);
+            // On long sequences, hand off the tensor unit one fragment group later
+            // to reduce contention from the two teams' overlapped QK work.
+            d256_team_gemm<6, true, LateQkRelease ? 5 : 4>(rS, rQ, rK, mma, load_k_fragment, release);
         };
         auto pv = [&](auto before_last_mma) CUTLASS_LAMBDA_FUNC_INLINE {
-            d256_team_gemm<8, false, -1, true>(output, rP, rV, mma, load_v_fragment, before_last_mma);
+            d256_team_gemm<8, false, -1, true, LateQkRelease ? 2 : 0>(output, rP, rV, mma, load_v_fragment, before_last_mma);
         };
 
         auto softmax_step = [&](auto first, auto mask_mode, auto check_inf, int key_block) CUTLASS_LAMBDA_FUNC_INLINE {
@@ -334,13 +345,39 @@ private:
             constexpr int slices = decltype(size<2>(p_acc))::value;
             constexpr int cols_per_slice = cols / slices;
             static_assert(cols % slices == 0);
-            #pragma unroll
-            for (int row = 0; row < rows; ++row) {
-                float const maximum = softmax.row_max(row);
-                float const offset = CheckInf && maximum == -INFINITY ? 0.f : maximum * softmax.softmax_scale_log2;
+            if constexpr (LateQkRelease) {
+                // Both rows use the same scale. Preserve the scalar fused multiply-add
+                // and round each result independently before the original exp2.
+                static_assert(rows == 2);
+                float const maximum0 = softmax.row_max(0), maximum1 = softmax.row_max(1);
+                float const offset0 = CheckInf && maximum0 == -INFINITY ? 0.f : maximum0 * softmax.softmax_scale_log2;
+                float const offset1 = CheckInf && maximum1 == -INFINITY ? 0.f : maximum1 * softmax.softmax_scale_log2;
                 #pragma unroll
                 for (int col = 0; col < cols; ++col) {
-                    scores(row, col) = scores(row, col) * softmax.softmax_scale_log2 - offset;
+                    float score0 = scores(0, col), score1 = scores(1, col);
+                    asm(
+                        "{\n\t"
+                        ".reg .b64 score, factor, offset;\n\t"
+                        "ppu.mov.b64 score, {%0, %1};\n\t"
+                        "ppu.mov.b64 factor, {%2, %2};\n\t"
+                        "ppu.mov.b64 offset, {%3, %4};\n\t"
+                        "ppu.fma.rtte.f32x2 score, score, factor, offset;\n\t"
+                        "ppu.mov.b64 {%0, %1}, score;\n\t"
+                        "}"
+                        : "+f"(score0), "+f"(score1)
+                        : "f"(softmax.softmax_scale_log2), "f"(-offset0), "f"(-offset1));
+                    scores(0, col) = score0;
+                    scores(1, col) = score1;
+                }
+            } else {
+                #pragma unroll
+                for (int row = 0; row < rows; ++row) {
+                    float const maximum = softmax.row_max(row);
+                    float const offset = CheckInf && maximum == -INFINITY ? 0.f : maximum * softmax.softmax_scale_log2;
+                    #pragma unroll
+                    for (int col = 0; col < cols; ++col) {
+                        scores(row, col) = scores(row, col) * softmax.softmax_scale_log2 - offset;
+                    }
                 }
             }
             for_each(make_int_sequence<slices>{}, [&](auto slice) {
@@ -359,20 +396,20 @@ private:
             });
         };
 
-        begin_gemm(0);
+        begin_gemm(0, cute::true_type{});
         flash::cp_async_wait<1>();
         team_sync(_0{});
         qk([] {});
         team_sync(_0{});
         if (block - 1 >= n_min) { load_k(block - 1); }
         cute::cp_async_fence();
-        end_gemm(0);
+        end_gemm(0, cute::false_type{});
         softmax_step(cute::true_type{}, _1{}, cute::true_type{}, block);
         clear(output);
 
         auto step = [&](int key_block, int phase) CUTLASS_LAMBDA_FUNC_INLINE {
             flash::cp_async_wait<1>();
-            begin_gemm(phase);
+            begin_gemm(phase, cute::false_type{});
             pv([&] {
                 // The final PV group has its V fragments in registers. Wait
                 // for the other warps before reusing the shared-memory tile.
@@ -381,7 +418,7 @@ private:
                 load_v(key_block);
                 cute::cp_async_fence();
             });
-            qk([&] { end_gemm(phase); });
+            qk([&] { end_gemm(phase, cute::false_type{}); });
             team_sync(_0{});
             if (key_block - 1 >= n_min) { load_k(key_block - 1); }
             cute::cp_async_fence();
@@ -400,11 +437,11 @@ private:
             softmax_step(cute::false_type{}, _0{}, cute::false_type{}, block);
         }
 
-        begin_gemm(phase);
+        begin_gemm(phase, cute::false_type{});
         flash::cp_async_wait<1>();
         team_sync(_0{});
         pv([] {});
-        end_gemm(phase);
+        end_gemm(phase, cute::true_type{});
         auto scale = softmax.finalize(1.f);
         softmax.rescale_o(output, scale);
 

@@ -51,14 +51,19 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     }
 
     using Bf16 = cutlass::bfloat16_t;
-    auto launch = [&](auto varlen, auto packed) {
+    auto launch = [&](auto varlen, auto packed, auto late_qk_release) {
         return run_flash_fwd<89, 256, 256, 1, Bf16, Bf16,
             true, false, false, decltype(varlen)::value, false, false, 1, false, false,
             false, false, false, false, false, false, false, flash::QsaConfig, false /*UseDecoupled*/, false /*TeamPingPong*/, true /*D256Team*/,
-            decltype(packed)::value>(p, stream);
+            decltype(packed)::value, decltype(late_qk_release)::value>(p, stream);
     };
-    if (fixed_batch) { return launch(std::false_type{}, std::false_type{}); }
-    return packed_sequences ? launch(std::true_type{}, std::true_type{})
-                            : launch(std::true_type{}, std::false_type{});
+    auto launch_layout = [&](auto late_qk_release) {
+        if (fixed_batch) { return launch(std::false_type{}, std::false_type{}, late_qk_release); }
+        return packed_sequences ? launch(std::true_type{}, std::true_type{}, late_qk_release)
+                                : launch(std::true_type{}, std::false_type{}, late_qk_release);
+    };
+    constexpr int kMinSeqLenForLateQkRelease = 8192;
+    return p.seqlen_k >= kMinSeqLenForLateQkRelease ? launch_layout(std::true_type{})
+                                                    : launch_layout(std::false_type{});
 }
 #endif

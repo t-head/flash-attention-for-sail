@@ -132,6 +132,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , bool TeamPingPong = false
           , bool D256Team = false
           , bool D256Packed = false
+          , bool D256LateQkRelease = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor, bool D256Team = false>
@@ -277,7 +278,7 @@ std::conditional_t<D256Team, bool, void> run_flash_fwd(Flash_fwd_params &params,
 #endif
 #if defined(USE_PPU) && USE_AIU
     using AttnKernel = std::conditional_t<D256Team,
-        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256Packed>>,
+        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256Packed, D256LateQkRelease>>,
         RegularAttnKernel>;
 #else
     using AttnKernel = RegularAttnKernel;

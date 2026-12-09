@@ -1447,7 +1447,8 @@ struct CollectiveMainloopBwdSm80 {
                 if (bounded) {
                     input_desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(params.stride_Q));
                 }
-                if constexpr (OwnsDqPartition) {
+                if constexpr (bounded && NumMmaWarps == 16) {
+                    // Interleave the same 8-row subtiles in one 16x64 AIU request.
                     using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
                     static_assert(kBlockM == Loader::Rows && kHeadDim == Loader::Bands * Loader::BandWidth);
                     static_assert(NumMmaWarps == Loader::Bands * (Loader::Rows / Loader::StripeRows));
@@ -1559,7 +1560,8 @@ struct CollectiveMainloopBwdSm80 {
                 if (bounded) {
                     input_desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(params.stride_dO));
                 }
-                if constexpr (OwnsDqPartition) {
+                if constexpr (bounded && NumMmaWarps == 16) {
+                    // Interleave the same 8-row subtiles in one 16x64 AIU request.
                     using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
                     static_assert(kBlockM == Loader::Rows && kHeadDim == Loader::Bands * Loader::BandWidth);
                     static_assert(NumMmaWarps == Loader::Bands * (Loader::Rows / Loader::StripeRows));
@@ -1713,15 +1715,28 @@ struct CollectiveMainloopBwdSm80 {
         auto deferred_dq = cute::conditional_return<DeferDq>(
             partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{})),
             nullptr);
-        auto dq_base = [&](int tile) {
+        constexpr int DqPlaneCount = 9;
+        constexpr int DqTileElements = kBlockM * kHeadDim;
+        const int64_t owned_row_stride = int64_t(get<2>(params.shape_Q)) * DqPlaneCount * DqTileElements;
+        int64_t current_dq_offset = 0;
+        if constexpr (OwnsDqPartition) {
+            current_dq_offset = int64_t(m_block_min) * owned_row_stride
+                + (int64_t(bidh) * DqPlaneCount + get<3>(block_coord)) * DqTileElements;
+        }
+        // The Q loops advance by one tile at a time. Derive current and deferred
+        // dQ addresses from the same workspace position.
+        auto owned_dq_tile = [&](int delta) {
+            if constexpr (OwnsDqPartition) {
+                return params.ptr_dQaccum + (current_dq_offset + delta * owned_row_stride);
+            } else {
+                return static_cast<decltype(params.ptr_dQaccum)>(nullptr);
+            }
+        };
+        auto dq_base = [&](int tile, int delta = 0) {
             constexpr int WarpBit = 256;
             if constexpr (OwnsDqPartition) {
-                constexpr int tile_elements = kBlockM * kHeadDim;
-                constexpr int parts = 9;
-                const int64_t slab = int64_t(tile) * get<2>(params.shape_Q) + bidh;
-                const int64_t offset = (slab * parts + get<3>(block_coord)) * tile_elements;
                 const int lane = thread_idx + ((thread_idx & WarpBit) >> 8) * (4 * NumMmaThreads - WarpBit);
-                return params.ptr_dQaccum + offset + lane;
+                return owned_dq_tile(delta) + lane;
             }
             auto own = tdQgdQaccum(_, _, tile);
             return &own(0) + ((thread_idx & WarpBit) >> 8) * (4 * NumMmaThreads - WarpBit);
@@ -1771,7 +1786,7 @@ struct CollectiveMainloopBwdSm80 {
 #if defined(USE_PPU) && USE_AIU
             if constexpr (DeferDq) {
                 if (m_block > m_block_min && !first_dq_in_partition) {
-                    float* old_tile = dq_base(m_block - 1);
+                    float* old_tile = dq_base(m_block - 1, -1);
                     constexpr int Steps = decltype(size<2>(tSrQ))::value;
                     constexpr int Entries = decltype(size(deferred_dq))::value;
                     constexpr int Burst = 2;
@@ -1833,7 +1848,6 @@ struct CollectiveMainloopBwdSm80 {
                         scores(mi, ni) = exp2f(scores(mi, ni) * params.softmax_scale_log2 - lse_scaled);
                     }
                 }
-
             }
 
             /** dP = dO*V^T  */
@@ -1854,6 +1868,24 @@ struct CollectiveMainloopBwdSm80 {
                 constexpr int Steps = decltype(size<2>(tdPrdO))::value;
                 auto compute_p = [&](auto step) {
                     if constexpr (decltype(step)::value == 0) { load_Q_next(); }
+                    if constexpr (OwnsDqPartition && decltype(step)::value == 2) {
+                        if (!first_dq_in_partition) {
+                            constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
+                            // Request the accumulator lines during dP, before the deferred atomics.
+                            float* line = owned_dq_tile(0) + thread_idx * stride;
+                            __ppu_prefetch_nonebulk_LLC(line);
+                            __ppu_prefetch_nonebulk_LLC(line + stride / 2);
+                        }
+                    }
+                    if constexpr (PackedOrderedWrites && decltype(step)::value == 2) {
+                        if (n_block > 0 && seqlen_info.seqlen_k >= 32 * kBlockN) {
+                            constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
+                            auto tile = gdQaccum(_, m_block);
+                            float* base = raw_pointer_cast(tile.data()) + thread_idx * stride;
+                            // Hint the dQ tile while dP runs, ahead of the semaphore and dQ GEMM.
+                            __ppu_prefetch_nonebulk_LLC(base);
+                        }
+                    }
                     for_each(make_int_sequence<Rows * Columns>{}, [&](auto i) {
                         constexpr int index = decltype(i)::value;
                         if constexpr (index * Steps / (Rows * Columns) == decltype(step)::value) {
@@ -2008,10 +2040,21 @@ struct CollectiveMainloopBwdSm80 {
                 clear(tdQrdQ);
                 Tensor tdQrdS = mma_partition_fragment_AB</*A=*/!dQ_swapAB>(thr_mma_dQ, sdS);
                 Tensor tdQrK = mma_partition_fragment_AB</*A=*/dQ_swapAB>(thr_mma_dQ, sKt);
-                flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB>(
-                    tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
-                    // smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, load_dO_next);
-                    smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+#if defined(USE_PPU) && USE_AIU
+                if constexpr (EarlyDout && !dQ_swapAB
+                              && cute::is_same_v<decltype(hook), decltype(nullptr)>) {
+                    // Read two shared fragments ahead while keeping the dQ MMA order.
+                    flash::d256_dp_prefetch<2>(
+                        tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
+                        smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt,
+                        [](auto) {});
+                } else
+#endif
+                {
+                    flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB>(
+                        tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
+                        smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+                }
                 if constexpr (UseDqSemaphore && Is_local) { wait_dq(); }
                 // if (cute::thread0()) { print_tensor(tdQrdQ); }
                 // We can reuse r2s_thr_copy_dQaccum for this partitioning
@@ -2157,7 +2200,9 @@ struct CollectiveMainloopBwdSm80 {
             smem_pipe_read_do = smem_pipe_read_do < kStages_dO - 1 ? smem_pipe_read_do + 1 : 0;
             smem_pipe_write = smem_pipe_write < kStages - 1 ? smem_pipe_write + 1 : 0;
             smem_pipe_write_do = smem_pipe_write_do < kStages_dO - 1 ? smem_pipe_write_do + 1 : 0;
-
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (OwnsDqPartition) { current_dq_offset += owned_row_stride; }
+#endif
         };
 
         // Publish this CTA's dQ contribution for `mb` so that the next n_block CTA may accumulate
@@ -2232,7 +2277,7 @@ struct CollectiveMainloopBwdSm80 {
 #if defined(USE_PPU) && USE_AIU
         if constexpr (DeferDq) {
             if (!first_dq_in_partition) {
-                publish_dq(deferred_dq, dq_base(m_block - 1), _0{}, size(deferred_dq), cute::false_type{});
+                publish_dq(deferred_dq, dq_base(m_block - 1, -1), _0{}, size(deferred_dq), cute::false_type{});
             }
         }
 #endif
