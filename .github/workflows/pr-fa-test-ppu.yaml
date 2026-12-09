@@ -120,6 +120,9 @@ jobs:
           node_selector: "board-type=${{ matrix.runner }}"
           namespace: ppu-sched
           timeout_minutes: 420
+          # NAS roots are read-only by cluster-run policy; the per-run result
+          # base lives outside the run working directory -> explicit rw.
+          host_volumes: /wl_nas/devops/flash-attention-ci/${{ inputs.version }}/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/flash-attention-ci/${{ inputs.version }}/${{ github.run_id }}/${{ github.run_attempt }}:rw
           command: |
             set -ex
             # The image points pip and github.com at unreachable internal mirrors. Fix these
