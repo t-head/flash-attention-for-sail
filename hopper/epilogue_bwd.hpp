@@ -80,7 +80,6 @@ struct CollectiveEpilogueBwd {
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
 #if defined(USE_PPU) && USE_AIU
-    // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
@@ -423,7 +422,8 @@ struct CollectiveEpilogueBwd {
 };
 
 template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
+          int NumEpilogueThreads_, bool Varlen_, bool Deterministic, bool D256Cvt=false,
+          bool UniqueKVOwner=false>
 struct CollectiveEpilogueBwdGQA {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -443,8 +443,8 @@ struct CollectiveEpilogueBwdGQA {
     // (baseline layout) r2g partitioning is used to write dKaccum / dVaccum.
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
 #if defined(USE_PPU) && USE_AIU
-    // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    // The launch selects D256Cvt from the mainloop to use the matching dKV layout.
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || D256Cvt) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
@@ -614,7 +614,8 @@ struct CollectiveEpilogueBwdGQA {
                 int const dst = !Use_CVT_SWZL_LD ? i
                               : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                               : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
+                if constexpr (UniqueKVOwner) { tdVgdV_atomic(dst) = tdVrdV_atomic(i); }
+                else { atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i)); }
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
@@ -662,7 +663,8 @@ struct CollectiveEpilogueBwdGQA {
                 int const dst = !Use_CVT_SWZL_LD ? i
                               : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                               : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
+                if constexpr (UniqueKVOwner) { tdKgdK_atomic(dst) = tdKrdK_atomic(i); }
+                else { atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i)); }
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }

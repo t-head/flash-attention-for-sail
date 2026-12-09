@@ -27,7 +27,7 @@ using namespace cute;
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
-          bool Defer_CVT_HeaddimSwap = false>
+          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false>
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -193,37 +193,69 @@ public:
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
 
         // Step 1: load dQaccum from gmem to smem
-        Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
-                                      params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
-        Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
-#ifndef FLASHATTENTION_DISABLE_SM90
-        if constexpr (IsSm90) {  // Use BulkCopy
-            static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
-            auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
-            // if (thread0()) { print(gdQaccum); printf("\n"); print(sdQaccum_flat); printf("\n"); }
-            if (thread_idx == 0) {
-                shared_storage.barrier_dQaccum.init(1 /*numThreads*/);
-                shared_storage.barrier_dQaccum.arrive_and_expect_tx(TmaTransactionBytesdQaccum);
-                copy(bulk_copy.with(*reinterpret_cast<uint64_t*>(&shared_storage.barrier_dQaccum)), gdQaccum, sdQaccum_flat);
+        if constexpr (OrderedDq) {
+            constexpr int parts = 9;
+            constexpr int key_tile = 128;
+            constexpr int tile_vectors = kBlockM * kHeadDim / 4;
+            static_assert(!IsSm90 && kBlockM == 64 && kHeadDim == 256);
+            const auto* source = reinterpret_cast<const float4*>(params.ptr_dQaccum);
+            auto* destination = reinterpret_cast<float4*>(shared_storage.smem_dqacc.data());
+            const int heads = get<1>(params.shape_dQaccum);
+            const int64_t tile = int64_t(m_block) * tile_vectors;
+            const int64_t first = (tile * heads + bidh * tile_vectors) * parts;
+            constexpr int part_stride = tile_vectors;
+            // Dense phases clear scratch before the first query chunk. Each
+            // later chunk starts after all nine partitions have become active.
+            const int last_valid_part = is_varlen ? m_block * kBlockM / key_tile : parts - 1;
+            #pragma unroll
+            for (int i = thread_idx; i < tile_vectors; i += kNThreads) {
+                const float4* first_part = source + first + i;
+                float4 sum = first_part[0];
+                #pragma unroll
+                for (int part = 1; part < parts; ++part) {
+                    const float4 x = part <= last_valid_part ? first_part[part * part_stride]
+                                                            : make_float4(0.f, 0.f, 0.f, 0.f);
+                    sum.x += x.x;
+                    sum.y += x.y;
+                    sum.z += x.z;
+                    sum.w += x.w;
+                }
+                destination[i] = sum;
             }
             __syncthreads();
-            shared_storage.barrier_dQaccum.wait(0);
         } else {
-            G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
-            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
-            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
-            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
-            __syncthreads();
-        }
+            Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
+                                          params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
+            Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
+#ifndef FLASHATTENTION_DISABLE_SM90
+            if constexpr (IsSm90) {  // Use BulkCopy
+                static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
+                auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
+                // if (thread0()) { print(gdQaccum); printf("\n"); print(sdQaccum_flat); printf("\n"); }
+                if (thread_idx == 0) {
+                    shared_storage.barrier_dQaccum.init(1 /*numThreads*/);
+                    shared_storage.barrier_dQaccum.arrive_and_expect_tx(TmaTransactionBytesdQaccum);
+                    copy(bulk_copy.with(*reinterpret_cast<uint64_t*>(&shared_storage.barrier_dQaccum)), gdQaccum, sdQaccum_flat);
+                }
+                __syncthreads();
+                shared_storage.barrier_dQaccum.wait(0);
+            } else {
+                G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+                auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+                Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+                Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+                cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+                __syncthreads();
+            }
 #else
-        G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
-            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
-            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
-            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
-            __syncthreads();
+            G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+                auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+                Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+                Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+                cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+                __syncthreads();
 #endif
+        }
 
         // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
 
