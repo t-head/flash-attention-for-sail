@@ -1921,7 +1921,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     && !defined(FLASHATTENTION_DISABLE_VARLEN)
         // The four-team single-tile grid cannot honor a reduced CU budget.
         // Its unpacked layout takes precedence over automatic PackGQA selection.
-        if (!launched && sm_margin == 0 && !pack_gqa_.value_or(false)) {
+        if (!launched && flash::is_d256_training_fwd_shape(params)
+                && sm_margin == 0 && !pack_gqa_.value_or(false)) {
             launched = try_d256_training_fwd(params, stream);
         }
 #endif

@@ -33,7 +33,7 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     // work for the smaller persistent CTA to hide its setup cost.
     bool const prefer_persistent = packed_sequences && p.seqlen_q <= 1024
         && p.seqlen_k <= 1024 && (p.b >= 32 || p.cu_seqlens_q != p.cu_seqlens_k);
-    if (!(flash::is_d256_training_fwd_shape(p) && p.v_dim_stride == 1
+    if (!(p.v_dim_stride == 1
             && (p.is_causal || singleton) && !p.is_local
             && (single_sequence || packed_sequences || fixed_batch)
             && !prefer_persistent

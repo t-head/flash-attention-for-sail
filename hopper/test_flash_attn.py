@@ -1233,6 +1233,42 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
+@pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires PPU SM89 HD256",
+)
+@pytest.mark.parametrize("layout,lengths", [
+    ("fixed", (2049, 2049)),
+    ("varlen", (1,)),
+    ("varlen", (8193,)),
+    ("varlen", (129, 513, 2048)),
+])
+def test_d256_causal_training_forward(layout, lengths):
+    torch.manual_seed(0)
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": False, "return_attn_probs": True}
+    if layout == "fixed":
+        q, k, v = (torch.randn(len(lengths), lengths[0], h, 256, **options) for h in (16, 2, 2))
+        op, args = flash_attn_func, (q, k, v)
+    else:
+        offsets = [0]
+        for length in lengths:
+            offsets.append(offsets[-1] + length)
+        cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+        q, k, v = (torch.randn(offsets[-1], h, 256, **options) for h in (16, 2, 2))
+        op, args = flash_attn_varlen_func, (q, k, v, cu, cu, max(lengths), max(lengths))
+
+    output, lse = op(*args, **kwargs)
+    again, lse_again = op(*args, **kwargs)
+    reference, reference_lse = op(*args, **kwargs, sm_margin=1)
+    assert torch.equal(output, again)
+    assert torch.equal(lse, lse_again)
+    delta = torch.linalg.vector_norm(output.float() - reference.float())
+    assert delta <= 0.004 * torch.linalg.vector_norm(reference.float())
+    torch.testing.assert_close(lse, reference_lse, rtol=0.0005, atol=0.002)
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.
@@ -1272,39 +1308,3 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
-
-
-@pytest.mark.skipif(
-    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
-    or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
-    reason="requires PPU SM89 HD256",
-)
-@pytest.mark.parametrize("layout,lengths", [
-    ("fixed", (2049, 2049)),
-    ("varlen", (1,)),
-    ("varlen", (8193,)),
-    ("varlen", (129, 513, 2048)),
-])
-def test_d256_causal_training_forward(layout, lengths):
-    torch.manual_seed(0)
-    options = {"device": "cuda", "dtype": torch.bfloat16}
-    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": False, "return_attn_probs": True}
-    if layout == "fixed":
-        q, k, v = (torch.randn(len(lengths), lengths[0], h, 256, **options) for h in (16, 2, 2))
-        op, args = flash_attn_func, (q, k, v)
-    else:
-        offsets = [0]
-        for length in lengths:
-            offsets.append(offsets[-1] + length)
-        cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
-        q, k, v = (torch.randn(offsets[-1], h, 256, **options) for h in (16, 2, 2))
-        op, args = flash_attn_varlen_func, (q, k, v, cu, cu, max(lengths), max(lengths))
-
-    output, lse = op(*args, **kwargs)
-    again, lse_again = op(*args, **kwargs)
-    reference, reference_lse = op(*args, **kwargs, sm_margin=1)
-    assert torch.equal(output, again)
-    assert torch.equal(lse, lse_again)
-    delta = torch.linalg.vector_norm(output.float() - reference.float())
-    assert delta <= 0.004 * torch.linalg.vector_norm(reference.float())
-    torch.testing.assert_close(lse, reference_lse, rtol=0.0005, atol=0.002)
