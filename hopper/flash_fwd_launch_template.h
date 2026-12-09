@@ -31,9 +31,6 @@
 #include "flash_fwd_kernel_sm90.h"
 #endif
 #include "flash_fwd_kernel_sm80.h"
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
-#include "flash_fwd_d256_team_sm89.h"
-#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
 #include "mainloop_fwd_sm90_tma_gmma_ws.hpp"
 #endif

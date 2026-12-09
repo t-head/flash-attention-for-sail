@@ -15,8 +15,6 @@ template void run_mha_fwd_<86, cutlass::bfloat16_t, 256, 256, false, false, fals
 #endif
 #endif
 
-#include "flash_fwd_d256_dispatch.h"
-
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN)
