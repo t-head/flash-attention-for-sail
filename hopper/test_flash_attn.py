@@ -1356,6 +1356,43 @@ def _assert_d256_bitwise(actual, reference):
 
 
 @requires_sm89_d256_varlen_backward
+def test_d256_varlen_bwd_packed_q_fixed_kv():
+    torch.random.manual_seed(0)
+    seqlen = 257
+    options = dict(device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q = torch.randn(seqlen, 16, 256, **options)
+    k, v = (torch.randn(1, seqlen, 2, 256, **options) for _ in range(2))
+    cu_q = torch.tensor([0, seqlen], device=q.device, dtype=torch.int32)
+    dout = torch.randn_like(q)
+
+    def step():
+        out, lse = flash_attn_varlen_func(
+            q, k, v, cu_q, None, seqlen, seqlen,
+            causal=True, deterministic=True, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, (q, k, v), dout)
+
+    actual = step()
+    _assert_d256_bitwise(actual, step())
+    with torch.no_grad():
+        public = torch.ops.flash_attn_3.bwd(
+            dout, q, k, v, *actual[:2], cu_seqlens_q=cu_q,
+            max_seqlen_q=seqlen, max_seqlen_k=seqlen, is_causal=True, deterministic=True,
+        )
+    assert len(public) == 8
+    _assert_d256_bitwise(actual, (*actual[:2], *public[:3]))
+
+    qkv_ref = tuple(t.detach().float().cpu().requires_grad_() for t in (q.unsqueeze(0), k, v))
+    out_ref, _ = attention_ref(*qkv_ref, causal=True)
+    dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, qkv_ref, dout.unsqueeze(0).float().cpu())
+    for name, tensor, ref in zip(
+        ("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+        (out_ref.squeeze(0), dq_ref.squeeze(0), dk_ref, dv_ref),
+    ):
+        _assert_d256_close(tensor, ref.to(tensor.device), name)
+
+
+@requires_sm89_d256_varlen_backward
 @pytest.mark.parametrize("batch,seqlen_q,seqlen_k", [
     (2, 129, 129),
     (4, 2048, 2048),

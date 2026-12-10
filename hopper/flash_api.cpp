@@ -2287,8 +2287,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // partition bounds. Equal buffer sizes do not imply equal live lengths.
     bool const d256_single_sequence = batch_size == 1 && total_q == total_k
         && total_q == seqlen_q && total_k == seqlen_k
-        && (is_varlen_q ? (!deterministic || cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr())
-                        : sm_margin == 0);
+        && (is_varlen_q
+            ? is_varlen_k && (!deterministic || cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr())
+            : sm_margin == 0);
     bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0)
         && (!deterministic || int64_t(batch_size) * num_heads * (seqlen_k_rounded / kBlockN) <= INT_MAX);
     bool const d256_training_shape = Autograd && arch == 89 && q_type == torch::kBFloat16
