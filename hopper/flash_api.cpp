@@ -2522,7 +2522,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     // params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
     // Will be zero'ed out in the backward preprocess kernel
-    at::Tensor dq_semaphore = torch::empty({(seqlen_q + kBlockM - 1) / kBlockM, batch_size, num_heads}, opts.dtype(torch::kInt32));
+    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
+    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
+    bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
+        && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
+    at::Tensor dq_semaphore = use_cursor
+        ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
+        : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
     at::Tensor dk_semaphore, dv_semaphore;
     if (num_heads_k != num_heads && params.deterministic) {
