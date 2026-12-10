@@ -19,7 +19,7 @@
 using namespace cute;
 
 template <int Arch, int kBlockM, int kBlockK, int kLogMaxSplits, bool IsEvenK, bool Varlen, typename Element, typename ElementPartial>
-void run_flash_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl) {
+void run_flash_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl, int combine_q) {
     using ArchTag = std::conditional_t<Arch >= 90, cutlass::arch::PPU0015, cutlass::arch::PPU0010>;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kBlockK>>;
     using CombineKernel = flash::FlashAttnFwdCombine<TileShape_MK, kLogMaxSplits, 256 /*kNThreads*/, 1 /*AlignmentLSE*/,
@@ -41,13 +41,8 @@ void run_flash_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool e
 
     typename CombineKernel::Params kernel_params = CombineKernel::to_underlying_arguments(args);
     int num_blocks_k = cute::ceil_div(params.dv, kBlockK);
-#ifdef USE_PPU
-    // We do not split for prefill when using dynamic splits, to get rid of too much costs of dynamic split combine kernel.
-    int max_seqlen_q = params.num_splits_dynamic_ptr ? (params.seqlen_q <= 16 ? params.seqlen_q : 16) : params.seqlen_q;
-    int num_blocks_m = cute::ceil_div(max_seqlen_q * params.h, kBlockM);
-#else
-    int num_blocks_m = cute::ceil_div(params.seqlen_q * params.h, kBlockM);
-#endif
+    // The caller supplies the range covered by the split plan.
+    int num_blocks_m = cute::ceil_div(combine_q * params.h, kBlockM);
     dim3 grid_m(num_blocks_m, num_blocks_k, params.b);
     auto kernel = cutlass::device_kernel<CombineKernel>;
     int smem_size = CombineKernel::SharedStorageSize;
@@ -60,7 +55,7 @@ void run_flash_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool e
 }
 
 template<typename T, typename Tpartial, int kBlockK>
-void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl) {
+void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl, int combine_q) {
     // We want kBlockM to be as small as possible to maximize parallelism.
     // E.g., if hdim is 64, we want kBlockM to be 16 so that we can use 256 threads, each reading 4 elements (floats).
     static_assert(kBlockK % 32 == 0, "kBlockK must be a multiple of 32");
@@ -69,18 +64,18 @@ void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool en
         BOOL_SWITCH(params.cu_seqlens_q || params.seqused_q, Varlen, [&] {
             if constexpr (kBlockM >= 16) {  // If kBlockM == 8 then the minimum number of splits is 32.
                 if (params.num_splits <= 16) {
-                    run_flash_fwd_combine<Arch, kBlockM, kBlockK, 4, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl);
+                    run_flash_fwd_combine<Arch, kBlockM, kBlockK, 4, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl, combine_q);
                     return;
                 }
             }
             if (params.num_splits <= 32) {
-                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 5, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl);
+                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 5, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl, combine_q);
             } else if (params.num_splits <= 64) {
-                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 6, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl);
+                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 6, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl, combine_q);
             } else if (params.num_splits <= 128) {
-                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 7, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl);
+                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 7, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl, combine_q);
             } else {
-                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 8, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl);
+                run_flash_fwd_combine<Arch, kBlockM, kBlockK, 8, false /*IsEvenK*/, Varlen, T, Tpartial>(params, stream, enable_pdl, combine_q);
             }
         });
     });
