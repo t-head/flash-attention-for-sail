@@ -21,6 +21,7 @@
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
 #include "flash_fwd_hd128_dispatch.h"
+#include "decode_scratch.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
@@ -1751,6 +1752,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         int const merge_limit = int(std::ceil(std::sqrt(8.0 * k_tiles)));
         params.num_splits = std::max(1, std::min({256, merge_limit, traffic_limit, k_tiles,
             (2 * slots + params.h_k - 1) / params.h_k}));
+        // Bound dense FP32 O/LSE scratch before constructing the reusable plan.
+        params.num_splits = flash::bound_decode_scratch_splits(
+            params.num_splits, params.total_q, params.h, params.dv);
 #endif
         use_dynamic_split = true;
         // Each request contributes at most one unfinished partition per M tile.
@@ -1765,7 +1769,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         plan_words = ((int64_t(params.b) + 5) / 4) * 4 + max_tasks * 4;
     }
     if (supports_plan && (prepare_only || (dynamic_decode && !scheduler_metadata_.has_value()))) {
-        auto plan = torch::empty({plan_words}, opts.dtype(torch::kInt32));
+        // Returned plans must not expose unwritten padding or spare task capacity.
+        auto plan = prepare_only ? torch::zeros({plan_words}, opts.dtype(torch::kInt32))
+                                 : torch::empty({plan_words}, opts.dtype(torch::kInt32));
         if (dynamic_decode) {
             // This also initializes a capacity-one plan. No device-to-host read
             // is required to select the NoSplit kernel or suppress its combine.
@@ -1800,6 +1806,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                     && plan.is_contiguous() && plan.dim() == 1
                     && plan.numel() == plan_words,
                     "invalid prepared scheduler metadata");
+        TORCH_CHECK(!dynamic_decode || reinterpret_cast<std::uintptr_t>(plan.data_ptr<int>()) % 16 == 0,
+                    "prepared decode metadata must be 16-byte aligned");
         tile_count_semaphore = scheduler_workspace_.has_value()
             ? *scheduler_workspace_ : torch::zeros({32}, opts.dtype(torch::kInt32));
         TORCH_CHECK(tile_count_semaphore.device() == q.device()
