@@ -26,6 +26,7 @@
 #include "flash_bwd_preprocess_kernel.h"
 #include "flash_bwd_postprocess_kernel.h"
 #include "tile_scheduler.hpp"
+#include "deterministic_bwd_group_scheduler.hpp"
 #ifndef FLASHATTENTION_DISABLE_SM90
 #include "mainloop_bwd_sm90_tma_gmma_ws.hpp"
 #endif
@@ -78,6 +79,36 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     int seqlen_k_rounded = !is_varlen_k ? params.seqlen_k_rounded : total_k_padded_rounded;
     int batch_q = !is_varlen_q ? params.b : 1;
     int batch_k = !is_varlen_k ? params.b : 1;
+
+    using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
+    using ClusterShape = cute::Shape<_1, Int<1>, _1>;  // Currently doesn't not support cluster
+    // Stages_dS_or_QSm80 is Stages_dS if Sm90 and Stages if Sm80
+    static constexpr int Stages = Arch >= 90 ? 2 : Stages_dS_or_QSm80;
+    static constexpr int Stages_dS = Arch >= 90 ? Stages_dS_or_QSm80 : 1;
+#ifdef FLASHATTENTION_D256_BWD
+    using MainloopSm80 = CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+        Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256>;
+#else
+    using MainloopSm80 = flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+        Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+#endif
+#ifndef FLASHATTENTION_DISABLE_SM90
+    using CollectiveMainloop = std::conditional_t<
+        Arch >= 90,
+        flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::PPU0015,
+            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
+        MainloopSm80
+    >;
+#else
+    using CollectiveMainloop = MainloopSm80;
+#endif
+    constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
+    using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
+    int const num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
+
 #ifdef FLASHATTENTION_D256_BWD
     int lse_head_stride = seqlen_q;
     int stats_head_stride = seqlen_q_rounded;
@@ -90,10 +121,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     }
 #endif
 
-    using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
     auto launch_preprocess = [&](auto clear_dq) {
         using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum,
-            ArchTag, decltype(clear_dq)::value, Varlen>;
+            ArchTag, decltype(clear_dq)::value, Varlen, HeadMajorDqFlags>;
         typename PreprocessKernel::Arguments preprocess_args {
             static_cast<Element const*>(params.o_ptr),
             {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -116,7 +146,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             params.seqused_q
         };
         typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
-        dim3 grid_m(cute::ceil_div(params.seqlen_q, kBlockM), params.h, params.b);
+        dim3 grid_m(num_m_block, params.h, params.b);
         cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
     };
@@ -133,8 +163,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     }
 #else
 
-    using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
-    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen>;
+    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags>;
     typename PreprocessKernel::Arguments preprocess_args {
         static_cast<Element const*>(params.o_ptr),
         {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -157,45 +186,11 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         params.seqused_q
     };
     typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
-    int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
     dim3 grid_m(num_m_block, params.h, params.b);
     cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/);
     CHECK_CUDA_KERNEL_LAUNCH();
 #endif
 
-    using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
-    using ClusterShape = cute::Shape<_1, Int<1>, _1>;  // Currently doesn't not support cluster
-    // Stages_dS_or_QSm80 is Stages_dS if Sm90 and Stages if Sm80
-    static constexpr int Stages = Arch >= 90 ? 2 : Stages_dS_or_QSm80;
-    static constexpr int Stages_dS = Arch >= 90 ? Stages_dS_or_QSm80 : 1;
-#ifndef FLASHATTENTION_DISABLE_SM90
-    using CollectiveMainloop = std::conditional_t<
-        Arch >= 90,
-        flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::PPU0015,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
-#ifdef FLASHATTENTION_D256_BWD
-        CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256>
-#else
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
-#endif
-    >;
-#else
-    using CollectiveMainloop =
-#ifdef FLASHATTENTION_D256_BWD
-        CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256>;
-#else
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
-#endif
-#endif
 #ifdef FLASHATTENTION_D256_BWD
     static constexpr bool UseSwizzledDkvAccum = [] {
         if constexpr (Arch < 90 && kHeadDim == 256) {
@@ -224,25 +219,32 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         std::conditional_t<HeadFirst, HeadFirstBwdTileScheduler<Varlen, kBlockN>,
             flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>>
     >;
-#ifdef USE_PPU
-    static_assert(!CompactPack || (Varlen && Is_causal && !Deterministic));
-    using Scheduler = std::conditional_t<CompactPack, PackedBwdTileScheduler<kBlockN>,
-        std::conditional_t<OrderedD256, BwdKeyPartitionScheduler<kBlockN>, DefaultScheduler>>;
-
-#else
-    using Scheduler = DefaultScheduler;
-#endif
 #else
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
     >;
-    using Scheduler = std::conditional_t<
+    using DefaultScheduler = std::conditional_t<
         Is_causal && !Varlen,
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
     >;
+#endif
+    using GroupOrDefaultScheduler = std::conditional_t<
+        Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
+        && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>
+#ifdef FLASHATTENTION_D256_BWD
+        // The specialized training tile has its own dQ order and scheduler.
+        && !MainloopSm80::DirectRowStats
+#endif
+        , flash::SingleTileBwdGroupScheduler<Varlen, kBlockN>, DefaultScheduler>;
+#ifdef FLASHATTENTION_D256_BWD
+    static_assert(!CompactPack || (Varlen && Is_causal && !Deterministic));
+    using Scheduler = std::conditional_t<CompactPack, PackedBwdTileScheduler<kBlockN>,
+        std::conditional_t<OrderedD256, BwdKeyPartitionScheduler<kBlockN>, GroupOrDefaultScheduler>>;
+#else
+    using Scheduler = GroupOrDefaultScheduler;
 #endif
 #ifndef FLASHATTENTION_DISABLE_SM90
     using AttnKernel = std::conditional_t<
@@ -310,6 +312,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         params.cu_seqlens_q, params.cu_seqlens_k,
         params.seqused_q, params.seqused_k
     };
+    if constexpr (HeadMajorDqFlags) {
+        // For packed Q the logical maximum bounds each sequence's flags, independently of total_q.
+        mainloop_args.dq_flag_m_blocks = num_m_block;
+    }
 #ifdef FLASHATTENTION_D256_BWD
     void* dk_accum = params.dk_accum_ptr;
     void* dv_accum = params.dv_accum_ptr;

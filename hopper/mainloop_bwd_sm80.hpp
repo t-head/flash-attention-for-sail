@@ -329,6 +329,8 @@ struct CollectiveMainloopBwdSm80 {
 #ifdef FLASHATTENTION_D256_BWD
     static constexpr bool OwnsDqPartition = OwnsDqPartition_;
     static constexpr bool UseDqSemaphore = Deterministic && !OwnsDqPartition;
+#else
+    static constexpr bool UseDqSemaphore = Deterministic;
 #endif
     static constexpr bool Mma_dQ_is_RS = AtomLayoutMSdP == NumMmaWarps && AtomLayoutMdQ == NumMmaWarps && !SdP_swapAB && !dQ_swapAB;  // If dQ_swapAB we can't use RS
 
@@ -349,15 +351,16 @@ struct CollectiveMainloopBwdSm80 {
     // back to the original [dV][dK][dQ] order (Load_dO_in_S stays on, so the tail dO load is still
     // covered and the static_assert below is satisfied).
 #ifdef FLASHATTENTION_D256_BWD
-    // Keep the same order across warps for deterministic backward without softcap.
-    // The staggered schedule keeps more fragments live at the dQ semaphore and spills on D256.
+    // Local deterministic backward keeps its non-staggered warp order.
     static constexpr bool Stagger_dQ_dV =
         ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS
-        && (!D256Training || !Deterministic || Has_softcap);
+        && (!D256Training || !Deterministic || !Is_local || Has_softcap);
 #else
     static constexpr bool Stagger_dQ_dV =
         ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS;
 #endif
+    static constexpr bool UseCtaDqWait = UseDqSemaphore && Stagger_dQ_dV && !Is_local
+        && std::is_same_v<Element, cutlass::bfloat16_t>;
 
     // Load the dO that this iteration's dP gemm will consume from this iteration's S-gemm hook,
     // instead of prefetching the next iteration's dO from the tail. With single-buffered sdO
@@ -756,6 +759,13 @@ struct CollectiveMainloopBwdSm80 {
         && !SdP_swapAB && std::is_same_v<Element, cutlass::bfloat16_t>;
     static constexpr bool PackedOrderedWrites = DirectRowStats && UseDqSemaphore && Varlen;
 #endif
+    static constexpr bool HeadMajorDqFlags = Varlen && UseDqSemaphore && !Is_local
+        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+        && std::is_same_v<Element, cutlass::bfloat16_t>
+#ifdef FLASHATTENTION_D256_BWD
+        && !DirectRowStats
+#endif
+        ;
     static constexpr bool Share_QV_Smem = V_in_regs;
     using SmemP_t = std::conditional_t<Mma_dKV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>>>;
 
@@ -831,6 +841,7 @@ struct CollectiveMainloopBwdSm80 {
         int const* const cu_seqlens_k = nullptr;
         int const* const seqused_q = nullptr;
         int const* const seqused_k = nullptr;
+        int dq_flag_m_blocks = 0;
     };
 
     // Device side kernel params
@@ -866,6 +877,7 @@ struct CollectiveMainloopBwdSm80 {
         int const *const cu_seqlens_k = nullptr;
         int const *const seqused_q = nullptr;
         int const *const seqused_k = nullptr;
+        int dq_flag_m_blocks = 0;
     };
 
     static Params
@@ -899,7 +911,7 @@ struct CollectiveMainloopBwdSm80 {
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.num_batch, args.dq_semaphore,
-                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k};
+                args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k, args.dq_flag_m_blocks};
     }
 
 #ifdef FLASHATTENTION_D256_BWD
@@ -949,24 +961,30 @@ struct CollectiveMainloopBwdSm80 {
         // per (m_block, batch, head), mirroring the SM90 mainloop. The semaphore is zeroed by the
         // backward preprocess kernel and indexed exactly the same way there.
         //
+        // With a full window every valid KV block contributes to every Q tile.
 #ifdef FLASHATTENTION_D256_BWD
-        // Full and causal masks start at K tile 0. For a local mask each Q tile has
-        // its own contiguous range of contributing K tiles.
-        int const dq_num_batch = params.num_batch;
-        int const dq_num_head = get<2>(params.shape_Q);
         static constexpr bool SkipDqSemaphoreEnds = DirectRowStats && UseDqSemaphore;
-        using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
-        int *dq_lock_ptr = !UseDqSemaphore ? nullptr
-#else
+#endif
         // For causal attention m_block_min is monotonic in n_block, so every predecessor of a
         // participating CTA also participates in that m_block and the counter can reach n_block.
         int const dq_num_batch = params.num_batch;
         int const dq_num_head = get<2>(params.shape_Q);
         using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
-        int *dq_lock_ptr = !Deterministic ? nullptr
-#endif
-            : params.dq_semaphore + bidb * dq_num_head + bidh;
+        int const dq_m_stride = HeadMajorDqFlags ? 1 : dq_num_batch * dq_num_head;
+        auto const dq_bh = static_cast<int64_t>(bidb) * dq_num_head + bidh;
+        int* const dq_lock_ptr = !UseDqSemaphore ? nullptr
+            : params.dq_semaphore + dq_bh * (HeadMajorDqFlags ? params.dq_flag_m_blocks : 1);
 
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+        static constexpr bool UseCursor = !Varlen && UseCtaDqWait
+            && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+            && std::is_same_v<Element, cutlass::bfloat16_t>;
+#else
+        static constexpr bool UseCursor = false;
+#endif
+        int64_t const cursor_stride = int64_t(dq_num_batch) * dq_num_head;
+        int64_t const cursor_index = int64_t(n_block) * cursor_stride + bidb * dq_num_head + bidh;
+        int covered_until = 0;  // Only lane 0 of warp 0 consumes this value.
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sdO = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdO{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
@@ -2202,12 +2220,12 @@ struct CollectiveMainloopBwdSm80 {
                 }
                 if ((!SkipDqSemaphoreEnds && !Is_local) || dq_rank != 0) {
                     DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_num_batch * dq_num_head, dq_rank);
+                                       m_block * dq_m_stride, dq_rank);
                 }
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (UseDqSemaphore && !Is_local) { wait_dq(); }
+                if constexpr (UseDqSemaphore && !Is_local && !UseCtaDqWait) { wait_dq(); }
                 auto fresh_dq = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
 #if defined(USE_PPU) && USE_AIU
                 auto& tdQrdQ = [&]() -> auto& {
@@ -2245,13 +2263,13 @@ struct CollectiveMainloopBwdSm80 {
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (Deterministic) {
+                if constexpr (UseDqSemaphore && !UseCtaDqWait) {
                     // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
                     // wait is then propagated inside that warp, so the per-warp lane index has
                     // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
                     // and race on the dQ atomicAdd.
                     DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_num_batch * dq_num_head, n_block);
+                                       m_block * dq_m_stride, n_block);
                 }
                 Tensor tdQrdQ = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
                 clear(tdQrdQ);
@@ -2368,6 +2386,27 @@ struct CollectiveMainloopBwdSm80 {
                 // the next iteration can be issued from inside the staggered region's first gemm.
                 do_mma_dK(nullptr);
                 __syncthreads();
+                if constexpr (UseCtaDqWait) {
+                    // One acquiring poller per CTA. The full-CTA barrier is outside
+                    // the staggered region, so both halves have matching barriers.
+                    // dQ still commits in exactly the original n_block order.
+                    if constexpr (UseCursor) {
+                        if (thread_idx == 0 && n_block > 0) {
+                            int const needed = m_block + 1;
+                            if (covered_until < needed) {
+                                int const* pred = params.dq_semaphore + cursor_index - cursor_stride;
+                                do {
+                                    asm volatile ("ppu.ld.global.acquire.gpu.b32 %0, [%1];\n"
+                                                  : "=r"(covered_until) : "l"(pred) : "memory");
+                                } while (covered_until < needed);
+                            }
+                        }
+                        __syncthreads();
+                    } else {
+                        cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, n_block);
+                    }
+                }
                 if (thread_idx >= NumMmaThreads / 2) {
                     do_mma_dQ(load_Q_next);
                     do_mma_dV(nullptr);
@@ -2431,8 +2470,8 @@ struct CollectiveMainloopBwdSm80 {
         // atomicAdd before the electing thread releases the semaphore (same pattern as the
         // deterministic dK/dV epilogue).
         auto dq_deterministic_arrive = [&](int mb) {
-#ifdef FLASHATTENTION_D256_BWD
             if constexpr (UseDqSemaphore) {
+#ifdef FLASHATTENTION_D256_BWD
                 if constexpr (SkipDqSemaphoreEnds || Is_local) {
                     int const q_end = std::min((mb + 1) * kBlockM, seqlen_q);
                     int const k_end = (n_block + 1) * get<1>(TileShape_MNK{});
@@ -2441,16 +2480,35 @@ struct CollectiveMainloopBwdSm80 {
                     // The last contributing K tile has no successor to release.
                     if (k_end >= last_key_end) { return; }
                 }
-#else
-            if constexpr (Deterministic) {
 #endif
                 __syncthreads();
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+                    if constexpr (UseCtaDqWait && ArchTag::kMinComputeCapability == 89
+                                  && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128) {
+                        // Same full first-warp synchronization as arrive_inc().
+                        cutlass::detail::SyncwarpSync::sync();
+                        if (thread_idx == 0) {
+                            int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
+                            int const next = UseCursor ? mb + 1 : n_block + 1;
+                            // Dense publishes the last completed Q tile plus one. Packed
+                            // publishes the next KV contributor to this Q tile. The GPU
+                            // fence orders all writes preceding the full-CTA barrier.
+                            asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
+                            asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
+                                          :: "l"(flag), "r"(next) : "memory");
+                        }
+                    } else {
+                        DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                              mb * dq_m_stride);
+                    }
+#else
                     DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                          mb * dq_num_batch * dq_num_head);
+                                          mb * dq_m_stride);
+#endif
                 }
             }
         };
@@ -2472,22 +2530,27 @@ struct CollectiveMainloopBwdSm80 {
             ? m_block_max
             : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
 
-#ifdef FLASHATTENTION_D256_BWD
         auto mask_fn = [&](auto& tSrS, int m_block) {
-            if constexpr (DirectRowStats && Is_causal && !Is_local && !SeparateMaskingIterations) {
-                int const k_end = (n_block + 1) * kBlockN;
-                int const q_first = m_block * kBlockM + seqlen_k - seqlen_q;
-                if (k_end > seqlen_k || k_end > q_first + 1) {
-                    mask.template apply<true, true, false>(tSrS, m_block, n_block);
-                }
-            } else {
-                mask.template apply<true, Is_causal && !SeparateMaskingIterations,
-                                    Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block);
-            }
-        };
-#else
-        auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); };
+            if constexpr ((Deterministic && Is_causal && !Is_local && !Has_softcap
+                          && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
+                          && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
+                          && std::is_same_v<Element, cutlass::bfloat16_t>)
+#ifdef FLASHATTENTION_D256_BWD
+                          || (DirectRowStats && !SeparateMaskingIterations)
 #endif
+                          ) {
+                // All columns are valid and even the first query row can see
+                // the last key. Mask::apply would leave every score unchanged.
+                // Keep the original mask for partial K tiles and unequal-length
+                // causal boundaries, and avoid duplicating the full bwd_step.
+                if ((n_block + 1) * kBlockN <= seqlen_k
+                    && m_block * kBlockM >= (n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k) {
+                    return;
+                }
+            }
+            mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations,
+                                Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block);
+        };
         CUTLASS_PRAGMA_NO_UNROLL
         for (; m_block < m_block_max_before_local_mask; ++m_block) {
             bwd_step(m_block, mask_fn);
