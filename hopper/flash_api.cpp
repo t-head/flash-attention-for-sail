@@ -1772,6 +1772,10 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             prepare_decode_dynamic_split(params, at::cuda::getCurrentCUDAStream().stream(),
                                          decode_m, upstream_nosplit, plan.data_ptr<int>());
             CHECK_CUDA_KERNEL_LAUNCH();
+        } else if (use_dynamic_split && params.total_q == 0) {
+            // No Q tiles exist: one split per request and a batch maximum of one.
+            // Do not launch the legacy prepare kernel with zero total work.
+            plan.fill_(1);
         } else if (use_dynamic_split) {
             // Use the same tile table and split capacity as the forward dispatch.
             // At capacity one every request has one split, including decoupled prefill.

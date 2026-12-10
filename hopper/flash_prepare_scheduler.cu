@@ -161,7 +161,8 @@ __global__ void prepare_varlen_num_blocks_kernel(
     __syncthreads();
     total_blocks = total_blocks_smem[0];
 #ifdef USE_PPU
-    int blocks_per_sm = static_cast<int>(ceilf(float(total_blocks) * 1.2f * float(num_head) / float(num_sm)));
+    // All used-Q lengths can be zero even when the allocated Q tensor is nonempty.
+    int blocks_per_sm = std::max(1, static_cast<int>(ceilf(float(total_blocks) * 1.2f * float(num_head) / float(num_sm))));
 #else
     // 10% margin
     int blocks_per_sm = static_cast<int>(ceilf(float(total_blocks) * 1.1f * float(num_head) / float(num_sm)));

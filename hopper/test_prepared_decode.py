@@ -96,3 +96,71 @@ def test_prepared_decode_rebuilds_after_lengths_change():
         internal, internal_lse, *_ = flash_attn_with_kvcache(**args, decode=True)
         torch.testing.assert_close(output, internal, atol=0.004, rtol=0.025)
         torch.testing.assert_close(lse, internal_lse, atol=0.025, rtol=0.002)
+
+
+@pytest.mark.parametrize("batch", [1, 2, 32])
+@pytest.mark.parametrize("max_q_hint", [0, 8])
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("num_splits", [0, 1, 4])
+def test_all_empty_queries_produce_safe_reusable_plans(
+    batch, max_q_hint, decode, num_splits
+):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires an SM89 PPU")
+    lengths = [64 + 128 * (index % 4) for index in range(batch)]
+    args = _inputs([0] * batch, lengths, 16)
+    args.update(max_seqlen_q=max_q_hint, num_splits=num_splits)
+    original_out, original_lse, *_ = flash_attn_with_kvcache(**args)
+    plan = flash_attn_with_kvcache(**args, decode=decode, prepare_only=True)
+    if decode and num_splits <= 0:
+        torch.testing.assert_close(
+            plan[:batch + 1], torch.ones(batch + 1, dtype=torch.int32, device="cuda")
+        )
+        assert plan[batch + 1].item() == 0
+    elif num_splits <= 0 and 1 < batch <= 992:
+        assert plan.shape == (batch + 1,)
+        torch.testing.assert_close(plan, torch.ones_like(plan))
+    else:
+        assert plan.numel() == 0
+    saved_plan = plan.clone()
+    for _ in range(3):
+        counters = torch.zeros(32, dtype=torch.int32, device=args["q"].device)
+        out, lse, *_ = flash_attn_with_kvcache(
+            **args, decode=decode, scheduler_metadata=plan,
+            scheduler_workspace=counters
+        )
+        assert out.shape == (0, args["q"].shape[1], 256)
+        assert lse.shape == (args["q"].shape[1], 0)
+        assert out.dtype == torch.bfloat16 and lse.dtype == torch.float32
+        torch.testing.assert_close(out, original_out, atol=0, rtol=0)
+        torch.testing.assert_close(lse, original_lse, atol=0, rtol=0)
+        torch.testing.assert_close(counters, torch.zeros_like(counters))
+        torch.testing.assert_close(plan, saved_plan, atol=0, rtol=0)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_zero_used_queries_preserve_caller_output(decode):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Requires an SM89 PPU")
+    args = _inputs([2, 3], [128, 512], 16)
+    output = torch.full_like(args["q"], 7)
+    native = dict(
+        q=args["q"], k=args["k_cache"], v=args["v_cache"], out=output,
+        cu_seqlens_q=args["cu_seqlens_q"],
+        seqused_q=torch.zeros(2, dtype=torch.int32, device="cuda"),
+        seqused_k=args["cache_seqlens"], max_seqlen_q=3,
+        page_table=args["page_table"], is_causal=True, num_splits=0, decode=decode,
+    )
+    fwd = torch.ops.flash_attn_3.fwd
+    plan = fwd(**native, prepare_only=True)[0]
+    assert plan.shape == (3,)
+    assert torch.all(plan[:2] >= 1).item()
+    assert plan[2].item() == plan[:2].max().item()
+    saved_plan = plan.clone()
+    for _ in range(3):
+        counters = torch.zeros(32, dtype=torch.int32, device="cuda")
+        result = fwd(**native, scheduler_metadata=plan, scheduler_workspace=counters)
+        torch.testing.assert_close(result[0], torch.full_like(output, 7), atol=0, rtol=0)
+        torch.testing.assert_close(plan, saved_plan, atol=0, rtol=0)
+    torch.cuda.synchronize()
