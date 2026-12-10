@@ -15,6 +15,10 @@
     "tests/test_flash_attn.py::test_flash_attn_varlen_output",
     "tests/test_flash_attn.py::test_flash_attn_varlen_qkvpacked"
   ],
+  "fa3-d256-fwd": [
+    "hopper/test_flash_attn.py::test_d256_causal_training_forward",
+    "hopper/test_flash_attn.py::test_d256_training_fwd_grid_z_limit"
+  ],
   "fa3": [
     "# hopper/test_flash_attn.py::test_flash_attn_output # expect 2 failures",
     "# hopper/test_flash_attn.py::test_flash_attn_varlen_output # expect 10 failures",
