@@ -11,7 +11,7 @@ struct QsaConfig {
     static constexpr bool QRegs = false, TsmQ = false, TsmKV = false;
     static constexpr bool NativeK = false, ShareKV = false;
     static constexpr bool FixedGroup = false, DirectIndex = false, SingleTile = false;
-    static constexpr bool DirectGroupIndex = false;
+    static constexpr bool DirectGroupIndex = false, TrimHighRows = false;
     static constexpr bool PredicatedQ = true;
     static constexpr bool QueryFirst = false, ReuseTokenIndices = false;
 };
@@ -55,16 +55,26 @@ inline bool qsa_fp8_config_supported(Flash_fwd_params const& p) {
 #endif
 }
 
-// Retain the original single-query configurations as tuned specializations.
-inline bool qsa_fp8_uses_tuned_layout(Flash_fwd_params const& p) {
+// Physical-slot fast paths require one query per batch element and contiguous 64-token pages.
+inline bool qsa_fp8_has_contiguous_layout(Flash_fwd_params const& p) {
     return qsa_fp8_config_supported(p)
-        && ((p.h == 6 && p.h_k == 1) || (p.h == 24 && p.h_k == 2))
         && p.seqlen_q == 1 && p.total_q == p.b && p.b > 0 && p.b <= 65535
         && p.seqlen_k > 0 && p.seqlen_k <= 65536 && p.page_size == 64
         && p.k_head_stride == 256 && p.v_head_stride == 256
         && p.k_batch_stride == 64 * p.k_row_stride
         && p.v_batch_stride == 64 * p.v_row_stride
         && p.k_row_stride == p.h_k * 256 && p.v_row_stride == p.k_row_stride;
+}
+
+inline bool qsa_fp8_uses_tuned_layout(Flash_fwd_params const& p) {
+    return ((p.h == 6 && p.h_k == 1) || (p.h == 24 && p.h_k == 2))
+        && qsa_fp8_has_contiguous_layout(p);
+}
+
+inline bool qsa_fp8_uses_low_rows(Flash_fwd_params const& p) {
+    // The single-tile grid places KV heads on y; MMA rows 8..15 must be padding.
+    return p.num_splits == 1 && p.h_k <= 65535 && qsa_fp8_has_contiguous_layout(p)
+        && p.h / p.h_k <= 8;
 }
 
 inline bool qsa_config_supported(Flash_fwd_params const& p) {
@@ -140,7 +150,7 @@ inline bool qsa_sm80_uses_single_tile(Flash_fwd_params const& p) {
 }
 
 inline bool qsa_uses_single_tile(Flash_fwd_params const& p) {
-    if (qsa_fp8_uses_tuned_layout(p) && p.pack_gqa) { return true; }
+    if (p.pack_gqa && (qsa_fp8_uses_tuned_layout(p) || qsa_fp8_uses_low_rows(p))) { return true; }
     return qsa_config_supported(p)
         && (((p.h == 3 * p.h_k || p.h == 6 * p.h_k || p.h == 12 * p.h_k)
              && p.k_row_stride == p.v_row_stride

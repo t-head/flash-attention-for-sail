@@ -656,6 +656,15 @@ def _run_fp8_general_qsa(group, kv_heads, lengths, page, width, splits, layout="
 
 
 @pytest.mark.usefixtures("fp8_qsa_device")
+@pytest.mark.parametrize("group,kv_heads", [
+    (1, 1), (2, 1), (3, 2), (4, 1), (5, 1), (6, 3), (7, 1),
+    (8, 1), (8, 2), (8, 3), (9, 1),
+])
+def test_fp8_qsa_low_rows(group, kv_heads):
+    _run_fp8_general_qsa(group, kv_heads, [1] * 17, 64, 2051, 1)
+
+
+@pytest.mark.usefixtures("fp8_qsa_device")
 @pytest.mark.parametrize("group", range(1, 33))
 @pytest.mark.parametrize("kv_heads", [1, 3])
 @pytest.mark.parametrize("splits", [0, 1, 4])
