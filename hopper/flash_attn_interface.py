@@ -1024,6 +1024,48 @@ def flash_attn_combine(out_partial, lse_partial, out=None, out_dtype=None):
     return flash_attn_3_cuda.fwd_combine(out_partial, lse_partial, out, out_dtype)
 
 
+def _use_prepared_decode(
+    q, k_cache, v_cache, k, qv, page_table, cu_seqlens_q, cache_seqlens,
+    cache_leftpad, max_seqlen_q, causal, window_size, attention_chunk, softcap,
+    num_splits, pack_gqa,
+):
+    """Treat decode as a no-op hint unless the native PPU planner is eligible."""
+    # Check explicit splits and QSA before device queries, including during tracing.
+    if (num_splits > 0 or page_table is None or page_table.ndim != 2
+            or k is not None or qv is not None or (pack_gqa is not None and not pack_gqa)
+            or q.dtype != torch.bfloat16 or q.shape[-1] != 256
+            or v_cache.shape[-1] != 256 or not q.is_cuda or softcap):
+        return False
+    is_varlen_q = cu_seqlens_q is not None
+    if q.ndim != (3 if is_varlen_q else 4):
+        return False
+    batch = cu_seqlens_q.shape[0] - 1 if is_varlen_q else q.shape[0]
+    heads_kv = k_cache.shape[-2]
+    if batch <= 0 or heads_kv <= 0 or q.shape[-2] <= heads_kv:
+        return False
+    if not (is_varlen_q or cache_seqlens is not None or cache_leftpad is not None):
+        return False
+    max_q = max_seqlen_q if is_varlen_q else q.shape[1]
+    if max_q is None:
+        return False
+    # Mirror native local-window normalization; the public API has no used-Q override.
+    max_k = page_table.shape[1] * k_cache.shape[1]
+    left, right = window_size
+    left = -1 if left >= max_k - 1 else left
+    right = -1 if right >= max_q - 1 else right
+    if max_q == 1 and left == right == -1 and attention_chunk == 0:
+        causal = False
+    if causal:
+        right = 0
+    is_causal = left < 0 and right == 0 and attention_chunk == 0
+    is_local = (left >= 0 or right >= 0 or attention_chunk >= 1) and not is_causal
+    if is_local:
+        return False
+    name = torch.cuda.get_device_name(q.device).lower()
+    return (any(tag in name for tag in ("ppu", "zw-"))
+            and torch.cuda.get_device_capability(q.device) == (8, 9))
+
+
 def flash_attn_with_kvcache(
     q,
     k_cache,
@@ -1161,11 +1203,14 @@ def flash_attn_with_kvcache(
            If num_splits == 1, we don't split the key/value. If num_splits == 0, we use a heuristic
            to automatically determine the number of splits.
            Don't change this unless you know what you are doing.
-        prepare_only: Return read-only scheduling metadata for a later call with the
-            same Q/K lengths, device, head configuration and dispatch options.
+        prepare_only: Return zero-initialized read-only scheduling metadata for a later
+            call with the same Q/K lengths, device, head configuration and dispatch options.
+            Prepared decode metadata must retain 16-byte data-pointer alignment.
         scheduler_workspace: Optional contiguous device int32[32], initially zero.
             A prepared forward consumes it once. Without it each invocation owns its counters.
         decode: Identify a decode step for PPU scheduling, including speculative queries.
+            Explicit splits, QSA and other ineligible calls keep the custom-op path.
+            Automatic decode partial O/LSE storage is bounded to 1 GiB.
         return_softmax_lse: bool. Whether to return the logsumexp of the attention scores.
 
     Return:
@@ -1202,7 +1247,10 @@ def flash_attn_with_kvcache(
     # A plan is reusable while lengths, packing, split capacity and device stay fixed.
     # A caller-supplied workspace must hold 32 fresh zeroed int32 counters per call.
     forward = _flash_attn_forward
-    if prepare_only or scheduler_workspace is not None or decode:
+    if prepare_only or scheduler_workspace is not None or (decode and _use_prepared_decode(
+            q, k_cache, v_cache, k, qv, page_table, cu_seqlens_q, cache_seqlens,
+            cache_leftpad, max_seqlen_q, causal, window_size, attention_chunk, softcap,
+            num_splits, pack_gqa)):
         forward = partial(_flash_attn_forward_native, prepare_only=prepare_only,
                           scheduler_workspace=scheduler_workspace, decode=decode)
     out, softmax_lse, *rest = forward(
