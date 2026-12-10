@@ -48,7 +48,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
-          bool V_in_regs=false, bool OrderedD256=false, bool D256Batched=false>
+          bool V_in_regs=false, bool OrderedD256=false, bool D256Batched=false, bool CompactPack=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
@@ -225,8 +225,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>>
     >;
 #ifdef USE_PPU
-    using Scheduler = std::conditional_t<OrderedD256, BwdKeyPartitionScheduler<kBlockN>,
-        DefaultScheduler>;
+    static_assert(!CompactPack || (Varlen && Is_causal && !Deterministic));
+    using Scheduler = std::conditional_t<CompactPack, PackedBwdTileScheduler<kBlockN>,
+        std::conditional_t<OrderedD256, BwdKeyPartitionScheduler<kBlockN>, DefaultScheduler>>;
 
 #else
     using Scheduler = DefaultScheduler;
@@ -381,6 +382,12 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 
     int num_blocks_n = cutlass::ceil_div(params.seqlen_k, get<1>(TileShape_MNK{}));
     num_blocks_n = cutlass::round_up(num_blocks_n, size<1>(ClusterShape{}));
+#ifdef FLASHATTENTION_D256_BWD
+    if constexpr (CompactPack) {
+        // Rounding each sequence separately adds at most one tile per boundary.
+        num_blocks_n = cutlass::ceil_div(params.total_k, kBlockN) + params.b - 1;
+    }
+#endif
     typename flash::TileSchedulerArguments scheduler_args {
 #ifdef USE_PPU
         false /* varlen_q */, false /* extreme_varlen_q */,

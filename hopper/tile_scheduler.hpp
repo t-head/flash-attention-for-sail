@@ -938,6 +938,35 @@ public:
     }
 };
 
+// Map a contiguous K tile grid to the live sequences of a short packed batch.
+template<int kBlock>
+class PackedBwdTileScheduler : public SingleTileScheduler<true, false, false, kBlock> {
+    using Base = SingleTileScheduler<true, false, false, kBlock>;
+
+public:
+    using Params = typename Base::Params;
+    using WorkTileInfo = typename Base::WorkTileInfo;
+    using Base::Base;
+
+    static dim3 get_grid_shape(Params const& params, int) {
+        return {uint32_t(params.num_head), uint32_t(params.num_blocks), 1};
+    }
+
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& params) const {
+        int tile = int(blockIdx.y);
+        int start = __ld_smem(params.cu_seqlens);
+        for (int seq = 0; seq < params.num_batch; ++seq) {
+            int const end = __ld_smem(params.cu_seqlens + seq + 1);
+            int const count = cute::ceil_div(end - start, kBlock);
+            if (tile < count) { return {tile, int(blockIdx.x), seq, 0}; }
+            tile -= count;
+            start = end;
+        }
+        return {0, 0, -1, 0};
+    }
+};
+
 // One CTA owns each (Q head, K partition) for all tiles in that partition.
 template<int kBlockN>
 class BwdKeyPartitionScheduler {

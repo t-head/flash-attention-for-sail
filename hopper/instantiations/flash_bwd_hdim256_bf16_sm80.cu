@@ -80,9 +80,22 @@ void run_d256_pipelined_bwd(Flash_bwd_params& params, hggcStream_t stream) {
                       true, false, false, false, true, true,
                       1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
     } else {
-        run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
-                      true, false, false, true, false, true,
-                      1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
+        constexpr int kBlockN = 128;
+        // Keep the per-CTA sequence scan short and compact only sparse grids.
+        bool const compact_pack = params.cu_seqlens_k && params.b > 1 && params.b <= 8
+            && params.seqlen_q <= 4096 && params.seqlen_k <= 4096
+            && 2 * (cutlass::ceil_div(params.total_k, kBlockN) + params.b - 1)
+                <= params.b * cutlass::ceil_div(params.seqlen_k, kBlockN);
+        if (compact_pack) {
+            run_flash_bwd<89, 256, 64, kBlockN, cutlass::bfloat16_t,
+                          true, false, false, true, false, true,
+                          1, 2, false, false, false, 4, 4, 2, 2, false,
+                          false /*OrderedD256*/, false /*D256Batched*/, true /*CompactPack*/>(params, stream);
+        } else {
+            run_flash_bwd<89, 256, 64, kBlockN, cutlass::bfloat16_t,
+                          true, false, false, true, false, true,
+                          1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
+        }
     }
 }
 #endif
