@@ -42,6 +42,7 @@ template <int kNWarps, int Stages, bool Q_in_regs, class TileShape_MNK_, int kHe
         bool PackGQA_, bool Split_, class ElementSAux_, bool Is_QSA_=false
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
+          , bool DisableSkipRescale = false
           >
 struct CollectiveMainloopFwdSm80 {
 
@@ -146,7 +147,7 @@ struct CollectiveMainloopFwdSm80 {
 #ifdef USE_PPU
     // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
     // with FA4SkipRescaleO it is 1-4% slower on windowed training shapes.
-    static constexpr bool FA4SkipRescaleO = !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
+    static constexpr bool FA4SkipRescaleO = !DisableSkipRescale && !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
         (kBlockM >  16 && (ArchTag::kMinComputeCapability >= 89 || (kHeadDim != 64 && kHeadDim != 192) || (kHeadDim == 64 && kHeadDimV == 64 && kNWarps == 2 && !Q_in_regs && !Is_local))) ||   // prefill
         (kBlockM == 16 && (ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256))  // decode
     );
@@ -2081,7 +2082,8 @@ struct CollectiveMainloopFwdSm80 {
             }
         };
         apply_mask(n);
-        softmax.template max_get_scale_skip<true, true>(scores);
+        if constexpr (DisableSkipRescale) { softmax.template max_get_scale<true, true>(scores); }
+        else { softmax.template max_get_scale_skip<true, true>(scores); }
         softmax.template online_softmax<true, true>(scores);
         convert_p();
         int const masked_right = !(Is_causal || Is_local) ? n_max : BlockMN_t::get_n_block_min_causal_local_mask(
@@ -2103,19 +2105,17 @@ struct CollectiveMainloopFwdSm80 {
             if (n > n_min) { load_k(n - 1); }
             cute::cp_async_fence();
             end(phase);
-            if constexpr (Is_causal || Is_local) {
-                if (n >= masked_right || (Is_local && n < masked_left)) {
-                    apply_mask(n);
-                    auto scales = softmax.template max_get_scale<false, true>(scores);
-                    softmax.template online_softmax<false, true>(scores);
-                    softmax.rescale_o(output, scales);
-                    convert_p();
-                    continue;
-                }
+            bool const masked = (Is_causal || Is_local) && (n >= masked_right || (Is_local && n < masked_left));
+            if (masked) { apply_mask(n); }
+            if (DisableSkipRescale || masked) {
+                auto scales = softmax.template max_get_scale<false, true>(scores);
+                softmax.template online_softmax<false, true>(scores);
+                softmax.rescale_o(output, scales);
+            } else {
+                auto scales = softmax.template max_get_scale_skip<false, true>(scores);
+                softmax.template online_softmax<false, true>(scores);
+                if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
             }
-            auto scales = softmax.template max_get_scale_skip<false, true>(scores);
-            softmax.template online_softmax<false, true>(scores);
-            if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
             convert_p();
         }
         begin(n_tiles);
