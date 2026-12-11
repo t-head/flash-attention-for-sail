@@ -1311,6 +1311,81 @@ def test_flash_attn_bwd_seqused(packed, causal):
                 assert grad[batch, ls[batch]:].count_nonzero() == 0
 
 
+@pytest.mark.skipif(
+    DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
+    reason="requires backward and HD128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_flash_attn_hd128_bwd_varlen_and_deterministic(
+    dtype, causal, varlen, deterministic
+):
+    if (
+        varlen
+        and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE"
+    ):
+        pytest.skip("varlen disabled")
+    torch.manual_seed(109)
+    nheads, nheads_k, d = (24, 24, 128) if not causal else (16, 4, 128)
+    if varlen:
+        lens = [317, 193] if causal else [385, 261]
+        cu = torch.tensor(
+            [0, lens[0], sum(lens)], device="cuda", dtype=torch.int32
+        )
+        q = torch.randn(sum(lens), nheads, d, device="cuda", dtype=dtype)
+        k = torch.randn(sum(lens), nheads_k, d, device="cuda", dtype=dtype)
+        v = torch.randn(sum(lens), nheads_k, d, device="cuda", dtype=dtype)
+        dout = torch.randn_like(q)
+
+        def run():
+            inps = [x.detach().clone().requires_grad_() for x in (q, k, v)]
+            out = flash_attn_varlen_func(
+                *inps, cu, cu, max(lens), max(lens),
+                causal=causal, deterministic=deterministic,
+            )
+            return torch.autograd.grad(out, inps, dout)
+    else:
+        sq, sk = (512, 512) if causal else (384, 512)
+        q = torch.randn(1, sq, nheads, d, device="cuda", dtype=dtype)
+        k = torch.randn(1, sk, nheads_k, d, device="cuda", dtype=dtype)
+        v = torch.randn(1, sk, nheads_k, d, device="cuda", dtype=dtype)
+        dout = torch.randn_like(q)
+
+        def run():
+            inps = [x.detach().clone().requires_grad_() for x in (q, k, v)]
+            out = flash_attn_func(
+                *inps, causal=causal, deterministic=deterministic
+            )
+            return torch.autograd.grad(out, inps, dout)
+
+    grads = run()
+    if deterministic:
+        for g1, g2 in zip(grads, run()):
+            assert torch.equal(g1, g2)
+    slices = (
+        [(cu[i].item(), cu[i + 1].item()) for i in range(len(lens))]
+        if varlen else [(None, None)]
+    )
+    for s0, s1 in slices:
+        if varlen:
+            refs = [x[s0:s1].unsqueeze(0).float().requires_grad_()
+                    for x in (q, k, v)]
+            do_ref = dout[s0:s1].unsqueeze(0).float()
+        else:
+            refs = [x.float().requires_grad_() for x in (q, k, v)]
+            do_ref = dout.float()
+        o_ref, _ = attention_ref(*refs, causal=causal)
+        g_ref = torch.autograd.grad(o_ref, refs, do_ref)
+        for got, want in zip(grads, g_ref):
+            actual = got[s0:s1].float() if varlen else got.float()
+            target = want[0] if varlen else want
+            assert (actual - target).norm() < 0.02 * target.norm()
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.
