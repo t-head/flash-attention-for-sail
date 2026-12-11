@@ -192,6 +192,21 @@ struct Flash_fwd_params : public Qkv_params {
 #endif
 };
 
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+namespace flash {
+
+inline bool is_d256_training_fwd_shape(Flash_fwd_params const& params) {
+    return params.arch == 89 && params.is_bf16 && params.d == 256 && params.dv == 256
+        && params.h == 16 && params.h_k == 2;
+}
+
+} // namespace flash
+
+bool try_d256_training_fwd(Flash_fwd_params& params, hggcStream_t stream);
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 struct Flash_bwd_params : public Flash_fwd_params {
@@ -238,9 +253,26 @@ struct Flash_bwd_params : public Flash_fwd_params {
     index_t dq_accum_split_stride;
 };
 
-#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
-    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
-    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+// A CTA owns a contiguous range of K tiles in one or more packed heads.
+struct D256PackedBwdPlan {
+    static constexpr int MaxCtas = 64;
+    static constexpr int MaxGroups = 8 * 4;
+
+    struct Group {
+        int first_job, parts;
+    };
+    struct Job {
+        int batch, head, begin_n, end_n, part, dq_tile_offset;
+    };
+
+    int cta_jobs[MaxCtas + 1];
+    Group groups[MaxGroups];
+    Job jobs[MaxCtas + MaxGroups];
+};
+
 struct D256OrderedBwdWorkspace {
     float* dk_partials;
     float* dv_partials;
@@ -249,18 +281,20 @@ struct D256OrderedBwdWorkspace {
     int stats_head_stride;
     bool accumulate_kv = false;
     bool final_kv = true;
+    D256PackedBwdPlan const* pack_plan = nullptr;
+    int pack_ctas = 0;
 };
+int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
+void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int, int, int, bool, hggcStream_t);
+void prepare_d256_thd_chunks(int* chunks, int const* cu_seqlens, int count, int chunk_rows,
+                            hggcStream_t stream);
 void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);
 void run_d256_pipelined_bwd(Flash_bwd_params&, hggcStream_t);
+void launch_d256_ordered_sum(float* destination, float const* source, int elements, int groups,
+                             int parts, hggcStream_t stream, bool accumulate, int const* cu_seqlens_q);
 #endif
-
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-
-#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
-    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
-bool try_d256_training_fwd(Flash_fwd_params&, hggcStream_t);
-#endif
 
 template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA=false>
 void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream);

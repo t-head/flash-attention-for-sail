@@ -1,6 +1,7 @@
 import os
 import math
 import itertools
+import re
 
 import pytest
 import torch
@@ -1233,36 +1234,166 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
-requires_sm89_d256_varlen_backward = pytest.mark.skipif(
+requires_sm89_d256_forward = pytest.mark.skipif(
     cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
-    or DISABLE_BACKWARD or DISABLE_HDIM256
-    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
-    reason="requires PPU SM89 D256 varlen backward",
+    or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires PPU SM89 HD256",
 )
 
 
-@requires_sm89_d256_varlen_backward
-def test_d256_varlen_bwd_accumulator_contract():
-    seqlen = 32768
+def _d256_forward_with_dispatch_check(run, expected_team):
+    if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "FALSE") != "TRUE":
+        return run()
+    with torch.profiler.profile(activities=[
+        torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA,
+    ]) as profiler:
+        result = run()
+        torch.cuda.synchronize()
+    kernels = [event.name for event in profiler.events()
+               if event.device_type == torch.autograd.DeviceType.CUDA]
+    assert kernels, "the profiler did not record a device launch"
+    teams = [name for name in kernels if "FlashAttnFwdD256Team" in name]
+    if expected_team is None:
+        assert not teams
+    else:
+        packed, late_release = (str(flag).lower() for flag in expected_team)
+        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release}>"
+        assert any(re.search(specialization, name) for name in teams), kernels
+    return result
+
+
+@requires_sm89_d256_forward
+@pytest.mark.parametrize("layout,q_lengths,k_lengths", [
+    ("fixed", (2049, 2049), (2049, 2049)),
+    ("fixed", (129, 129), (65, 65)),
+    ("varlen", (1,), (1,)),
+    ("varlen", (8193,), (8193,)),
+    ("varlen", (129, 513, 2048), (129, 513, 2048)),
+    ("varlen", (129, 257, 1025), (0, 129, 1025)),
+    ("varlen", (8193, 8193), (8193, 8193)),
+])
+def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
+    torch.manual_seed(0)
     options = {"device": "cuda", "dtype": torch.bfloat16}
-    q = torch.randn(seqlen, 16, 256, **options)
-    k = torch.randn(seqlen, 2, 256, **options)
-    v = torch.randn_like(k)
-    cu = torch.tensor([0, seqlen], device=q.device, dtype=torch.int32)
-    out, lse = flash_attn_varlen_func(q, k, v, cu, cu, seqlen, seqlen, causal=True, return_attn_probs=True)
-    dout = torch.randn_like(out)
-    bwd_options = dict(cu_seqlens_q=cu, cu_seqlens_k=cu, max_seqlen_q=seqlen, max_seqlen_k=seqlen,
-                       is_causal=True, deterministic=True)
+    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": False, "return_attn_probs": True}
+    offsets_q = list(itertools.accumulate(q_lengths, initial=0))
+    if layout == "fixed":
+        q = torch.randn(len(q_lengths), q_lengths[0], 16, 256, **options)
+        k, v = (torch.randn(len(k_lengths), k_lengths[0], 2, 256, **options) for _ in range(2))
+        op, args = flash_attn_func, (q, k, v)
+    else:
+        offsets_k = list(itertools.accumulate(k_lengths, initial=0))
+        cu_q = torch.tensor(offsets_q, device="cuda", dtype=torch.int32)
+        cu_k = cu_q if q_lengths == k_lengths else torch.tensor(offsets_k, device="cuda", dtype=torch.int32)
+        q = torch.randn(offsets_q[-1], 16, 256, **options)
+        k, v = (torch.randn(offsets_k[-1], 2, 256, **options) for _ in range(2))
+        op, args = flash_attn_varlen_func, (q, k, v, cu_q, cu_k, max(q_lengths), max(k_lengths))
 
-    accumulators = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **bwd_options)[5:]
-    assert tuple(t.shape for t in accumulators) == (
-        (16, (seqlen + 64) * 256), (2, seqlen + 128, 256), (2, seqlen + 128, 256)
+    packed = layout == "varlen" and len(q_lengths) > 1
+    output, lse = _d256_forward_with_dispatch_check(
+        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192),
     )
-    assert all(t.dtype == torch.float32 for t in accumulators)
-    del accumulators
+    again, lse_again = op(*args, **kwargs)
+    reference, reference_lse = op(*args, **kwargs, sm_margin=1)
+    assert torch.equal(output.view(torch.int16), again.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), lse_again.view(torch.int32))
+    delta = torch.linalg.vector_norm(output.float() - reference.float())
+    assert delta <= 0.004 * torch.linalg.vector_norm(reference.float())
+    torch.testing.assert_close(lse, reference_lse, rtol=0.0005, atol=0.002)
 
-    result = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **bwd_options, return_accumulators=False)
-    assert result[5:] == (None, None, None)
+    for batch, (sq, sk) in enumerate(zip(q_lengths, k_lengths)):
+        masked_rows = max(sq - sk, 0)
+        if masked_rows == 0:
+            continue
+        if layout == "fixed":
+            masked_out, masked_lse = output[batch, :masked_rows], lse[batch, :, :masked_rows]
+        else:
+            rows = slice(offsets_q[batch], offsets_q[batch] + masked_rows)
+            masked_out, masked_lse = output[rows], lse[:, rows]
+        assert torch.count_nonzero(masked_out).item() == 0
+        assert torch.isneginf(masked_lse).all().item()
+
+
+@requires_sm89_d256_forward
+@pytest.mark.parametrize("batch", [65535, 65536])
+def test_d256_training_fwd_grid_z_limit(batch):
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    q = torch.zeros(1, 2, 16, 256, **options).expand(batch, -1, -1, -1)
+    k = torch.zeros(1, 2, 2, 256, **options).expand(batch, -1, -1, -1)
+    v = torch.zeros(1, 2, 2, 256, **options)
+    v[:, 1].fill_(2)
+    v = v.expand(batch, -1, -1, -1)
+    expected_team = (False, False) if batch == 65535 else None
+    output, lse = _d256_forward_with_dispatch_check(
+        lambda: flash_attn_func(q, k, v, causal=True, num_splits=1, pack_gqa=False, return_attn_probs=True),
+        expected_team,
+    )
+    expected_out = torch.tensor([0, 1], **options).view(1, 2, 1, 1).expand(2, 2, 16, 256)
+    expected_lse = torch.tensor([0., math.log(2)], device="cuda").view(1, 1, 2).expand(2, 16, 2)
+    torch.testing.assert_close(output[[0, -1]], expected_out, rtol=0, atol=0)
+    torch.testing.assert_close(lse[[0, -1]], expected_lse, rtol=0, atol=1e-5)
+
+
+def test_flash3_bw_compatibility() -> None:
+    # Let's try to always stay backward compatible! This will make life easier
+    # for downstream libaries, users, and exported models.
+    # 1/ Instead of removing arguments, error out if their value is no longer supported
+    # 2/ When adding arguments, add them at the end with a default value
+    assert torch.ops.flash_attn_3.fwd.default._schema.is_backward_compatible_with(parse_schema(
+        "flash_attn_3::fwd(Tensor q, Tensor k, Tensor v, Tensor(k_new!)? k_new=None, "
+        "Tensor(v_new!)? v_new=None, Tensor? q_v=None, Tensor(out!)? out=None, "
+        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, "
+        "Tensor? cu_seqlens_k_new=None, Tensor? seqused_q=None, Tensor? seqused_k=None, "
+        "int? max_seqlen_q=None, int? max_seqlen_k=None, Tensor? page_table=None, "
+        "Tensor? kv_batch_idx=None, Tensor? leftpad_k=None, Tensor? rotary_cos=None, Tensor? rotary_sin=None, "
+        "Tensor? seqlens_rotary=None, Tensor? q_descale=None, Tensor? k_descale=None, Tensor? v_descale=None, "
+        "float? softmax_scale=None, bool is_causal=False, int window_size_left=-1, int window_size_right=-1, "
+        "int attention_chunk=0, float softcap=0., bool is_rotary_interleaved=False, "
+        "Tensor? scheduler_metadata=None, int num_splits=0, bool? pack_gqa=None, int sm_margin=0) "
+        "-> (Tensor(out!), Tensor, Tensor, Tensor)"
+    ))
+    assert torch.ops.flash_attn_3.bwd.default._schema.is_backward_compatible_with(parse_schema(
+        "flash_attn_3::bwd(Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse, "
+        "Tensor(dq!)? dq=None, Tensor(dk!)? dk=None, Tensor(dv!)? dv=None, Tensor? cu_seqlens_q=None, "
+        "Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, Tensor? seqused_k=None, int? max_seqlen_q=None, "
+        "int? max_seqlen_k=None, float? softmax_scale=None, bool is_causal=False, int window_size_left=-1, "
+        "int window_size_right=-1, float softcap=0., bool deterministic=False, int sm_margin=0) "
+        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)"
+    ))
+    assert torch.ops.flash_attn_3.fwd_combine.default._schema.is_backward_compatible_with(parse_schema(
+        "flash_attn_3::fwd_combine(Tensor out_partial, Tensor lse_partial, Tensor(out!)? out=None, "
+        "ScalarType? out_dtype=None) -> (Tensor(out!), Tensor)"
+    ))
+    assert torch.ops.flash_attn_3.get_scheduler_metadata.default._schema.is_backward_compatible_with(parse_schema(
+        "flash_attn_3::get_scheduler_metadata(int batch_size, int max_seqlen_q, int max_seqlen_k, "
+        "int num_heads, int num_heads_k, int headdim, int headdim_v, ScalarType qkv_dtype, Tensor seqused_k, "
+        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? cu_seqlens_k_new=None, "
+        "Tensor? seqused_q=None, Tensor? leftpad_k=None, int? page_size=None, int max_seqlen_k_new=0, "
+        "bool is_causal=False, int window_size_left=-1, int window_size_right=-1, "
+        "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
+        "int sm_margin=0) -> Tensor"
+    ))
+
+
+def test_flash3_bwd_public_schema():
+    expected = parse_schema(
+        "flash_attn_3::bwd(Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse, "
+        "Tensor(dq!)? dq=None, Tensor(dk!)? dk=None, Tensor(dv!)? dv=None, Tensor? cu_seqlens_q=None, "
+        "Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, Tensor? seqused_k=None, int? max_seqlen_q=None, "
+        "int? max_seqlen_k=None, float? softmax_scale=None, bool is_causal=False, int window_size_left=-1, "
+        "int window_size_right=-1, float softcap=0., bool deterministic=False, int sm_margin=0) "
+        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)"
+    )
+    assert str(torch.ops.flash_attn_3.bwd.default._schema) == str(expected)
+
+
+requires_sm89_d256_varlen_backward = pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_BACKWARD or DISABLE_HDIM256
+    or os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_BWD", "FALSE") != "TRUE"
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires the opt-in PPU SM89 D256 backward path",
+)
 
 
 @requires_sm89_d256_varlen_backward
@@ -1270,7 +1401,7 @@ def test_d256_varlen_bwd_distinct_cu_seqlens():
     torch.random.manual_seed(0)
     capacity = 32768
     live_q = capacity - 128
-    options = {"device": "cuda", "dtype": torch.bfloat16}
+    options = {"device": "cuda", "dtype": torch.bfloat16, "requires_grad": True}
     q, k, v = (torch.randn(capacity, heads, 256, **options) for heads in (16, 2, 2))
     cu_q = torch.tensor([0, live_q], device=q.device, dtype=torch.int32)
     cu_k = torch.tensor([0, capacity], device=q.device, dtype=torch.int32)
@@ -1279,18 +1410,20 @@ def test_d256_varlen_bwd_distinct_cu_seqlens():
     # causal alignment, the first Q tile already sees the second K partition.
     out, lse = flash_attn_varlen_func(
         q, k, v, cu_q, cu_k, capacity, capacity, causal=True, pack_gqa=False,
-        sm_margin=1, return_attn_probs=True,
+        sm_margin=1, deterministic=True, return_attn_probs=True,
     )
     dout = torch.randn_like(out)
     options = dict(
         cu_seqlens_q=cu_q, cu_seqlens_k=cu_k, max_seqlen_q=capacity,
         max_seqlen_k=capacity, is_causal=True, deterministic=True,
     )
-    reference = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options, return_accumulators=True)[:3]
-    actual = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options, return_accumulators=False)
-    assert actual[5:] == (None, None, None)
+    with torch.no_grad():
+        reference = torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, **options)
+    assert len(reference) == 8
+    assert all(t.dtype == torch.float32 for t in reference[5:])
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
     for name, tensor, expected in zip(
-        ("dQ", "dK", "dV"), (actual[0][:live_q], actual[1], actual[2]),
+        ("dQ", "dK", "dV"), (dq[:live_q], dk, dv),
         (reference[0][:live_q], reference[1], reference[2]),
     ):
         assert torch.equal(tensor.view(torch.int16), expected.view(torch.int16)), name
@@ -1321,6 +1454,75 @@ def _assert_d256_bitwise(actual, reference):
     for name, tensor, expected in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
         bits = torch.int32 if tensor.dtype == torch.float32 else torch.int16
         assert torch.equal(tensor.contiguous().view(bits), expected.contiguous().view(bits)), name
+
+
+@pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_BACKWARD or DISABLE_HDIM256
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires PPU SM89 D256 varlen backward",
+)
+@pytest.mark.parametrize("q_lengths,seqlen_k,causal", [
+    pytest.param((257,), 257, True, id="b1-causal"),
+    pytest.param((129, 257), 385, True, id="b2-causal"),
+    pytest.param((129, 257), 385, False, id="b2-full"),
+    pytest.param((63, 64), 128, True, id="b2-tile-boundaries"),
+    pytest.param((257, 65), 129, True, id="b2-q-longer-than-k"),
+    pytest.param((129, 0, 257), 131, True, id="b3-empty-query"),
+    pytest.param((1, 63, 64, 65), 129, False, id="b4-full"),
+])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_d256_varlen_bwd_packed_q_fixed_kv(q_lengths, seqlen_k, causal, deterministic):
+    torch.random.manual_seed(0)
+    batch_size, max_seqlen_q = len(q_lengths), max(q_lengths)
+    q_offsets = list(itertools.accumulate(q_lengths, initial=0))
+    options = dict(device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    q = torch.randn(q_offsets[-1], 16, 256, **options)
+    k, v = (torch.randn(batch_size, seqlen_k, 2, 256, **options) for _ in range(2))
+    cu_q = torch.tensor(q_offsets, device=q.device, dtype=torch.int32)
+    dout = torch.randn_like(q)
+
+    def step():
+        out, lse = flash_attn_varlen_func(
+            q, k, v, cu_q, None, max_seqlen_q, seqlen_k,
+            causal=causal, deterministic=deterministic, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, (q, k, v), dout)
+
+    actual = step()
+    if deterministic:
+        for _ in range(3):
+            _assert_d256_bitwise(actual, step())
+
+    # Each public gradient buffer has its own batch stride and untouched padding.
+    dk_storage = k.new_full((batch_size, seqlen_k + 1, 2, 256), float("nan"))
+    dv_storage = v.new_full((batch_size, seqlen_k + 2, 2, 256), float("nan"))
+    dk = dk_storage[:, :seqlen_k]
+    dv = dv_storage[:, :seqlen_k]
+    with torch.no_grad():
+        public = torch.ops.flash_attn_3.bwd(
+            dout, q, k, v, *actual[:2], dk=dk, dv=dv, cu_seqlens_q=cu_q,
+            max_seqlen_q=max_seqlen_q, max_seqlen_k=seqlen_k,
+            is_causal=causal, deterministic=deterministic,
+        )
+    assert len(public) == 8
+    assert public[1].data_ptr() == dk.data_ptr() and public[2].data_ptr() == dv.data_ptr()
+    assert dk_storage[:, seqlen_k:].isnan().all()
+    assert dv_storage[:, seqlen_k:].isnan().all()
+    if deterministic:
+        _assert_d256_bitwise(actual, (*actual[:2], *public[:3]))
+
+    q_ref, k_ref, v_ref = (t.detach().float().cpu().requires_grad_() for t in (q, k, v))
+    out_ref = torch.cat([
+        attention_ref(q_batch.unsqueeze(0), k_ref[i:i + 1], v_ref[i:i + 1], causal=causal)[0].squeeze(0)
+        for i, q_batch in enumerate(q_ref.split(q_lengths))
+    ])
+    grads_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), dout.float().cpu())
+    _assert_d256_close(actual[0], out_ref.to(q.device), "out")
+    for name, grad, public_grad, ref in zip(("dQ", "dK", "dV"), actual[2:], public[:3], grads_ref):
+        ref = ref.to(q.device)
+        _assert_d256_close(grad, ref, name)
+        _assert_d256_close(public_grad, ref, f"public {name}")
 
 
 @requires_sm89_d256_varlen_backward
@@ -1397,7 +1599,6 @@ def test_d256_packed_varlen_training(q_lengths, k_lengths, deterministic):
         ref_grads = torch.ops.flash_attn_3.bwd(
             dout, *qkv, ref_out, ref_lse, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
             max_seqlen_q=max_q, max_seqlen_k=max_k, is_causal=True, deterministic=True,
-            return_accumulators=True,
         )[:3]
     actual = step()
     torch.testing.assert_close(actual[1], ref_lse, rtol=1e-5, atol=1e-4)
@@ -1514,14 +1715,14 @@ def test_d256_varlen_training_numerics(seqlen, deterministic):
     cu = torch.tensor([0, seqlen], device=qkv[0].device, dtype=torch.int32)
     dout = torch.randn_like(qkv[0])
 
-    # Reserve a CU to force the general forward path. Request the legacy
-    # accumulator buffers to force the general backward path for the oracle.
+    # Reserve a CU for the general forward path and use the public backward
+    # operator for the oracle.
     with torch.no_grad():
         ref_out, ref_lse = _d256_varlen_forward(qkv, cu, deterministic=True, sm_margin=1)
         ref_grads = torch.ops.flash_attn_3.bwd(
             dout, *qkv, ref_out, ref_lse, cu_seqlens_q=cu, cu_seqlens_k=cu,
             max_seqlen_q=seqlen, max_seqlen_k=seqlen, is_causal=True,
-            deterministic=True, return_accumulators=True,
+            deterministic=True,
         )[:3]
 
     def check(gradient):
@@ -1545,44 +1746,3 @@ def test_d256_varlen_training_numerics(seqlen, deterministic):
         offset_dout.copy_(dout)
         assert offset_dout.is_contiguous() and offset_dout.data_ptr() % 16 != 0
         check(offset_dout)
-
-
-def test_flash3_bw_compatibility() -> None:
-    # Let's try to always stay backward compatible! This will make life easier
-    # for downstream libaries, users, and exported models.
-    # 1/ Instead of removing arguments, error out if their value is no longer supported
-    # 2/ When adding arguments, add them at the end with a default value
-    assert torch.ops.flash_attn_3.fwd.default._schema.is_backward_compatible_with(parse_schema(
-        "flash_attn_3::fwd(Tensor q, Tensor k, Tensor v, Tensor(k_new!)? k_new=None, "
-        "Tensor(v_new!)? v_new=None, Tensor? q_v=None, Tensor(out!)? out=None, "
-        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, "
-        "Tensor? cu_seqlens_k_new=None, Tensor? seqused_q=None, Tensor? seqused_k=None, "
-        "int? max_seqlen_q=None, int? max_seqlen_k=None, Tensor? page_table=None, "
-        "Tensor? kv_batch_idx=None, Tensor? leftpad_k=None, Tensor? rotary_cos=None, Tensor? rotary_sin=None, "
-        "Tensor? seqlens_rotary=None, Tensor? q_descale=None, Tensor? k_descale=None, Tensor? v_descale=None, "
-        "float? softmax_scale=None, bool is_causal=False, int window_size_left=-1, int window_size_right=-1, "
-        "int attention_chunk=0, float softcap=0., bool is_rotary_interleaved=False, "
-        "Tensor? scheduler_metadata=None, int num_splits=0, bool? pack_gqa=None, int sm_margin=0) "
-        "-> (Tensor(out!), Tensor, Tensor, Tensor)"
-    ))
-    assert torch.ops.flash_attn_3.bwd.default._schema.is_backward_compatible_with(parse_schema(
-        "flash_attn_3::bwd(Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse, "
-        "Tensor(dq!)? dq=None, Tensor(dk!)? dk=None, Tensor(dv!)? dv=None, Tensor? cu_seqlens_q=None, "
-        "Tensor? cu_seqlens_k=None, Tensor? seqused_q=None, Tensor? seqused_k=None, int? max_seqlen_q=None, "
-        "int? max_seqlen_k=None, float? softmax_scale=None, bool is_causal=False, int window_size_left=-1, "
-        "int window_size_right=-1, float softcap=0., bool deterministic=False, int sm_margin=0) "
-        "-> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)"
-    ))
-    assert torch.ops.flash_attn_3.fwd_combine.default._schema.is_backward_compatible_with(parse_schema(
-        "flash_attn_3::fwd_combine(Tensor out_partial, Tensor lse_partial, Tensor(out!)? out=None, "
-        "ScalarType? out_dtype=None) -> (Tensor(out!), Tensor)"
-    ))
-    assert torch.ops.flash_attn_3.get_scheduler_metadata.default._schema.is_backward_compatible_with(parse_schema(
-        "flash_attn_3::get_scheduler_metadata(int batch_size, int max_seqlen_q, int max_seqlen_k, "
-        "int num_heads, int num_heads_k, int headdim, int headdim_v, ScalarType qkv_dtype, Tensor seqused_k, "
-        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_k=None, Tensor? cu_seqlens_k_new=None, "
-        "Tensor? seqused_q=None, Tensor? leftpad_k=None, int? page_size=None, int max_seqlen_k_new=0, "
-        "bool is_causal=False, int window_size_left=-1, int window_size_right=-1, "
-        "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
-        "int sm_margin=0) -> Tensor"
-    ))

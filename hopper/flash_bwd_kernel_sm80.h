@@ -45,6 +45,10 @@ struct BwdSmemBudget<89> {
     static constexpr int kBudgetBytes = 128 * 1024;
 };
 
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+#endif
+
 template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
 class FlashAttnBwdSm80 {
 
@@ -82,6 +86,7 @@ public:
     static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
 
     // Kernel level shared memory storage
+#ifdef FLASHATTENTION_D256_BWD
     struct CUTE_ALIGNAS(128) TensorStorage {
         union {
             typename CollectiveMainloop::TensorStorage mainloop;
@@ -98,6 +103,19 @@ public:
     };
     using SharedStorage = std::conditional_t<CollectiveMainloop::DirectRowStats,
         SharedStorageWithoutScheduler, SharedStorageWithScheduler>;
+#else
+    struct SharedStorage {
+        struct CUTE_ALIGNAS(128) TensorStorage {
+            union {
+                typename CollectiveMainloop::TensorStorage mainloop;
+                typename CollectiveEpilogue::TensorStorage epilogue;
+            };
+        } tensors;
+
+        alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
+
+    };
+#endif
 
     // Pad the per-block dynamic smem request up to the arch's budget; never shrink below
     // what SharedStorage actually occupies.
@@ -108,9 +126,11 @@ public:
         SmemBudget::kPadToBudget && int(sizeof(SharedStorage)) < SmemBudget::kBudgetBytes
             ? SmemBudget::kBudgetBytes
             : int(sizeof(SharedStorage));
+#ifdef FLASHATTENTION_D256_BWD
 
     static_assert(!CollectiveMainloop::DirectRowStats || SharedStorageSize <= 256 * 1024,
                   "D256 two-stage backward must fit in one PPU shared-memory allocation");
+#endif
 
     // Device side arguments
     struct Arguments {
@@ -180,6 +200,7 @@ public:
         CollectiveMainloop mainloop;
         CollectiveEpilogue epilogue;
 
+#ifdef FLASHATTENTION_D256_BWD
         auto* scheduler_storage = [&] {
             if constexpr (CollectiveMainloop::DirectRowStats) {
                 return static_cast<typename TileScheduler::SharedStorage*>(nullptr);
@@ -188,6 +209,9 @@ public:
             }
         }();
         TileScheduler scheduler(scheduler_storage);
+#else
+        TileScheduler scheduler(reinterpret_cast<typename TileScheduler::SharedStorage*>(&shared_storage.smem_scheduler));
+#endif
         // Initialize matmul objects.
         TiledMmadKV tiled_mma_dKV;
 
@@ -207,6 +231,7 @@ public:
             // dK and dV output accumulator.
             Tensor tdKrdK = partition_fragment_C(tiled_mma_dKV, select<!dKV_swapAB ? 1 : 2, !dKV_swapAB? 2 : 1>(TileShape_MNK{}));
             Tensor tdVrdV = partition_fragment_C(tiled_mma_dKV, select<!dKV_swapAB ? 1 : 2, !dKV_swapAB? 2 : 1>(TileShape_MNK{}));
+#ifdef FLASHATTENTION_D256_BWD
             bool const tile_valid = [&] {
                 if constexpr (CollectiveMainloop::OwnsDqPartition) {
                     return mainloop.mma(params.mainloop, tdKrdK, tdVrdV, threadIdx.x,
@@ -216,6 +241,10 @@ public:
                                         block_coord, shared_storage);
                 }
             }();
+#else
+            bool tile_valid = mainloop.mma(params.mainloop, tdKrdK, tdVrdV, threadIdx.x,
+                                           block_coord, shared_storage);
+#endif
             scheduler.prefetch_next_work(params.scheduler, work_tile_info);
             if (tile_valid) {
                 epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
@@ -228,5 +257,9 @@ public:
     }
 
 };
+
+#ifdef FLASHATTENTION_D256_BWD
+} // namespace d256_bwd
+#endif
 
 } // namespace flash

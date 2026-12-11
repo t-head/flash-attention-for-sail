@@ -18,7 +18,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen>
+template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false, bool LocalStats = false>
 class FlashAttnBwdPreprocess {
 
 public:
@@ -211,8 +211,9 @@ public:
             dP_sum(mi) = flash::Allreduce<kGmemThreadsPerRow>::run(dP_sum_cur, sum_op);
         }
 
+        int const stats_offset = LocalStats ? 0 : seqlen_info.offset_padded;
         Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_dPsum, params.stride_dPsum)(_, bidh, !is_varlen ? bidb : 0);
-        Tensor gdPsum = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded), mdPsum), Shape<Int<kBlockM>>{}, make_coord(m_block));
+        Tensor gdPsum = local_tile(cute::domain_offset(make_coord(stats_offset), mdPsum), Shape<Int<kBlockM>>{}, make_coord(m_block));
         if (get<1>(tOcO(_0{}, _0{}, _0{})) == 0) {
             #pragma unroll
             for (int mi = 0; mi < size(dP_sum); ++mi) {
@@ -223,7 +224,7 @@ public:
 
         int const seqlen_rounded = cute::round_up(seqlen_o, kBlockM);
         Tensor mLSElog2 = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_dPsum, params.stride_LSE_log2)(_, bidh, !is_varlen ? bidb : 0);
-        Tensor gLSElog2 = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded), mLSElog2), Shape<Int<kBlockM>>{}, make_coord(m_block));
+        Tensor gLSElog2 = local_tile(cute::domain_offset(make_coord(stats_offset), mLSElog2), Shape<Int<kBlockM>>{}, make_coord(m_block));
         if (thread_idx < seqlen_rounded - m_block * kBlockM && thread_idx < kBlockM) {
             gLSElog2(thread_idx) = lse == -INFINITY ? 0.f : lse * float(M_LOG2E);
         }
@@ -242,7 +243,10 @@ public:
         if (params.dq_semaphore != nullptr && thread_idx == 0) {
             int const num_batch = params.num_batch;
             int const num_head = get<2>(params.shape_O);
-            params.dq_semaphore[bidh + bidb * num_head + m_block * num_head * num_batch] = 0;
+            auto const bh = static_cast<int64_t>(bidb) * num_head + bidh;
+            auto const offset = HeadMajorDqFlags ? bh * gridDim.x + m_block
+                                                 : bh + static_cast<int64_t>(m_block) * num_head * num_batch;
+            params.dq_semaphore[offset] = 0;
         }
 
     }

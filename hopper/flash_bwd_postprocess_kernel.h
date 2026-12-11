@@ -26,8 +26,16 @@ using namespace cute;
 // atomicAdd destination across threads is not reliable on PPU), so the un-permutation happens here,
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+#endif
+
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
-          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false>
+#ifdef FLASHATTENTION_D256_BWD
+          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false, bool LocalAccum = false, bool ParallelDq = false, bool CausalDq = true>
+#else
+          bool Defer_CVT_HeaddimSwap = false>
+#endif
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -152,6 +160,10 @@ public:
         float const softmax_scale;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+#ifdef FLASHATTENTION_D256_BWD
+        D256PackedBwdPlan const* pack_plan = nullptr;
+        int causal_offset = 0;
+#endif
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -193,6 +205,7 @@ public:
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
 
         // Step 1: load dQaccum from gmem to smem
+#ifdef FLASHATTENTION_D256_BWD
         if constexpr (OrderedDq) {
             constexpr int parts = 9;
             constexpr int key_tile = 128;
@@ -201,32 +214,65 @@ public:
             const auto* source = reinterpret_cast<const float4*>(params.ptr_dQaccum);
             auto* destination = reinterpret_cast<float4*>(shared_storage.smem_dqacc.data());
             const int heads = get<1>(params.shape_dQaccum);
-            const int64_t tile = int64_t(m_block) * tile_vectors;
-            const int64_t first = (tile * heads + bidh * tile_vectors) * parts;
-            constexpr int part_stride = tile_vectors;
-            // Dense phases clear scratch before the first query chunk. Each
-            // later chunk starts after all nine partitions have become active.
-            const int last_valid_part = is_varlen ? m_block * kBlockM / key_tile : parts - 1;
-            #pragma unroll
-            for (int i = thread_idx; i < tile_vectors; i += kNThreads) {
-                const float4* first_part = source + first + i;
-                float4 sum = first_part[0];
+            if constexpr (ParallelDq) {
+                constexpr int vectors_per_thread = tile_vectors / kNThreads;
+                static_assert(tile_vectors % kNThreads == 0);
+                auto const* group = &params.pack_plan->groups[bidb * heads + bidh];
+                int const planes = __ld_smem(&group->parts);
+                auto const* jobs = params.pack_plan->jobs + __ld_smem(&group->first_job);
+                auto const* first = source + (int64_t(__ld_smem(&jobs[0].dq_tile_offset)) + m_block) * tile_vectors;
+                float4 sum[vectors_per_thread];
                 #pragma unroll
-                for (int part = 1; part < parts; ++part) {
-                    const float4 x = part <= last_valid_part ? first_part[part * part_stride]
-                                                            : make_float4(0.f, 0.f, 0.f, 0.f);
-                    sum.x += x.x;
-                    sum.y += x.y;
-                    sum.z += x.z;
-                    sum.w += x.w;
+                for (int i = 0; i < vectors_per_thread; ++i) {
+                    sum[i] = first[thread_idx + i * kNThreads];
                 }
-                destination[i] = sum;
+                for (int part = 1; part < planes; ++part) {
+                    int const begin_m = CausalDq ? __ld_smem(&jobs[part].begin_n) * (key_tile / kBlockM) : 0;
+                    if constexpr (CausalDq) {
+                        if (m_block < begin_m) { break; }
+                    }
+                    auto const* plane = source
+                        + (int64_t(__ld_smem(&jobs[part].dq_tile_offset)) + m_block - begin_m) * tile_vectors;
+                    #pragma unroll
+                    for (int i = 0; i < vectors_per_thread; ++i) {
+                        float4 const x = plane[thread_idx + i * kNThreads];
+                        sum[i].x += x.x;
+                        sum[i].y += x.y;
+                        sum[i].z += x.z;
+                        sum[i].w += x.w;
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < vectors_per_thread; ++i) {
+                    destination[thread_idx + i * kNThreads] = sum[i];
+                }
+            } else {
+                int64_t const first = (int64_t(m_block) * heads + bidh) * tile_vectors * parts;
+                // A THD chunk can start after the beginning of the K prefix.
+                int const last_valid_part = is_varlen
+                    ? (m_block * kBlockM + params.causal_offset) / key_tile : parts - 1;
+                #pragma unroll
+                for (int i = thread_idx; i < tile_vectors; i += kNThreads) {
+                    const float4* first_part = source + first + i;
+                    float4 sum = first_part[0];
+                    #pragma unroll
+                    for (int part = 1; part < parts; ++part) {
+                        float4 const x = part <= last_valid_part
+                            ? first_part[part * tile_vectors] : make_float4(0.f, 0.f, 0.f, 0.f);
+                        sum.x += x.x;
+                        sum.y += x.y;
+                        sum.z += x.z;
+                        sum.w += x.w;
+                    }
+                    destination[i] = sum;
+                }
             }
             __syncthreads();
         } else {
             Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                           params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
-            Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
+            int const accum_offset = LocalAccum ? 0 : seqlen_info.offset_padded;
+            Tensor gdQaccum = local_tile(domain_offset(make_coord(accum_offset * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
 #ifndef FLASHATTENTION_DISABLE_SM90
             if constexpr (IsSm90) {  // Use BulkCopy
                 static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
@@ -256,6 +302,39 @@ public:
                 __syncthreads();
 #endif
         }
+#else
+        Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
+                                      params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
+        Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
+#ifndef FLASHATTENTION_DISABLE_SM90
+        if constexpr (IsSm90) {  // Use BulkCopy
+            static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
+            auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
+            // if (thread0()) { print(gdQaccum); printf("\n"); print(sdQaccum_flat); printf("\n"); }
+            if (thread_idx == 0) {
+                shared_storage.barrier_dQaccum.init(1 /*numThreads*/);
+                shared_storage.barrier_dQaccum.arrive_and_expect_tx(TmaTransactionBytesdQaccum);
+                copy(bulk_copy.with(*reinterpret_cast<uint64_t*>(&shared_storage.barrier_dQaccum)), gdQaccum, sdQaccum_flat);
+            }
+            __syncthreads();
+            shared_storage.barrier_dQaccum.wait(0);
+        } else {
+            G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+            __syncthreads();
+        }
+#else
+        G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+            __syncthreads();
+#endif
+#endif
 
         // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
 
@@ -325,5 +404,9 @@ public:
     }
 
 };
+
+#ifdef FLASHATTENTION_D256_BWD
+} // namespace d256_bwd
+#endif
 
 } // namespace flash

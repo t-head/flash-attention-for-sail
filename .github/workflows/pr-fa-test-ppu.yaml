@@ -98,6 +98,12 @@ jobs:
         runner: ${{ fromJson(inputs.matrix || '["ZW-810E","ZW-M890P"]') }}
         # v2.8.2 additionally tests FA3 and the standalone Holmes raw ABI; `variants` overrides the default set.
         variant: ${{ fromJson(inputs.variants || (inputs.version == 'v2.8.2' && '["fa2", "fa3", "holmes", "holmes-fa3"]' || '["fa2"]')) }}
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && inputs.version == 'v2.8.2' &&
+                inputs.source_mode == 'flash-attention' &&
+                contains(fromJSON(inputs.matrix || '["ZW-810E","ZW-M890P"]'), 'ZW-M890P') &&
+                contains(fromJSON(inputs.variants || '["fa3"]'), 'fa3') &&
+                '[{"runner":"ZW-M890P","variant":"fa3-d256-fwd"}]' || '[]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,6 +126,9 @@ jobs:
           node_selector: "board-type=${{ matrix.runner }}"
           namespace: ppu-sched
           timeout_minutes: 420
+          # NAS roots are read-only by cluster-run policy; the per-run result
+          # base lives outside the run working directory -> explicit rw.
+          host_volumes: /wl_nas/devops/flash-attention-ci/${{ inputs.version }}/${{ github.run_id }}/${{ github.run_attempt }}:/mnt/wl_nas/devops/flash-attention-ci/${{ inputs.version }}/${{ github.run_id }}/${{ github.run_attempt }}:rw
           command: |
             set -ex
             # The image points pip and github.com at unreachable internal mirrors. Fix these
@@ -198,10 +207,13 @@ jobs:
             pip install "setuptools==75.8.0" "packaging==24.2" psutil ninja
             VARIANT="${{ matrix.variant }}"
             VARIANT_UPPER="${VARIANT^^}"
-            if [[ "$VARIANT" == "fa3" ]]; then
+            if [[ "$VARIANT" == fa3* ]]; then
               BUILD_DIR="/workspace/source/hopper"
             else
               BUILD_DIR="/workspace/source"
+            fi
+            if [[ "$VARIANT" == "fa3-d256-fwd" ]]; then
+              export FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD="TRUE"
             fi
             LOG_FILE="$BUILD_DIR/build_${VARIANT}.log"
             ERROR_LOG="$BUILD_DIR/error_${VARIANT}.log"
@@ -244,7 +256,7 @@ jobs:
             # package as already installed and silently skips the wheel (so flash_attn_3._C is missing).
             rm -rf "$BUILD_DIR"/*.egg-info
             pip install "$BUILD_DIR"/dist/*.whl
-            if [[ "$VARIANT" == "fa3" ]]; then
+            if [[ "$VARIANT" == fa3* ]]; then
               pip show -f flash-attn-3 || true
               export PYTHONPATH="/workspace/source/hopper"
             else
@@ -262,6 +274,16 @@ jobs:
             python .github/workflows/scripts/pr-run-fa-ut.py \
               --caselist "$CASELIST" --suite "$VARIANT" --output "$RESULT_FILE"
             TEST_EXIT_CODE=$?
+            if [[ "$VARIANT" == "fa3-d256-fwd" && "$TEST_EXIT_CODE" -eq 0 ]]; then
+              python3 - "$RESULT_FILE" <<'PY' || TEST_EXIT_CODE=$?
+            import sys
+            import xml.etree.ElementTree as ET
+
+            cases = list(ET.parse(sys.argv[1]).iter("testcase"))
+            if not cases or any(case.find("skipped") is not None for case in cases):
+                sys.exit("The HD256 forward opt-in suite must run without skips.")
+            PY
+            fi
             # Record the runtime environment alongside the JUnit report.
             python3 .github/workflows/scripts/generate-env-info.py \
               --docker-image "${{ env.SAIL_IMAGE }}" \

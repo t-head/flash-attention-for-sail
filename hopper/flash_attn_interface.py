@@ -14,13 +14,7 @@ import flash_attn_3._C # Registers operators with PyTorch
 
 flash_attn_3_cuda = torch.ops.flash_attn_3
 
-# The Python backward uses the output gradients and row statistics only.
-# Older extensions do not accept the accumulator opt-out.
-_bwd_accumulator_options = (
-    {"return_accumulators": False}
-    if any(arg.name == "return_accumulators" for arg in flash_attn_3_cuda.bwd.default._schema.arguments)
-    else {}
-)
+_bwd_autograd = getattr(flash_attn_3_cuda, "_bwd_autograd", None)
 
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
@@ -279,7 +273,9 @@ def _flash_attn_backward(
 ) -> torch.Tensor:
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
-    return flash_attn_3_cuda.bwd(
+    use_d256 = _bwd_autograd is not None and q.shape[-1] == v.shape[-1] == 256
+    bwd = _bwd_autograd if use_d256 else flash_attn_3_cuda.bwd
+    result = bwd(
         dout,
         q,
         k,
@@ -302,8 +298,8 @@ def _flash_attn_backward(
         softcap,
         deterministic,
         sm_margin,
-        **_bwd_accumulator_options,
-    )[3]
+    )
+    return result if use_d256 else result[3]
 
 
 @torch.library.register_fake("flash_attn_3_ops::_flash_attn_backward")

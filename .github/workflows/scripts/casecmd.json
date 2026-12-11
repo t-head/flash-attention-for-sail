@@ -15,19 +15,25 @@
     "tests/test_flash_attn.py::test_flash_attn_varlen_output",
     "tests/test_flash_attn.py::test_flash_attn_varlen_qkvpacked"
   ],
+  "fa3-d256-fwd": [
+    "hopper/test_flash_attn.py::test_d256_causal_training_forward",
+    "hopper/test_flash_attn.py::test_d256_training_fwd_grid_z_limit"
+  ],
   "fa3": [
     "# hopper/test_flash_attn.py::test_flash_attn_output # expect 2 failures",
     "# hopper/test_flash_attn.py::test_flash_attn_varlen_output # expect 10 failures",
     "hopper/test_flash_attn.py::test_flash_attn_kvcache",
+    "hopper/test_flash_attn.py::test_d256_causal_training_forward",
     "hopper/test_flash_attn.py::test_flash_attn_cluster",
     "# hopper/test_flash_attn.py::test_flash_attn_race_condition # expect 60 failures",
     "hopper/test_flash_attn.py::test_flash_attn_combine",
-    "hopper/test_flash_attn.py::test_d256_varlen_bwd_accumulator_contract",
+    "hopper/test_flash_attn.py::test_flash3_bwd_public_schema",
     "hopper/test_flash_attn.py::test_d256_varlen_bwd_distinct_cu_seqlens",
-    "hopper/test_flash_attn.py::test_d256_varlen_general_bwd_deterministic",
-    "hopper/test_flash_attn.py::test_d256_varlen_training_numerics",
     "hopper/test_flash_attn.py::test_d256_batched_fixed_training",
     "hopper/test_flash_attn.py::test_d256_packed_varlen_training",
-    "hopper/test_flash_attn.py::test_d256_sliding_window_backward_deterministic"
+    "hopper/test_flash_attn.py::test_d256_fixed_training_numerics",
+    "hopper/test_flash_attn.py::test_d256_varlen_general_bwd_deterministic",
+    "hopper/test_flash_attn.py::test_d256_sliding_window_backward_deterministic",
+    "hopper/test_flash_attn.py::test_d256_varlen_training_numerics"
   ]
 }

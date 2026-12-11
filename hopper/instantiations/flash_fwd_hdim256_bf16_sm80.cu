@@ -14,3 +14,11 @@ template void run_mha_fwd_<86, cutlass::bfloat16_t, 256, 256, false, false, fals
 #endif
 #endif
 #endif
+
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+bool try_d256_training_fwd(Flash_fwd_params& params, hggcStream_t stream) {
+    return launch_d256_training_fwd<cutlass::bfloat16_t>(params, stream);
+}
+#endif
