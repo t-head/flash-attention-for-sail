@@ -1,6 +1,7 @@
 import os
 import math
 import itertools
+import re
 
 import pytest
 import torch
@@ -1231,6 +1232,106 @@ def test_flash_attn_hd128_paged_team(dtype):
     ref = torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), v_lin[:, head_ids].float())
     tol = 2e-2 if dtype == torch.bfloat16 else 3e-3
     assert (out[rows].float() - ref).abs().max().item() < tol
+
+
+requires_sm89_d256_forward = pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires PPU SM89 HD256",
+)
+
+
+def _d256_forward_with_dispatch_check(run, expected_team):
+    if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "FALSE") != "TRUE":
+        return run()
+    with torch.profiler.profile(activities=[
+        torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA,
+    ]) as profiler:
+        result = run()
+        torch.cuda.synchronize()
+    kernels = [event.name for event in profiler.events()
+               if event.device_type == torch.autograd.DeviceType.CUDA]
+    assert kernels, "the profiler did not record a device launch"
+    teams = [name for name in kernels if "FlashAttnFwdD256Team" in name]
+    if expected_team is None:
+        assert not teams
+    else:
+        packed, late_release = (str(flag).lower() for flag in expected_team)
+        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release}>"
+        assert any(re.search(specialization, name) for name in teams), kernels
+    return result
+
+
+@requires_sm89_d256_forward
+@pytest.mark.parametrize("layout,q_lengths,k_lengths", [
+    ("fixed", (2049, 2049), (2049, 2049)),
+    ("fixed", (129, 129), (65, 65)),
+    ("varlen", (1,), (1,)),
+    ("varlen", (8193,), (8193,)),
+    ("varlen", (129, 513, 2048), (129, 513, 2048)),
+    ("varlen", (129, 257, 1025), (0, 129, 1025)),
+    ("varlen", (8193, 8193), (8193, 8193)),
+])
+def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
+    torch.manual_seed(0)
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": False, "return_attn_probs": True}
+    offsets_q = list(itertools.accumulate(q_lengths, initial=0))
+    if layout == "fixed":
+        q = torch.randn(len(q_lengths), q_lengths[0], 16, 256, **options)
+        k, v = (torch.randn(len(k_lengths), k_lengths[0], 2, 256, **options) for _ in range(2))
+        op, args = flash_attn_func, (q, k, v)
+    else:
+        offsets_k = list(itertools.accumulate(k_lengths, initial=0))
+        cu_q = torch.tensor(offsets_q, device="cuda", dtype=torch.int32)
+        cu_k = cu_q if q_lengths == k_lengths else torch.tensor(offsets_k, device="cuda", dtype=torch.int32)
+        q = torch.randn(offsets_q[-1], 16, 256, **options)
+        k, v = (torch.randn(offsets_k[-1], 2, 256, **options) for _ in range(2))
+        op, args = flash_attn_varlen_func, (q, k, v, cu_q, cu_k, max(q_lengths), max(k_lengths))
+
+    packed = layout == "varlen" and len(q_lengths) > 1
+    output, lse = _d256_forward_with_dispatch_check(
+        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192),
+    )
+    again, lse_again = op(*args, **kwargs)
+    reference, reference_lse = op(*args, **kwargs, sm_margin=1)
+    assert torch.equal(output.view(torch.int16), again.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), lse_again.view(torch.int32))
+    delta = torch.linalg.vector_norm(output.float() - reference.float())
+    assert delta <= 0.004 * torch.linalg.vector_norm(reference.float())
+    torch.testing.assert_close(lse, reference_lse, rtol=0.0005, atol=0.002)
+
+    for batch, (sq, sk) in enumerate(zip(q_lengths, k_lengths)):
+        masked_rows = max(sq - sk, 0)
+        if masked_rows == 0:
+            continue
+        if layout == "fixed":
+            masked_out, masked_lse = output[batch, :masked_rows], lse[batch, :, :masked_rows]
+        else:
+            rows = slice(offsets_q[batch], offsets_q[batch] + masked_rows)
+            masked_out, masked_lse = output[rows], lse[:, rows]
+        assert torch.count_nonzero(masked_out).item() == 0
+        assert torch.isneginf(masked_lse).all().item()
+
+
+@requires_sm89_d256_forward
+@pytest.mark.parametrize("batch", [65535, 65536])
+def test_d256_training_fwd_grid_z_limit(batch):
+    options = {"device": "cuda", "dtype": torch.bfloat16}
+    q = torch.zeros(1, 2, 16, 256, **options).expand(batch, -1, -1, -1)
+    k = torch.zeros(1, 2, 2, 256, **options).expand(batch, -1, -1, -1)
+    v = torch.zeros(1, 2, 2, 256, **options)
+    v[:, 1].fill_(2)
+    v = v.expand(batch, -1, -1, -1)
+    expected_team = (False, False) if batch == 65535 else None
+    output, lse = _d256_forward_with_dispatch_check(
+        lambda: flash_attn_func(q, k, v, causal=True, num_splits=1, pack_gqa=False, return_attn_probs=True),
+        expected_team,
+    )
+    expected_out = torch.tensor([0, 1], **options).view(1, 2, 1, 1).expand(2, 2, 16, 256)
+    expected_lse = torch.tensor([0., math.log(2)], device="cuda").view(1, 1, 2).expand(2, 16, 2)
+    torch.testing.assert_close(output[[0, -1]], expected_out, rtol=0, atol=0)
+    torch.testing.assert_close(lse[[0, -1]], expected_lse, rtol=0, atol=1e-5)
 
 
 def test_flash3_bw_compatibility() -> None:

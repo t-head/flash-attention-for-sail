@@ -235,12 +235,27 @@ def batch_softcap(kernels_all) -> List[KERNEL_BATCH]:
             yield KERNEL_BATCH(template, filename)
 
 
+D256_TRAINING_FWD_DISPATCH = r"""
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+bool try_d256_training_fwd(Flash_fwd_params& params, hggcStream_t stream) {
+    return launch_d256_training_fwd<cutlass::bfloat16_t>(params, stream);
+}
+#endif
+"""
+
+
 def write_kernel(kernel: Kernel, autogen_dir: Path) -> None:
     prelude = """// Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
 // Splitting the different template instantiations to different files to speed up compilation.
 // This file is auto-generated. See "generate_kernels.py"\n
 """
-    (autogen_dir / kernel.filename).write_text(prelude + kernel.template)
+    template = kernel.template
+    if kernel.filename == "flash_fwd_hdim256_bf16_sm80.cu":
+        prelude = "// Copyright (c) 2022-2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.\n" + prelude
+        template = template.replace("cudaStream_t", "hggcStream_t") + D256_TRAINING_FWD_DISPATCH
+    (autogen_dir / kernel.filename).write_text(prelude + template)
 
 
 def main(output_dir: Optional[str]) -> None:
