@@ -113,14 +113,23 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
     >;
+#ifdef USE_PPU
+    constexpr bool Hd128Sm89Det = Deterministic && !Is_local && !Has_softcap
+        && Arch == 89 && kHeadDim == 128 && kBlockM == 64 && kBlockN == 128;
+    constexpr bool HeadInner = Hd128Sm89Det && !Is_causal;
+#else
+    constexpr bool Hd128Sm89Det = false;
+    constexpr bool HeadInner = false;
+#endif
     using DefaultScheduler = std::conditional_t<
         Is_causal && !Varlen,
         flash::SingleTileBwdLPTScheduler,
-        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
+        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadInner>
     >;
     using Scheduler = std::conditional_t<
-        Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
-        && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>,
+        (Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
+         && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>)
+        || (Hd128Sm89Det && Is_causal && (GQA || Varlen)),
         flash::SingleTileBwdGroupScheduler<Varlen, kBlockN>, DefaultScheduler>;
 #ifndef FLASHATTENTION_DISABLE_SM90
     using AttnKernel = std::conditional_t<
