@@ -43,6 +43,8 @@ using namespace cute;
 namespace flash {
 
 inline bool should_use_decoupled_pipeline(Flash_fwd_params const& p) {
+    // The decode worklist was built for the selected M16/M64/M128 tile.
+    if (p.prepared_decode_tiles) { return false; }
     bool const paged = p.page_table != nullptr;
     bool const has_cu_q = p.cu_seqlens_q != nullptr;
     bool const has_cu_k = p.cu_seqlens_k != nullptr;
@@ -127,12 +129,28 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
           , bool TeamPingPong = false
+          , bool PreparedDecode = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
 #endif
 void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
+    // Only the opted-in BF16 hd256 decode call carries a compact worklist.
+    // Other phases instantiate their existing scheduler.
+    if constexpr (!PreparedDecode && Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+                  && cute::is_same_v<Element, cutlass::bfloat16_t> && Varlen && PackGQA
+                  && PagedKVNonTMA && !Is_QSA && !AppendKV && !Has_softcap && !Is_local && !UseDecoupled) {
+        if (params.prepared_decode_tiles) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, true>(params, stream);
+        }
+    }
     static_assert(!QsaConfig::M || (Is_QSA && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
                   "QSA configurations require packed hdim256 QSA");
@@ -155,6 +173,13 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
+        } else if constexpr (Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+                             && cute::is_same_v<Element, cutlass::bfloat16_t>
+                             && kBlockM128 && PagedKVNonTMA && Varlen && PackGQA
+                             && !Is_QSA && !AppendKV && !Has_softcap && !Is_local && !UseDecoupled) {
+            // The same eight-warp tile accepts both Split and NoSplit.
+            // Keeping N=48 preserves the paged hd256 KV load layout.
+            return std::tuple<int, int, int, int, bool>{128, 48, 8, 1, true};
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
         } else if constexpr (UseDecoupled) {
             return tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV);
@@ -225,7 +250,8 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
         // on PPU, we implement DynamicPersistentTileSchedulerSM80 for Varlen situation, with much simpler logic and less vreg usage,
         // which solved the vreg spill problem caused by FA3 original VarlenDynamicPersistentTileScheduler.
-        flash::DynamicPersistentTileSchedulerSM80<Varlen, Split, PackGQA, kBlockM, Is_QSA>,
+        std::conditional_t<PreparedDecode, flash::PreparedDecodeScheduler<Split, kBlockM>,
+            flash::DynamicPersistentTileSchedulerSM80<Varlen, Split, PackGQA, kBlockM, Is_QSA>>,
 #else
         flash::VarlenDynamicPersistentTileScheduler<kBlockM, CollectiveMainloop::NumMmaThreads, NumProducerThreads, Split, PackGQA, Arch >= 90 /*WarpSpecialized*/>,
 #endif

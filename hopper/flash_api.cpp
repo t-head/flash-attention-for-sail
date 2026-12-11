@@ -21,6 +21,7 @@
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
 #include "flash_fwd_hd128_dispatch.h"
+#include "decode_scratch.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
@@ -531,30 +532,37 @@ void run_mha_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     });
 }
 
-void run_mha_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl=false) {
+void run_mha_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl=false,
+                         bool dynamic_decode=false) {
     #ifndef FLASHATTENTION_DISABLE_SPLIT
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     if (params.is_qsa && run_qsa_decode_combine(params, stream)) { return; }
+#endif
+    // Upstream prepare only splits requests whose Q length is at most 16.
+    // Decode prepare can split any request, so its merge must cover the full Q bound.
+    int combine_q = params.seqlen_q;
+#ifdef USE_PPU
+    if (!dynamic_decode && params.num_splits_dynamic_ptr) { combine_q = std::min(combine_q, 16); }
 #endif
     // If hdim is 96 or 192, it's faster to round them to 128 or 256 respectively
     // so that kBlockM is smaller and we have more parallelism.
     if (params.is_fp32) {
         if (params.dv <= 64) {
-            run_mha_fwd_combine_<float, float, 64>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<float, float, 64>(params, stream, enable_pdl, combine_q);
         } else {
-            run_mha_fwd_combine_<float, float, 128>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<float, float, 128>(params, stream, enable_pdl, combine_q);
         }
     } else if (params.is_bf16) {
         if (params.dv <= 64) {
-            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 64>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 64>(params, stream, enable_pdl, combine_q);
         } else {
-            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 128>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 128>(params, stream, enable_pdl, combine_q);
         }
     } else {
         if (params.dv <= 64) {
-            run_mha_fwd_combine_<cutlass::half_t, float, 64>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::half_t, float, 64>(params, stream, enable_pdl, combine_q);
         } else {
-            run_mha_fwd_combine_<cutlass::half_t, float, 128>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::half_t, float, 128>(params, stream, enable_pdl, combine_q);
         }
     }
     #else
@@ -1054,6 +1062,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         , std::optional<at::Tensor> s_aux_ = {} // (h)
         , bool qsa_allow_aiu = false
         , bool deterministic = false
+        , bool prepare_only = false
+        , std::optional<at::Tensor> scheduler_workspace_ = {}
+        , bool decode = false
         ) {
     CHECK_DEVICE(q);
     // Select Q's device before reading its properties and launching the kernel.
@@ -1505,7 +1516,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 
 #ifdef USE_PPU
     // Keep QSA's host-selected split count instead of recomputing it with the dense heuristic.
-    bool const use_dynamic_split = is_varlen && params.b <= 992 && params.b > 1 && num_splits <= 0
+    bool use_dynamic_split = is_varlen && params.b <= 992 && params.b > 1 && num_splits <= 0
         && !params.is_qsa;
     int const ttl_m = params.seqlen_q * params.h / params.h_k;
     int const m64_cnt = std::max(1, ttl_m / 64);
@@ -1663,7 +1674,157 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
         && !q_v_.has_value() && !s_aux_.has_value();
 #endif
-    if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata) {
+    // A prepared plan contains immutable per-request splits and their maximum.
+    // Keep the persistent scheduler's 32 atomic counters private to each launch.
+    bool using_prepared_plan = false;
+    bool dynamic_decode = false;
+#ifdef USE_PPU
+    bool const supports_plan = params.arch == 89 && paged_KV && is_varlen
+        && params.is_bf16 && params.d == 256 && params.dv == 256 && !params.is_qsa
+        && !params.knew_ptr && !params.is_local && !params.softcap;
+    TORCH_CHECK(!(prepare_only || scheduler_workspace_.has_value()) || supports_plan,
+                "prepared scheduler requires BF16 paged hd256 attention on SM89");
+    // The caller knows the phase. A short query in a mixed PnD workload is
+    // insufficient to opt in. Respect explicit split/packing and used-Q overrides.
+    dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
+        && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
+    params.prepared_decode_tiles = dynamic_decode;
+    int64_t plan_words = use_dynamic_split ? int64_t(params.b) + 1 : 0;
+    // Preserve the upstream preference for prepare, before replacing it with buffer capacity.
+    bool const upstream_nosplit = params.num_splits == 1;
+    int decode_m = 0;
+    if (dynamic_decode) {
+        // A uniform query contributes exactly Q*G rows. With ragged Q, long
+        // requests may repeat a KV scan even when the ordinary mean fits M.
+        // Estimate the request size seen by an output row (sum(R^2)/sum(R)):
+        // use the longest request once and distribute the remaining rows evenly.
+        // With a tight max_seqlen_q this is a lower bound; a padded bound is a hint.
+        int const group = params.h / params.h_k;
+        double const mean_rows = double(params.total_q) * group / params.b;
+        double const max_rows = double(std::min(params.seqlen_q, params.total_q)) * group;
+        double const tail = max_rows - mean_rows;
+        double const row_weighted_mean = params.b > 1 && mean_rows > 0
+            ? mean_rows + tail * tail / ((params.b - 1) * mean_rows) : mean_rows;
+        // M16 -> M64 also widens the KV tile from 16 to 48, so account for
+        // long requests that would repeat those narrow scans. M64 and M128
+        // share N=48; use the ordinary mean there to avoid padding the MMA rows.
+        decode_m = mean_rows > 64 ? 128 : row_weighted_mean > 16 ? 64 : 16;
+        // Even without device lengths, max Q bounds how many unsplit M128 tasks
+        // can exist. Consider paying for extra M64 KV scans only when even this
+        // upper bound cannot fill one wave of resident M128 blocks.
+        double const requests = double(params.b) * params.h_k;
+        double const max_m128_tasks = requests * std::ceil(max_rows / 128.0);
+        if (decode_m == 128 && upstream_nosplit
+            && max_m128_tasks < params.num_sm * decode_blocks_per_cu(128)) {
+            auto tile_cost = [&](int m) {
+                double const scans = std::ceil(mean_rows / m);
+                double const tasks = requests * scans;
+                double const slots = double(params.num_sm) * decode_blocks_per_cu(m);
+                // A partially filled wave still issues a full M tile. Separately
+                // charge every repeated N48 KV scan at a common reference rate.
+                double const issue = std::ceil(tasks / slots) * (m / 64.0);
+                double const reads = tasks / (double(params.num_sm) * decode_blocks_per_cu(128));
+                return issue + reads;
+            };
+            if (tile_cost(64) < tile_cost(128)) { decode_m = 64; }
+        }
+        params.pack_gqa = true;
+        params.use_kblockm_16 = decode_m == 16;
+        params.use_kblockm_128 = decode_m == 128;
+        params.use_kblockn_16 = decode_m == 16;
+#ifndef FLASHATTENTION_DISABLE_SPLIT
+        // Reserve the same bounded partial storage for every automatic decode plan.
+        // Only prepare sees the active KV lengths and knows which slots it will use.
+        int const slots = params.num_sm * decode_blocks_per_cu(decode_m);
+        int const block_n = decode_m == 16 ? 16 : 48;
+        // Charge for both the KV scan and the serial partial reduction.
+        // For S splits, scan time scales as N/S and combine time as S.
+        // On 890P one dependent N tile costs about eight partial reads, so
+        // their sum is minimized near sqrt(8*N). Retain the hardware limit.
+        // Also bound allocation by expected traffic. For ragged Q a packed
+        // tile averages at least min(G, ceil(M/2)) rows per nonempty request.
+        int64_t const fixed_rows = int64_t(params.seqlen_q) * group;
+        int64_t const m_tiles = std::max<int64_t>(1, (fixed_rows + decode_m - 1) / decode_m);
+        int const min_rows = params.is_varlen_q ? std::min(group, (decode_m + 1) / 2)
+            : std::max(1, int((fixed_rows + m_tiles - 1) / m_tiles));
+        int const traffic_limit = int(int64_t(params.seqlen_k) / (4LL * min_rows));
+        int const k_tiles = int((int64_t(params.seqlen_k) + block_n - 1) / block_n);
+        int const merge_limit = int(std::ceil(std::sqrt(8.0 * k_tiles)));
+        params.num_splits = std::max(1, std::min({256, merge_limit, traffic_limit, k_tiles,
+            (2 * slots + params.h_k - 1) / params.h_k}));
+        // Bound dense FP32 O/LSE scratch before constructing the reusable plan.
+        params.num_splits = flash::bound_decode_scratch_splits(
+            params.num_splits, params.total_q, params.h, params.dv);
+#endif
+        use_dynamic_split = true;
+        // Each request contributes at most one unfinished partition per M tile.
+        // The proportional plan adds at most one resident wave; the alternative
+        // uniform plan has its own wave bound shared with the host allocator.
+        // This bounds the compact task list without inspecting device lengths.
+        int64_t const max_m_tiles = (int64_t(params.total_q) * group
+            + int64_t(params.b) * (decode_m - 1)) / decode_m;
+        int64_t const max_tasks = max_m_tiles * params.h_k
+            + (params.num_splits > 1 ? int64_t(kDecodeSearchWaves) * params.num_sm * decode_blocks_per_cu(decode_m) : 0);
+        TORCH_CHECK(max_tasks <= std::numeric_limits<int>::max(), "decode worklist exceeds scheduler index range");
+        plan_words = ((int64_t(params.b) + 5) / 4) * 4 + max_tasks * 4;
+    }
+    if (supports_plan && (prepare_only || (dynamic_decode && !scheduler_metadata_.has_value()))) {
+        // Returned plans must not expose unwritten padding or spare task capacity.
+        auto plan = prepare_only ? torch::zeros({plan_words}, opts.dtype(torch::kInt32))
+                                 : torch::empty({plan_words}, opts.dtype(torch::kInt32));
+        if (dynamic_decode) {
+            // This also initializes a capacity-one plan. No device-to-host read
+            // is required to select the NoSplit kernel or suppress its combine.
+            prepare_decode_dynamic_split(params, at::cuda::getCurrentCUDAStream().stream(),
+                                         decode_m, upstream_nosplit, plan.data_ptr<int>());
+            CHECK_CUDA_KERNEL_LAUNCH();
+        } else if (use_dynamic_split && params.total_q == 0) {
+            // No Q tiles exist: one split per request and a batch maximum of one.
+            // Do not launch the legacy prepare kernel with zero total work.
+            plan.fill_(1);
+        } else if (use_dynamic_split) {
+            // Use the same tile table and split capacity as the forward dispatch.
+            // At capacity one every request has one split, including decoupled prefill.
+            auto tile = tile_size_fwd_ppu(params.arch, params.d, params.dv,
+                params.is_causal, false, 2, true, true, params.num_splits > 1,
+                false, false, params.pack_gqa, params.use_kblockm_128, params.use_kblockm_16,
+                params.use_kblockn_16 && params.use_kblockm_16,
+                params.page_size % 16 == 0 && !params.leftpad_k && !params.use_kblockm_16);
+            params.tile_count_semaphore = nullptr;
+            params.num_splits_dynamic_ptr = plan.data_ptr<int>();
+            prepare_varlen_num_blocks(params, at::cuda::getCurrentCUDAStream().stream(),
+                                      params.pack_gqa, std::get<0>(tile), std::get<1>(tile), false);
+            CHECK_CUDA_KERNEL_LAUNCH();
+        }
+        if (prepare_only) { return {plan, {}, {}, {}}; }
+        // Normal API calls own the plan for the duration of this invocation.
+        scheduler_metadata_ = plan;
+    }
+    if (supports_plan && scheduler_metadata_.has_value()) {
+        auto const &plan = *scheduler_metadata_;
+        TORCH_CHECK(plan.device() == q.device() && plan.scalar_type() == torch::kInt32
+                    && plan.is_contiguous() && plan.dim() == 1
+                    && plan.numel() == plan_words,
+                    "invalid prepared scheduler metadata");
+        TORCH_CHECK(!dynamic_decode || reinterpret_cast<std::uintptr_t>(plan.data_ptr<int>()) % 16 == 0,
+                    "prepared decode metadata must be 16-byte aligned");
+        tile_count_semaphore = scheduler_workspace_.has_value()
+            ? *scheduler_workspace_ : torch::zeros({32}, opts.dtype(torch::kInt32));
+        TORCH_CHECK(tile_count_semaphore.device() == q.device()
+                    && tile_count_semaphore.scalar_type() == torch::kInt32
+                    && tile_count_semaphore.is_contiguous() && tile_count_semaphore.dim() == 1
+                    && tile_count_semaphore.numel() == 32, "expected 32 zeroed scheduler counters");
+        params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
+        params.num_splits_dynamic_ptr = use_dynamic_split ? plan.data_ptr<int>() : nullptr;
+        params.skip_scheduler_metadata_computation = true;
+        using_prepared_plan = true;
+    }
+    TORCH_CHECK(!scheduler_workspace_.has_value() || using_prepared_plan,
+                "scheduler workspace requires a prepared plan");
+#else
+    TORCH_CHECK(!prepare_only && !scheduler_workspace_.has_value(), "PPU scheduler options require PPU");
+#endif
+    if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata && !using_prepared_plan) {
 #ifdef USE_PPU
         int metadata_size = int(scheduler_needs_semaphore) * 32 + int(use_dynamic_split) * (params.b + 1);
         params.skip_scheduler_metadata_computation = false;
@@ -1924,8 +2085,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             //     params.seqlen_q = total_q;
             // }
             // This will zero out the semaphore if needed
-            run_mha_fwd_combine(params, stream, true /*enable_pdl*/);
-        } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation) {
+            run_mha_fwd_combine(params, stream, true /*enable_pdl*/, dynamic_decode);
+        } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation && !using_prepared_plan) {
             // need to zero out the semaphore in this case
             tile_count_semaphore.index({torch::indexing::Slice(0, 1)}).zero_();
         }
@@ -2870,7 +3031,10 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int sm_margin = 0,"
         "Tensor? s_aux = None,"
         "bool qsa_allow_aiu = False,"
-        "bool deterministic = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "bool deterministic = False,"
+        "bool prepare_only = False,"
+        "Tensor(workspace!)? scheduler_workspace = None,"
+        "bool decode = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
