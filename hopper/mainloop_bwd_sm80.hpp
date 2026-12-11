@@ -216,7 +216,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
-        bool V_in_regs=false, bool OwnsDqPartition_=false>
+        bool V_in_regs=false, bool OwnsDqPartition_=false, bool PackedD256_=false, bool ParallelD256_=false>
 #else
         bool V_in_regs=false>
 #endif
@@ -267,10 +267,10 @@ struct CollectiveMainloopBwdSm80 {
     //  1. PdS copy atoms (Trans=false) need BlockW >= 2*CUBE_W = 128
     //  2. Epilogue register permutation assumes 64 accumulator elements/thread (= kBlockN*kHeadDim/NumThreads with kBlockN=128)
 #ifdef FLASHATTENTION_D256_BWD
-    // D256 uses the CVT layout on the two-stage BF16 causal varlen path,
-    // where the dQ and dKV writes account for its column permutation.
+    // The two-stage BF16 varlen paths undo the CVT column permutation in
+    // the dQ and dK/dV writes.
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && kBlockN >= 128
-        && (kHeadDim == 128 || (D256Training && Varlen && Is_causal && !Has_softcap
+        && (kHeadDim == 128 || (D256Training && Varlen && (Is_causal || ParallelD256_) && !Has_softcap
                                && kStages == 2 && std::is_same_v<Element, cutlass::bfloat16_t>));
 #else
     // kHeadDim == 256 is excluded: the permuted accumulator layout is not undone correctly on the dQ
@@ -329,8 +329,11 @@ struct CollectiveMainloopBwdSm80 {
 #ifdef FLASHATTENTION_D256_BWD
     static constexpr bool OwnsDqPartition = OwnsDqPartition_;
     static constexpr bool UseDqSemaphore = Deterministic && !OwnsDqPartition;
+    static constexpr bool PackedD256 = PackedD256_;
+    static constexpr bool ParallelD256 = ParallelD256_;
 #else
     static constexpr bool UseDqSemaphore = Deterministic;
+    static constexpr bool PackedD256 = false;
 #endif
     static constexpr bool Mma_dQ_is_RS = AtomLayoutMSdP == NumMmaWarps && AtomLayoutMdQ == NumMmaWarps && !SdP_swapAB && !dQ_swapAB;  // If dQ_swapAB we can't use RS
 
@@ -755,7 +758,7 @@ struct CollectiveMainloopBwdSm80 {
 
 #ifdef FLASHATTENTION_D256_BWD
     static constexpr bool DirectRowStats = D256Training && kBlockN == 128 && kStages == 2
-        && (Varlen || UseDqSemaphore) && Is_causal && !Has_softcap
+        && (Varlen || UseDqSemaphore) && (Is_causal || ParallelD256) && !Has_softcap
         && !SdP_swapAB && std::is_same_v<Element, cutlass::bfloat16_t>;
     static constexpr bool PackedOrderedWrites = DirectRowStats && UseDqSemaphore && Varlen;
 #endif
@@ -763,7 +766,7 @@ struct CollectiveMainloopBwdSm80 {
         && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
         && std::is_same_v<Element, cutlass::bfloat16_t>
 #ifdef FLASHATTENTION_D256_BWD
-        && !DirectRowStats
+        && (!DirectRowStats || PackedD256)
 #endif
         ;
     static constexpr bool Share_QV_Smem = V_in_regs;
@@ -878,6 +881,9 @@ struct CollectiveMainloopBwdSm80 {
         int const *const seqused_q = nullptr;
         int const *const seqused_k = nullptr;
         int dq_flag_m_blocks = 0;
+#ifdef FLASHATTENTION_D256_BWD
+        D256PackedBwdPlan const* pack_plan = nullptr;
+#endif
     };
 
     static Params
@@ -941,7 +947,7 @@ struct CollectiveMainloopBwdSm80 {
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
 #ifdef FLASHATTENTION_D256_BWD
-        if constexpr (PackedOrderedWrites) {
+        if constexpr (PackedOrderedWrites && !PackedD256) {
             // LPT schedules the maximum number of K tiles for each sequence.
             if (n_block * kBlockN >= seqlen_info.seqlen_k) { return false; }
         }
@@ -1046,7 +1052,7 @@ struct CollectiveMainloopBwdSm80 {
         Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, !is_varlen_q ? bidb : 0);
 #ifdef FLASHATTENTION_D256_BWD
         ElementAccum* dq_accum = params.ptr_dQaccum;
-        if constexpr (OwnsDqPartition) {
+        if constexpr (OwnsDqPartition && !ParallelD256) {
             int64_t const plane_stride = get<1>(params.stride_dQaccum) * get<1>(params.shape_dQaccum);
             dq_accum += get<3>(block_coord) * plane_stride;
         }
@@ -1060,8 +1066,13 @@ struct CollectiveMainloopBwdSm80 {
         Tensor gdO = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
         Tensor gK = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mK)), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
         Tensor gV = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mV)), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
-        Tensor gLSE = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
-        Tensor gdPsum = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+        int const stats_offset =
+#ifdef FLASHATTENTION_D256_BWD
+            OwnsDqPartition && !ParallelD256 ? 0 :
+#endif
+            seqlen_info.offset_q_padded;
+        Tensor gLSE = local_tile(domain_offset(make_coord(stats_offset), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+        Tensor gdPsum = local_tile(domain_offset(make_coord(stats_offset), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
         Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(_));  // (M * K, _)
 
         GmemTiledCopyQ gmem_tiled_copy_Q;
@@ -1857,16 +1868,29 @@ struct CollectiveMainloopBwdSm80 {
 #if defined(USE_PPU) && USE_AIU
         // A semaphore must stay held until this tile's dQ updates are issued.
         static constexpr bool DeferDq = DirectRowStats && Use_CVT_SWZL_LD && !KV_in_regs && !UseDqSemaphore;
+        static_assert(!ParallelD256 || DeferDq, "Packed dQ planes require the deferred CVT writes");
         auto deferred_dq = cute::conditional_return<DeferDq>(
             partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{})),
             nullptr);
         constexpr int DqPlaneCount = 9;
         constexpr int DqTileElements = kBlockM * kHeadDim;
-        const int64_t owned_row_stride = int64_t(get<2>(params.shape_Q)) * DqPlaneCount * DqTileElements;
+        int64_t owned_row_stride = int64_t(get<2>(params.shape_Q)) * DqPlaneCount * DqTileElements;
         int64_t current_dq_offset = 0;
-        if constexpr (OwnsDqPartition) {
+        bool first_dq_in_partition = false;
+        if constexpr (ParallelD256) {
+            int const part = get<3>(block_coord);
+            auto const* group = &params.pack_plan->groups[bidb * get<2>(params.shape_Q) + bidh];
+            auto const* job = &params.pack_plan->jobs[__ld_smem(&group->first_job) + part];
+            int const begin_n = __ld_smem(&job->begin_n);
+            int const begin_m = Is_causal ? begin_n * (kBlockN / kBlockM) : 0;
+            owned_row_stride = DqTileElements;
+            current_dq_offset = (int64_t(__ld_smem(&job->dq_tile_offset)) + m_block_min - begin_m) * DqTileElements;
+            first_dq_in_partition = n_block == begin_n;
+        } else if constexpr (OwnsDqPartition) {
+            int const part = get<3>(block_coord);
             current_dq_offset = int64_t(m_block_min) * owned_row_stride
-                + (int64_t(bidh) * DqPlaneCount + get<3>(block_coord)) * DqTileElements;
+                + (int64_t(bidh) * DqPlaneCount + part) * DqTileElements;
+            first_dq_in_partition = n_block == part;
         }
         // The Q loops advance by one tile at a time. Derive current and deferred
         // dQ addresses from the same workspace position.
@@ -1886,18 +1910,16 @@ struct CollectiveMainloopBwdSm80 {
             auto own = tdQgdQaccum(_, _, tile);
             return &own(0) + ((thread_idx & WarpBit) >> 8) * (4 * NumMmaThreads - WarpBit);
         };
-        bool first_dq_in_partition = false;
-        if constexpr (DeferDq && OwnsDqPartition) {
-            const int part = get<3>(block_coord);
-            first_dq_in_partition = n_block == part;
-        }
         auto publish_dq = [&](auto& fragment, float* base, auto begin, auto count, auto direct) {
             auto source = r2s_thr_copy_dQaccum.retile_S(fragment);
             for_each(make_int_sequence<decltype(count)::value>{}, [&](auto i) {
                 constexpr int index = decltype(begin)::value + decltype(i)::value;
                 constexpr int offset = (index & ~4) * NumMmaThreads + ((index & 4) << 6);
-                if constexpr (decltype(direct)::value) { base[offset] = source(index); }
-                else { atomicAdd(base + offset, source(index)); }
+                if constexpr (decltype(direct)::value) {
+                    base[offset] = source(index);
+                } else {
+                    atomicAdd(base + offset, source(index));
+                }
             });
         };
 #else
@@ -2219,13 +2241,18 @@ struct CollectiveMainloopBwdSm80 {
                     dq_rank -= std::max(0, first_key / kBlockN);
                 }
                 if ((!SkipDqSemaphoreEnds && !Is_local) || dq_rank != 0) {
-                    DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_m_stride, dq_rank);
+                    if constexpr (PackedD256) {
+                        cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, dq_rank);
+                    } else {
+                        DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                           m_block * dq_m_stride, dq_rank);
+                    }
                 }
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (UseDqSemaphore && !Is_local && !UseCtaDqWait) { wait_dq(); }
+                if constexpr (UseDqSemaphore && !Is_local && !UseCtaDqWait && !PackedD256) { wait_dq(); }
                 auto fresh_dq = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
 #if defined(USE_PPU) && USE_AIU
                 auto& tdQrdQ = [&]() -> auto& {
@@ -2253,7 +2280,7 @@ struct CollectiveMainloopBwdSm80 {
                         tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                         smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
                 }
-                if constexpr (UseDqSemaphore && Is_local) { wait_dq(); }
+                if constexpr (UseDqSemaphore && (Is_local || PackedD256)) { wait_dq(); }
 #else
                     flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dKV_swapAB>(
                         tdVrdV, tdVrP, tdVrdO, tdVsPt, tdVsdO_cur,
@@ -2287,10 +2314,14 @@ struct CollectiveMainloopBwdSm80 {
 #ifdef FLASHATTENTION_D256_BWD
 #if defined(USE_PPU) && USE_AIU
                 if constexpr (PackedOrderedWrites && Use_CVT_SWZL_LD && !KV_in_regs) {
-                    // Each element has exactly one writer in the first K tile.
-                    // Subsequent tiles wait for it before accumulating.
+                    // The first K tile initializes every element it contributes to.
                     if (n_block == 0) {
                         publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::true_type{});
+                        return;
+                    }
+                    if constexpr (PackedD256) {
+                        // Reuse the first tile's address calculation for the ordered atomic adds.
+                        publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::false_type{});
                         return;
                     }
                 }
@@ -2487,7 +2518,7 @@ struct CollectiveMainloopBwdSm80 {
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-                    if constexpr (UseCtaDqWait && ArchTag::kMinComputeCapability == 89
+                    if constexpr ((UseCtaDqWait || PackedD256) && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128) {
                         // Same full first-warp synchronization as arrive_inc().
                         cutlass::detail::SyncwarpSync::sync();
@@ -2544,7 +2575,7 @@ struct CollectiveMainloopBwdSm80 {
                 // Keep the original mask for partial K tiles and unequal-length
                 // causal boundaries, and avoid duplicating the full bwd_step.
                 if ((n_block + 1) * kBlockN <= seqlen_k
-                    && m_block * kBlockM >= (n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k) {
+                    && (!Is_causal || m_block * kBlockM >= (n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k)) {
                     return;
                 }
             }

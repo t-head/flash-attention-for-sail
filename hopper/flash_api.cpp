@@ -332,12 +332,11 @@ void set_params_dgrad(Flash_bwd_params &params,
     params.dk_head_stride = dk.stride(-2);
     params.dv_head_stride = dv.stride(-2);
 
-    if (cu_seqlens_q_d == nullptr) {
-        params.do_batch_stride = dout.stride(0);
-        params.dq_batch_stride = dq.stride(0);
-        params.dk_batch_stride = dk.stride(0);
-        params.dv_batch_stride = dv.stride(0);
-    }
+    // Q and K/V can have different layouts in the same call.
+    params.do_batch_stride = cu_seqlens_q_d == nullptr ? dout.stride(0) : 0;
+    params.dq_batch_stride = cu_seqlens_q_d == nullptr ? dq.stride(0) : 0;
+    params.dk_batch_stride = cu_seqlens_k_d == nullptr ? dk.stride(0) : 0;
+    params.dv_batch_stride = cu_seqlens_k_d == nullptr ? dv.stride(0) : 0;
 
     params.dq_accum_ptr = dq_accum_d;
     params.dk_accum_ptr = dk_accum_d;
@@ -2280,11 +2279,17 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // Only enable on sm89 with hdim128/256 and when the CVT tiles are actually used (see
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
+    constexpr int d256_fixed_batched_phased_min_seqlen = 8192;
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
-    // The ordered dQ reduction uses a shared Q/K timeline for its causal
-    // partition bounds. Equal buffer sizes do not imply equal live lengths.
+    bool const d256_shared_pack = is_varlen_q && is_varlen_k && batch_size > 1 && batch_size <= 8
+        && seqlen_q >= d256_fixed_batched_phased_min_seqlen && seqlen_q == seqlen_k
+        && cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr();
+    bool const d256_full_pack = d256_shared_pack && deterministic
+        && window_size_left < 0 && window_size_right < 0;
+    // The ordered dQ reduction uses a shared Q/K timeline. Equal buffer sizes
+    // do not imply equal live lengths.
     bool const d256_single_sequence = batch_size == 1 && total_q == total_k
         && total_q == seqlen_q && total_k == seqlen_k
         && (is_varlen_q
@@ -2296,7 +2301,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
         && (d256_single_sequence || d256_batch)
-        && total_q > 0 && total_k > 0 && is_causal && softcap == 0.0;
+        && total_q > 0 && total_k > 0 && (is_causal || d256_full_pack) && softcap == 0.0;
     const auto aligned_contiguous = [](at::Tensor const& tensor) {
         // Contiguous views can have a storage offset that breaks vector-load alignment.
         return tensor.is_contiguous() && reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0;
@@ -2308,6 +2313,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const unpadded_d256 = d256_training && d256_aligned_inputs;
 #else
     constexpr bool d256_training = false;
+    constexpr bool d256_shared_pack = false;
     constexpr bool unpadded_d256 = false;
 #endif
 #if defined(USE_PPU) && USE_AIU
@@ -2372,10 +2378,20 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // Batched sequences and short dense sequences use one set of FP32
     // accumulators with the pipelined tile's ordered semaphores.
     constexpr int d256_fixed_short_max_seqlen = 4096;
-    constexpr int d256_fixed_batched_phased_min_seqlen = 8192;
-    bool const phased_d256 = d256_training && deterministic
-        && (batch_size == 1 ? (is_varlen_q || seqlen_q > d256_fixed_short_max_seqlen)
-            : (!is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen));
+    constexpr int d256_partitions = 9;
+    constexpr int d256_phase_heads = 4;
+    // Reuse one sequence's ordered workspace only when it fits within the
+    // batch-wide FP32 workspace and the pack has enough work per launch.
+    int64_t const packed_phase_rows = int64_t(d256_partitions * d256_phase_heads) * seqlen_q_rounded
+        + int64_t(2 * (d256_phase_heads + 1)) * seqlen_k_rounded;
+    int64_t const packed_batch_rows = int64_t(num_heads) * total_q_padded_rounded
+        + int64_t(2) * num_heads_k * total_k_padded_rounded;
+    bool const phased_packed_d256 = d256_training && deterministic && d256_shared_pack
+        && (!is_causal || packed_phase_rows <= packed_batch_rows);
+    // Short sequences need only the pipelined kernel's single dQ accumulator.
+    bool const phased_d256 = phased_packed_d256 || (d256_training && deterministic
+        && (batch_size == 1 ? seqlen_q > d256_fixed_short_max_seqlen
+            : (!is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen)));
     if (!phased_d256 && !is_varlen) {
         dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     } else if (!phased_d256) {
@@ -2459,29 +2475,57 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
         if (d256_training) {
             if (phased_d256) {
-                constexpr int partitions = 9;
-                int const q_rows = is_varlen_q ? total_q_padded_rounded : seqlen_q_rounded;
-                int const k_rows = is_varlen_k ? total_k_padded_rounded : seqlen_k_rounded;
+                constexpr int partitions = d256_partitions;
+                int const parallel_heads = is_causal ? d256_phase_heads : 2;
+                int const pack_ctas = std::clamp(params.num_sm, 1, D256PackedBwdPlan::MaxCtas);
+                bool const parallel_pack = phased_packed_d256 && (!is_causal || pack_ctas >= batch_size * parallel_heads);
+                bool const serial_pack = phased_packed_d256 && !parallel_pack;
+                bool const single_thd = is_varlen_q && !phased_packed_d256;
+                int const q_rows = is_varlen_q && !serial_pack ? total_q_padded_rounded : seqlen_q_rounded;
+                // A single THD sequence starts at row zero. Scratch needs no extra
+                // tile for a later sequence, even though the stats retain their stride.
+                int const dq_rows = single_thd ? seqlen_q_rounded : q_rows;
+                int const k_rows = is_varlen_k && !serial_pack && !single_thd
+                    ? total_k_padded_rounded : seqlen_k_rounded;
                 int const lse_rows = is_varlen_q ? total_q : seqlen_q;
-                // Keep the same head and partition parallelism while bounding
-                // the large dQ workspace by a quarter of the dense timeline.
-                bool const chunked = !is_varlen_q && seqlen_q > d256_fixed_short_max_seqlen;
+                // Limit dQ scratch when dense or when padding copies also occupy memory.
+                bool const chunked = !phased_packed_d256 && (!is_varlen_q || !d256_aligned_inputs);
                 int const chunk_rows = chunked ? round_multiple((seqlen_q + 3) / 4, kBlockN) : seqlen_q;
                 TORCH_INTERNAL_ASSERT(!chunked || chunk_rows >= partitions * kBlockN);
-                int64_t const q_elements = int64_t(chunked ? chunk_rows : q_rows) * head_size_rounded;
+                int64_t const q_elements = int64_t(chunked ? chunk_rows : dq_rows) * head_size_rounded;
                 int64_t const k_elements = int64_t(k_rows) * head_size_rounded;
                 auto const fp32 = opts.dtype(at::kFloat);
+                at::Tensor thd_chunks;
+                if (chunked && is_varlen_q) {
+                    // max_seqlen can exceed the live THD length, including in graph replay.
+                    int const count = (seqlen_q - 1) / chunk_rows + 1;
+                    thd_chunks = torch::empty({count, 2, 2}, opts.dtype(torch::kInt32));
+                    prepare_d256_thd_chunks(thd_chunks.data_ptr<int>(), params.cu_seqlens_q,
+                                            count, chunk_rows, stream);
+                }
                 // Process one GQA group at a time so both groups can reuse
                 // the same FP32 planes on the caller's stream.
                 int const heads_per_kv = num_heads / num_heads_k;
                 int const key_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
                 // When every partition owns at most one tile, process a whole
                 // GQA group in one launch phase to amortize the short backward.
-                int const query_heads = key_blocks <= partitions ? heads_per_kv : 4;
+                int const query_heads = parallel_pack ? parallel_heads
+                    : (key_blocks <= partitions ? heads_per_kv : d256_phase_heads);
                 TORCH_INTERNAL_ASSERT(heads_per_kv % query_heads == 0);
-                dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
+                at::Tensor plan_storage;
+                D256PackedBwdPlan* pack_plan = nullptr;
+                if (parallel_pack) {
+                    int64_t const workspace_rows = d256_packed_dq_workspace_rows(
+                        total_q, seqlen_q, batch_size, query_heads, pack_ctas, is_causal);
+                    dq_accum = torch::empty({workspace_rows * head_size_rounded}, fp32);
+                    plan_storage = torch::empty({int64_t(sizeof(D256PackedBwdPlan))}, opts.dtype(at::kByte));
+                    pack_plan = static_cast<D256PackedBwdPlan*>(plan_storage.data_ptr());
+                    prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, batch_size, query_heads, pack_ctas, is_causal, stream);
+                } else {
+                    dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
+                }
                 auto dq_initial = dq_accum;
-                if (!is_varlen_q) {
+                if (chunked) {
                     // The ordered workspace is tile-major. After the first
                     // partitions - 1 K tiles, every partition writes each Q
                     // tile before the FP32 reduction reads it.
@@ -2491,13 +2535,15 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 }
                 auto dk_parts = torch::empty({query_heads, k_elements}, fp32);
                 auto dv_parts = torch::empty_like(dk_parts);
-                // Keep the per-head inputs and the running totals in separate buffers.
-                auto dk_total = torch::empty({k_elements}, fp32);
-                auto dv_total = torch::empty_like(dk_total);
+                // Packed phases carry the ordered total in their first head's plane.
+                auto dk_total = parallel_pack ? dk_parts[0] : torch::empty({k_elements}, fp32);
+                auto dv_total = parallel_pack ? dv_parts[0] : torch::empty_like(dk_total);
                 D256OrderedBwdWorkspace workspace{
                     dk_parts.data_ptr<float>(), dv_parts.data_ptr<float>(), std::min(key_blocks, partitions),
                     lse_rows, q_rows
                 };
+                workspace.pack_plan = pack_plan;
+                workspace.pack_ctas = pack_ctas;
                 auto offset_bf16 = [](void* address, int64_t elements) {
                     return static_cast<void*>(static_cast<at::BFloat16*>(address) + elements);
                 };
@@ -2509,19 +2555,31 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 // and directly publishes its dK/dV tiles. Zero the untouched entries once.
                 dk_parts.zero_();
                 dv_parts.zero_();
-                for (int batch_head = 0; batch_head < batch_size * num_heads_k; ++batch_head) {
+                int const batch_groups = parallel_pack ? 1 : batch_size;
+                for (int batch_head = 0; batch_head < batch_groups * num_heads_k; ++batch_head) {
                     int const batch = batch_head / num_heads_k;
                     int const kv_head = batch_head % num_heads_k;
-                    if (kv_head == 0 || chunked) { dq_initial.zero_(); }
+                    // For a shared packed timeline, each active partition initializes its
+                    // dQ plane before adding to it. Postprocess skips the inactive planes.
+                    if (!phased_packed_d256 && (kv_head == 0 || chunked)) { dq_initial.zero_(); }
                     if (chunked) {
                         // Prefixes grow in order and may add previously untouched K rows.
                         dk_total.zero_();
                         dv_total.zero_();
                     }
                     auto phase = params;
-                    phase.b = phase.b_k = 1;
+                    phase.b = phase.b_k = parallel_pack ? batch_size : 1;
                     phase.h = query_heads;
                     phase.h_k = 1;
+                    if (is_varlen_q && !chunked) {
+                        // The one-sequence fallback still indexes the original THD inputs.
+                        if (serial_pack) {
+                            phase.cu_seqlens_q += batch;
+                            phase.cu_seqlens_k += batch;
+                        }
+                        phase.seqlen_q_rounded = dq_rows;
+                        phase.seqlen_k_rounded = k_rows;
+                    }
                     auto kv_offset = [=](int64_t head_stride, int64_t batch_stride) {
                         return batch * batch_stride + kv_head * head_stride;
                     };
@@ -2544,6 +2602,10 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                             phase.seqlen_k = phase.total_k = q_end;
                             phase.seqlen_q_rounded = round_multiple(q_length, kBlockM);
                             phase.seqlen_k_rounded = round_multiple(q_end, kBlockN);
+                            if (thd_chunks.defined()) {
+                                phase.cu_seqlens_q = thd_chunks.data_ptr<int>() + 4 * (q_start / chunk_rows);
+                                phase.cu_seqlens_k = phase.cu_seqlens_q + 2;
+                            }
                         }
                         for (int group = 0; group < passes_per_kv; ++group) {
                             int const q_head = kv_head * heads_per_kv + group * query_heads;
@@ -2556,7 +2618,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                             phase.do_ptr = offset_bf16(params.do_ptr, q_offset(params.do_row_stride, params.do_head_stride, params.do_batch_stride));
                             phase.o_ptr = offset_bf16(params.o_ptr, q_offset(params.o_row_stride, params.o_head_stride, params.o_batch_stride));
                             phase.dq_ptr = offset_bf16(params.dq_ptr, q_offset(params.dq_row_stride, params.dq_head_stride, params.dq_batch_stride));
-                            int64_t const stats_head = int64_t(batch) * num_heads + q_head;
+                            int64_t const stats_head = (is_varlen_q ? 0 : int64_t(batch) * num_heads) + q_head;
                             phase.softmax_lse_ptr = offset_float(params.softmax_lse_ptr, q_start + stats_head * lse_rows);
                             phase.softmax_lse_log2_ptr = offset_float(params.softmax_lse_log2_ptr, q_start + stats_head * q_rows);
                             phase.dsoftmax_sum = offset_float(params.dsoftmax_sum, q_start + stats_head * q_rows);
