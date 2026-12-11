@@ -144,6 +144,18 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 
 #ifdef USE_PPU
+#if USE_AIU
+    static constexpr bool Sm80Hd128Unpacked = ArchTag::kMinComputeCapability == 80
+        && kHeadDim == 128 && kHeadDimV == 128 && kBlockM == 128
+        && !Is_local && !Has_softcap && !PackGQA && !Split && !PagedKV && !AppendKV
+        && !Is_QSA && !Is_FP8;
+    static constexpr bool PrefetchQK = Sm80Hd128Unpacked && !Is_causal;
+    static constexpr bool Sm80PrefetchV = Sm80Hd128Unpacked && Is_causal
+        && kBlockN == 64 && kNWarps == 4 && kStages == 1 && !Q_in_regs;
+#else
+    static constexpr bool PrefetchQK = false;
+    static constexpr bool Sm80PrefetchV = false;
+#endif
     // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
     // with FA4SkipRescaleO it is 1-4% slower on windowed training shapes.
     static constexpr bool FA4SkipRescaleO = !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
@@ -353,19 +365,23 @@ struct CollectiveMainloopFwdSm80 {
     using SmemCopyOpKVt = SmemCopyOpKVtDefault;
 #endif
     // TSM reads shared memory only; global QSA K/V loads remain cp.async.
+    static constexpr bool Sm80PackGqaTsmQ = ArchTag::kMinComputeCapability == 80
+        && kHeadDim == 128 && kHeadDimV == 128 && !Is_FP8 && !Is_QSA
+        && !AppendKV && !Split && PackGQA && !Q_in_regs && (kBlockM == 128 || kBlockM == 64);
     static constexpr bool QsaTsmQ = QsaConfig::TsmQ && Is_QSA && PackGQA;
     static constexpr bool QsaTsmKV = QsaConfig::TsmKV && Is_QSA && !PagedKVAiu;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     static constexpr bool QsaTsmK = (QsaConfig::TsmKV || QsaConfig::NativeK) && Is_QSA && !PagedKVAiu;
-    using SmemCopyAtomQ = std::conditional_t<!PackGQA || QsaTsmQ, Copy_Atom<SmemCopyOpQ, Element>, std::conditional_t<Is_QSA && kBlockM == 8, Copy_Atom<PPU_U32x2_LDSM_N, Element>, SmemCopyAtom>>;
+    using SmemCopyAtomQ = std::conditional_t<!PackGQA || QsaTsmQ || Sm80PackGqaTsmQ, Copy_Atom<SmemCopyOpQ, Element>, std::conditional_t<Is_QSA && kBlockM == 8, Copy_Atom<PPU_U32x2_LDSM_N, Element>, SmemCopyAtom>>;
 #else
     static constexpr bool QsaTsmK = QsaTsmKV;
-    using SmemCopyAtomQ = std::conditional_t<!PackGQA || QsaTsmQ, Copy_Atom<SmemCopyOpQ, Element>, std::conditional_t<QsaReplicateQK && kBlockM == 8, Copy_Atom<PPU_U32x2_LDSM_N, Element>, SmemCopyAtom>>;
+    using SmemCopyAtomQ = std::conditional_t<!PackGQA || QsaTsmQ || Sm80PackGqaTsmQ, Copy_Atom<SmemCopyOpQ, Element>, std::conditional_t<QsaReplicateQK && kBlockM == 8, Copy_Atom<PPU_U32x2_LDSM_N, Element>, SmemCopyAtom>>;
 #endif
     using SmemCopyAtomK = std::conditional_t<!PagedKV || PagedKVAiu || QsaTsmK, Copy_Atom<SmemCopyOpK, Element>, SmemCopyAtom>;
     using SmemCopyAtomKVt = std::conditional_t<Is_QSA_FP8, SmemCopyAtom,
         std::conditional_t<!PagedKV || PagedKVAiu || QsaTsmKV, Copy_Atom<SmemCopyOpKVt, Element>, SmemCopyAtomTransposed>>;
 #else
+    static constexpr bool Sm80PackGqaTsmQ = false;
     static constexpr bool QsaTsmQ = false, QsaTsmKV = false, QsaTsmK = false;
     using SmemCopyAtomQ = SmemCopyAtom;
     using SmemCopyAtomK = SmemCopyAtom;
@@ -821,7 +837,7 @@ struct CollectiveMainloopFwdSm80 {
         int const qk_tid_thread_slice = QsaReplicateQK ? 0 : tid_thread_slice;
         // Copy Atom retiling
         auto smem_tiled_copy_Q = make_tiled_copy_A(SmemCopyAtomQ{}, tiled_mma_qk);
-        auto smem_thr_copy_Q = !PackGQA || QsaTsmQ ? smem_tiled_copy_Q.get_thread_slice(qk_tid_thread_slice) : smem_tiled_copy_Q.get_thread_slice(qk_thread_idx);
+        auto smem_thr_copy_Q = !PackGQA || QsaTsmQ || Sm80PackGqaTsmQ ? smem_tiled_copy_Q.get_thread_slice(qk_tid_thread_slice) : smem_tiled_copy_Q.get_thread_slice(qk_thread_idx);
         auto smem_tiled_copy_K = make_tiled_copy_B(SmemCopyAtomK{}, tiled_mma_qk);
         auto smem_tiled_copy_V = make_tiled_copy_B(SmemCopyAtomKVt{}, tiled_mma);
 #if defined(USE_PPU) && USE_AIU
@@ -841,6 +857,9 @@ struct CollectiveMainloopFwdSm80 {
 #endif
             if constexpr (QsaTsmQ) {
                 return smem_thr_copy_Q.partition_S(make_mix_tensor_like(make_tensor(sQ.data(), make_layout(shape(sQ)))));
+            } else if constexpr (Sm80PackGqaTsmQ) {
+                auto sQ_aiu = make_tensor(sQ.data(), tile_to_shape(SmemLayoutAtomQKV{}, select<0, 2>(TileShape_MNK{})));
+                return smem_thr_copy_Q.partition_S(make_mix_tensor_like(sQ_aiu));
             } else if constexpr (!PackGQA) {
                 return smem_thr_copy_Q.partition_S(make_mix_tensor_like(sQ));
             } else {
@@ -932,7 +951,7 @@ struct CollectiveMainloopFwdSm80 {
                     });
                 } else {
                     using PackGQAt = flash::PackGQAManager<kBlockM, kHeadDim, NumMmaThreads, Element, Is_QSA, QsaConfig>;
-                    PackGQAt::load_Q(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
+                    PackGQAt::template load_Q<Sm80PackGqaTsmQ>(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
                 }
             }
         } else
@@ -963,7 +982,7 @@ struct CollectiveMainloopFwdSm80 {
             using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK{}), get<2>(TileShape_MNK{}), NumMmaThreads, Element, Is_QSA
             , QsaConfig
             >;
-            PackGQAt::load_Q(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
+            PackGQAt::template load_Q<Sm80PackGqaTsmQ>(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
         }
         cute::cp_async_fence();
 
@@ -1408,6 +1427,16 @@ struct CollectiveMainloopFwdSm80 {
                     tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
                     tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
                 );
+            } else if constexpr (PrefetchQK) {
+                static_assert(!Q_in_regs);
+                flash::gemm_sm80<false, false, false,
+#ifdef FLASHATTENTION_ENABLE_QSA
+                    1,
+#endif
+                    /*PrefetchAB=*/true, /*MOuter=*/true, /*Serpentine=*/Varlen>(
+                    tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
+                    tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                );
             } else {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                 flash::gemm_sm80<Q_in_regs, false, false,
@@ -1460,7 +1489,7 @@ struct CollectiveMainloopFwdSm80 {
                     // Adjust the loadV wait point according to the headdim.
                     // Smaller headdim coresponds to shorter QK gemm, and  PagedKV costs longer loading time,
                     // thus we need to move the wait point farther.
-                    if constexpr (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV)) {
+                    if constexpr (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV) || Sm80PrefetchV) {
                         // Move the waiting of load_V_next to the point before PV gemm for better performance, and need __syncthreads here to guarantee K in tsm has all been used.
                         // According to the test, it only benefits for headdim <= 128.
                         __syncthreads();
@@ -1508,6 +1537,10 @@ struct CollectiveMainloopFwdSm80 {
             Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
 #endif
 #if defined(USE_PPU) && USE_AIU
+            // Consume row scales before exponentiation on the prefetched HD128 path.
+            if constexpr (PrefetchQK && FA4SkipRescaleO && !Fp8PvNsplit) {
+                if (softmax.need_rescale) { softmax.rescale_o(tOrO, scores_scale); }
+            }
             // broadcast the per-row scales into the dead read-stage K
             // buffer immediately after they are computed. so that
             // online_softmax and rescale_o_nsplit below share a single
@@ -1544,7 +1577,7 @@ struct CollectiveMainloopFwdSm80 {
                 }
             }
 #ifdef USE_PPU
-            if constexpr (FA4SkipRescaleO && !Fp8PvNsplit) {
+            if constexpr (!PrefetchQK && FA4SkipRescaleO && !Fp8PvNsplit) {
                 if (softmax.need_rescale) {
                     softmax.rescale_o(tOrO, scores_scale);   // move rescale here to make mma in PV gemm interleave with exp2/add/fma
                 }
@@ -1618,7 +1651,7 @@ struct CollectiveMainloopFwdSm80 {
                 if (defer_v_wait) { flash::cp_async_wait<1>(); __syncthreads(); }
             }
 #endif
-            if constexpr (kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV))) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
+            if constexpr (kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV) || Sm80PrefetchV)) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             if constexpr (UseDecoupled) {
                 constexpr int VSourceN = UseInterleavedKVLayout ? kBlockN
@@ -1743,7 +1776,8 @@ struct CollectiveMainloopFwdSm80 {
                     tOrO, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
                     kStages > 1 ? smem_pipe_read : 0, tiled_mma);
             } else {
-                flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                flash::gemm_rs_sm80<PrefetchQK && !Varlen, Sm80PrefetchV>(
+                    tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
             }
 #else
             flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
