@@ -220,9 +220,10 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
-    static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
-        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-        && std::is_same_v<Element, cutlass::bfloat16_t>;
+    static constexpr bool HeadMajorDqFlags = Deterministic && !Is_local
+        && ArchTag::kMinComputeCapability == 89 && kBlockM == 64 && kBlockN == 128
+        && ((Varlen && kHeadDim == 256 && std::is_same_v<Element, cutlass::bfloat16_t>)
+            || (kHeadDim == 128 && !Has_softcap));
 
     using SeqlenInfo_t = flash::SeqlenInfoQK<Varlen, kBlockM>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local>;
@@ -254,12 +255,13 @@ struct CollectiveMainloopBwdSm80 {
 #endif
     static_assert(!AliasPdS || (!SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
                                && (!Use_CVT_SWZL_LD || AtomLayoutMdQ == 2)));
-    static constexpr bool CombineQdOCopy = AliasPdS && !Has_softcap && (!Varlen || !Use_CVT_SWZL_LD) && kStages == 2 && kStages_dO == 1;
+    static constexpr bool CombineQdOCopy = AliasPdS && !Has_softcap && (!Varlen || !Use_CVT_SWZL_LD || !Deterministic) && kStages == 2 && kStages_dO == 1;
     static constexpr bool OverlapExpInDP = AliasPdS && !Has_softcap && kStages == 2 && kStages_dO == 1;
     static constexpr bool OverlapDSInDV = AliasPdS && !Use_CVT_SWZL_LD && !Has_softcap && kStages == 2 && kStages_dO == 1;
     static constexpr bool MoveQToDQ = OverlapDSInDV && !Is_causal && !Is_local;
-    static constexpr bool TightDetLock = OverlapDSInDV && Deterministic;
-    static constexpr bool PrefetchSdQ = OverlapDSInDV && !Is_local;
+    static constexpr bool FastDetSync = AliasPdS && Use_CVT_SWZL_LD && !Has_softcap && !Is_local && Deterministic;
+    static constexpr bool TightDetLock = (OverlapDSInDV && Deterministic) || (FastDetSync && !Is_causal);
+    static constexpr bool PrefetchSdQ = (OverlapDSInDV || (AliasPdS && Use_CVT_SWZL_LD && !Has_softcap && !Is_causal)) && !Is_local;
 
     // ArchTag-aware gating for the R2S slice-layout fast paths.
     // The file-scope PPU1v0_R2S_SLICE_LAYOUT / PPU1v5_R2S_SLICE_LAYOUT macros only inspect
@@ -1913,12 +1915,17 @@ struct CollectiveMainloopBwdSm80 {
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
                 if constexpr (Deterministic && !TightDetLock && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
-                    // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
-                    // wait is then propagated inside that warp, so the per-warp lane index has
-                    // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
-                    // and race on the dQ atomicAdd.
-                    DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_m_stride, n_block);
+                    if constexpr (FastDetSync) {
+                        cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, n_block);
+                    } else {
+                        // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
+                        // wait is then propagated inside that warp, so the per-warp lane index has
+                        // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
+                        // and race on the dQ atomicAdd.
+                        DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                           m_block * dq_m_stride, n_block);
+                    }
                 }
                 Tensor tdQrdQ = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
                 clear(tdQrdQ);
@@ -1981,8 +1988,23 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 } else {
                     if constexpr (TightDetLock) {
-                        DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                           m_block * dq_m_stride, n_block);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+                        if constexpr (FastDetSync) {
+                            if (thread_idx == 0 && n_block > 0) {
+                                int const* flag = dq_lock_ptr + m_block * dq_m_stride;
+                                int val;
+                                do {
+                                    asm volatile ("ppu.ld.global.acquire.gpu.b32 %0, [%1];\n"
+                                                  : "=r"(val) : "l"(flag) : "memory");
+                                } while (val != n_block);
+                            }
+                            __ppu_barrier_sync(0, NumMmaThreads, 1);
+                        } else
+#endif
+                        {
+                            DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                               m_block * dq_m_stride, n_block);
+                        }
                     }
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
                     #pragma unroll
@@ -1990,10 +2012,24 @@ struct CollectiveMainloopBwdSm80 {
                         atomicAdd(&tdQgdQaccum_atomic(dq_accum_index(i)), tdQrdQ_atomic(i));
                     }
                     if constexpr (TightDetLock) {
-                        __syncthreads();
-                        if (thread_idx < cutlass::NumThreadsPerWarp) {
-                            DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                                  m_block * dq_m_stride);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+                        if constexpr (FastDetSync) {
+                            __ppu_barrier_sync(0, NumMmaThreads, 1);
+                            if (thread_idx == 0) {
+                                int* flag = dq_lock_ptr + m_block * dq_m_stride;
+                                int const next = n_block + 1;
+                                asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
+                                asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
+                                              :: "l"(flag), "r"(next) : "memory");
+                            }
+                        } else
+#endif
+                        {
+                            __syncthreads();
+                            if (thread_idx < cutlass::NumThreadsPerWarp) {
+                                DqBarrier::arrive_inc(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
+                                                      m_block * dq_m_stride);
+                            }
                         }
                     }
                 }
@@ -2153,10 +2189,11 @@ struct CollectiveMainloopBwdSm80 {
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-                    if constexpr (Stagger_dQ_dV && !Is_local
-                                  && ArchTag::kMinComputeCapability == 89
-                                  && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-                                  && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                    if constexpr ((Stagger_dQ_dV && !Is_local
+                                   && ArchTag::kMinComputeCapability == 89
+                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+                                   && std::is_same_v<Element, cutlass::bfloat16_t>)
+                                  || FastDetSync) {
                         // Same full first-warp synchronization as arrive_inc().
                         cutlass::detail::SyncwarpSync::sync();
                         if (thread_idx == 0) {

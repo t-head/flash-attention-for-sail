@@ -115,21 +115,29 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     >;
 #ifdef USE_PPU
     // Schedule independent heads on the inner grid axis for SM80 HD128 non-softcap tiles
-    // outside fixed dense deterministic GQA so heads advance the same key tile concurrently.
-    constexpr bool HeadInner = Arch == 80 && kHeadDim == 128 && !Has_softcap && (!Deterministic || (Is_causal && !Is_local));
+    // outside fixed dense deterministic GQA, and for SM89 HD128 non-causal deterministic tiles
+    // with batch kept outer to bound L2 working set across multi-batch inputs.
+    constexpr bool Hd128Sm89Det = Deterministic && !Is_local && !Has_softcap
+        && Arch == 89 && kHeadDim == 128 && kBlockM == 64 && kBlockN == 128;
+    constexpr bool HeadInner = (Arch == 80 && kHeadDim == 128 && !Has_softcap && (!Deterministic || (Is_causal && !Is_local)))
+        || (Hd128Sm89Det && !Is_causal);
+    constexpr bool HeadInnerBatchOuter = Hd128Sm89Det && !Is_causal;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen && !(Arch == 80 && kHeadDim == 128 && Deterministic && !Has_softcap);
 #else
+    constexpr bool Hd128Sm89Det = false;
     constexpr bool HeadInner = false;
+    constexpr bool HeadInnerBatchOuter = false;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen;
 #endif
     using DefaultScheduler = std::conditional_t<
         UseLPTScheduler,
         flash::SingleTileBwdLPTScheduler,
-        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadInner>
+        flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadInner, HeadInnerBatchOuter>
     >;
     using Scheduler = std::conditional_t<
-        Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
-        && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>,
+        (Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
+         && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>)
+        || (Hd128Sm89Det && Is_causal && (GQA || Varlen)),
         flash::SingleTileBwdGroupScheduler<Varlen, kBlockN>, DefaultScheduler>;
 #ifndef FLASHATTENTION_DISABLE_SM90
     using AttnKernel = std::conditional_t<

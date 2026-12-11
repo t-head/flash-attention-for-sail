@@ -470,10 +470,19 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
         }
 #endif
+        constexpr bool EarlyHook =
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+            PrefetchSerpentine;
+#else
+            false;
+#endif
         if constexpr (PrefetchSerpentine) {
             static_assert(!A_in_regs && !B_in_regs && !SwapAB);
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
             cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
+            if constexpr (EarlyHook && !std::is_same_v<Hook, std::nullptr_t> && !std::is_invocable_v<Hook, int, int>) {
+                fn();
+            }
         }
         #pragma unroll
         for (int i = 0; i < size<2>(tCrA); ++i) {
@@ -499,7 +508,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             }
             if constexpr (!std::is_same_v<Hook, std::nullptr_t>) {
                 if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, int(size<2>(tCrA))); }
-                else if (i == 0) { fn(); }
+                else if (!EarlyHook && i == 0) { fn(); }
             }
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             if constexpr (PrefetchB == 2) { __ppu_sched_bound(); }
