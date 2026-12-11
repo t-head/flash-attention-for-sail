@@ -25,6 +25,8 @@
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
 #ifdef USE_PPU
+#include <cstdlib>
+#include <cstring>
 #include "qsa/tile_scheduler.hpp"
 #endif
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -38,6 +40,15 @@
 #include "epilogue_fwd.hpp"
 
 using namespace cute;
+
+#ifdef USE_PPU
+namespace flash {
+inline bool bf16_skip_rescale_disabled() {
+    const char* value = std::getenv("FA3_DISABLE_BF16_SKIP_RESCALE");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+} // namespace flash
+#endif
 
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
 namespace flash {
@@ -127,6 +138,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
           , bool TeamPingPong = false
+          , bool DisableSkipRescale = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
@@ -196,12 +208,29 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(USE_PPU) && USE_AIU
     static constexpr int kBlockNPagedPerAiuLoad = kBlockN % kBlockNPagedPerAiuLoad_ == 0 ? kBlockNPagedPerAiuLoad_ : 16;   // kBlockNPagedPerAiuLoad_ = 64 or 16
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
-            , QsaConfig, UseDecoupled
+            , QsaConfig, UseDecoupled, DisableSkipRescale
             >;
 #else
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, ElementS, Is_QSA
             , QsaConfig, UseDecoupled
+#ifdef USE_PPU
+            , DisableSkipRescale
+#endif
             >;
+#endif
+#ifdef USE_PPU
+    // Select the rescale policy on the host, before launching the KV loop.
+    if constexpr (cute::is_same_v<Element, cutlass::bfloat16_t> && CollectiveMainloop::FA4SkipRescaleO) {
+        if (flash::bf16_skip_rescale_disabled()) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, true /*DisableSkipRescale*/>(params, stream);
+        }
+    }
 #endif
 #endif
 #if defined(USE_PPU)
