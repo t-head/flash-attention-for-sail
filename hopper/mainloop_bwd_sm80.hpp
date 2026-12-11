@@ -171,11 +171,66 @@ namespace flash {
 
 using namespace cute;
 
+// View a prefix of a flat fragment mode without changing its backing storage.
+template <int N, int Mode, class T>
+CUTLASS_DEVICE decltype(auto) bwd_take_first(T&& t) {
+    using TT = std::remove_cv_t<std::remove_reference_t<T>>;
+    constexpr int S = decltype(size<Mode>(t.layout()))::value;
+    static_assert(N >= 1 && N <= S);
+    if constexpr (N == S && std::is_lvalue_reference_v<T>) {
+        return static_cast<T>(t);
+    } else if constexpr (N == S) {
+        return TT(t);
+    } else {
+        auto l = t.layout();
+        static_assert(is_integral<decltype(shape<Mode>(l))>::value, "fragment mode must be flat");
+        return make_tensor(t.data(), make_layout(replace<Mode>(l.shape(), Int<N>{}), l.stride()));
+    }
+}
+
+template <class F>
+CUTLASS_DEVICE void bwd_head_dim_split(bool first_warp_slice, F&& f) {
+    if (first_warp_slice) { f(Int<3>{}); } else { f(Int<2>{}); }
+}
+
+#ifdef USE_PPU
+// S/dP for the padded HD96 tile need only five of its six 16-wide K steps.
+template <typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4,
+          typename TiledMma, typename TiledCopyA, typename TiledCopyB,
+          typename ThrCopyA, typename ThrCopyB, typename Hook>
+CUTLASS_DEVICE void bwd_gemm_hd96_80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB,
+                                    Tensor3 const& tCsA, Tensor4 const& tCsB, TiledMma tiled_mma,
+                                    TiledCopyA smem_tiled_copy_A, TiledCopyB smem_tiled_copy_B,
+                                    ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B, Hook fn) {
+    CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(acc));
+    CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(acc));
+    CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB));
+    static_assert(CUTE_STATIC_V(size<2>(tCrA)) >= 5);
+    Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
+    Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
+    CUTE_STATIC_ASSERT_V(size<1>(tCsA) == size<1>(tCrA_copy_view));
+    CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));
+    #pragma hggc mmatiestrictly
+    {
+        #pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            cute::copy(smem_tiled_copy_A, tCsA(_, _, i), tCrA_copy_view(_, _, i));
+            cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
+            if constexpr (!std::is_same_v<Hook, std::nullptr_t>) {
+                if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, 5); }
+                else if (i == 0) { fn(); }
+            }
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    }
+}
+#endif
+
 template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false>
+        bool V_in_regs=false, bool TrimPaddedHeadDim=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -203,6 +258,10 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
         && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
         && std::is_same_v<Element, cutlass::bfloat16_t>;
+    static_assert(!TrimPaddedHeadDim || (kHeadDim == 96 && !SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
+                                      && NumMmaWarps == 8 && AtomLayoutNdKV == 4 && AtomLayoutMdQ == 4));
+    // Local masking is register-limited: trim S/dP but keep the full dQ/dK/dV
+    // fragments and atomics to avoid spills in the local path.
 
     using SeqlenInfo_t = flash::SeqlenInfoQK<Varlen, kBlockM>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local>;
@@ -224,16 +283,11 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
 
-    // ArchTag-aware gating for the R2S slice-layout fast paths.
-    // The file-scope PPU1v0_R2S_SLICE_LAYOUT / PPU1v5_R2S_SLICE_LAYOUT macros only inspect
-    // __CUDA_ARCH__, which cannot see the enclosing template's ArchTag. On the PPU a single
-    // sm_80 compile pass emits code for BOTH ppu001 (__CUDA_ARCH__==800) and ppu0015
-    // (__CUDA_ARCH__==890) targets, so in the ppu001 pass PPU1v0_R2S_SLICE_LAYOUT==1 would
-    // otherwise leak into the Arch=89 template (kBlockM=48) and trip tile_to_shape/shape_div
-    // static_asserts. ANDing each macro with ArchTag::kMinComputeCapability keeps every template
-    // on its intended path. These reduce to the original macro values in the SM89-only build.
+    // Match R2S layouts to ArchTag when one compile emits both PPU1.0 and PPU1.5 kernels.
+    // The file-scope macros use __HGGC_ARCH__ and do not see the enclosing ArchTag.
     static constexpr bool kUse_PPU1v0_SliceLayout = (PPU1v0_R2S_SLICE_LAYOUT != 0) && (ArchTag::kMinComputeCapability == 80);
-    static constexpr bool kUse_PPU1v5_SliceLayout = (PPU1v5_R2S_SLICE_LAYOUT != 0) && (ArchTag::kMinComputeCapability == 89);
+    // The trimmed D96 kernel uses the PPU1.5 slice layout on its ArchTag path.
+    static constexpr bool kUse_PPU1v5_SliceLayout = ((PPU1v5_R2S_SLICE_LAYOUT != 0) || TrimPaddedHeadDim) && (ArchTag::kMinComputeCapability == 89);
     static constexpr bool kUse_R2S_SliceLayout    = kUse_PPU1v0_SliceLayout || kUse_PPU1v5_SliceLayout;
 
     static constexpr int NumMmaThreads = NumMmaWarps * cutlass::NumThreadsPerWarp;
@@ -1598,9 +1652,20 @@ struct CollectiveMainloopBwdSm80 {
             Tensor tSrK = cute::conditional_return<KV_in_regs>(tSrK_kv, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sK));
             // if (cute::thread0()) { print(tiled_mma_SdP); print(tSrS); printf("\n"); print(tSrQ); printf("\n"); print(tSrK); printf("\n"); print(tSsQ); printf("\n"); print(tSsK); printf("\n"); }
             /** recompute s=Q*K^T */
-            flash::gemm_sm80<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB>(
-                tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
-                tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr) /*hook*/);
+#ifdef USE_PPU
+            if constexpr (TrimPaddedHeadDim) {
+                static_assert(!KV_in_regs && !SdP_swapAB);
+                bwd_gemm_hd96_80(tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
+                                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV,
+                                 smem_thr_copy_QdO, smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr));
+            } else
+#endif
+            {
+                flash::gemm_sm80<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB>(
+                    tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
+                    tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV,
+                    cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr) /*hook*/);
+            }
             Tensor tLSErLSE = cute::conditional_return<!ShuffleLSE>(make_fragment_like(tSsLSE(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
             if constexpr (!ShuffleLSE) {
                 cute::copy(tSsLSE(_, kStages > 1 ? smem_pipe_read : 0), tLSErLSE);
@@ -1642,9 +1707,18 @@ struct CollectiveMainloopBwdSm80 {
             auto hook = cute::conditional_return<(kStages > 1)>(load_Q_next, nullptr);
             Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
             Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
-            flash::gemm_sm80<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB>(
-                tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
-                tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
+#ifdef USE_PPU
+            if constexpr (TrimPaddedHeadDim) {
+                static_assert(!V_in_regs && !KV_in_regs && !SdP_swapAB);
+                bwd_gemm_hd96_80(tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
+                                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
+            } else
+#endif
+            {
+                flash::gemm_sm80<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB>(
+                    tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
+                    tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
+            }
             Tensor tLSErdPsum = cute::conditional_return<!ShuffledPsum>(make_fragment_like(tSsdPsum(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
             /** D=rowsum(dO) step1: reduce row data inside a warp range*/
             if constexpr (!ShuffledPsum) {
@@ -1735,10 +1809,21 @@ struct CollectiveMainloopBwdSm80 {
                 clear(tdQrdQ);
                 Tensor tdQrdS = mma_partition_fragment_AB</*A=*/!dQ_swapAB>(thr_mma_dQ, sdS);
                 Tensor tdQrK = mma_partition_fragment_AB</*A=*/dQ_swapAB>(thr_mma_dQ, sKt);
-                flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB>(
-                    tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
-                    // smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, load_dO_next);
-                    smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+                if constexpr (TrimPaddedHeadDim && !Is_local) {
+                    bool const first_warp_slice = (thread_idx / (32 * AtomLayoutMdQ)) == 0;
+                    bwd_head_dim_split(first_warp_slice, [&](auto n) {
+                        auto&& acc = bwd_take_first<decltype(n)::value, 2>(tdQrdQ);
+                        auto&& reg = bwd_take_first<decltype(n)::value, 1>(tdQrK);
+                        auto&& smem = bwd_take_first<decltype(n)::value, 1>(tdQsKt);
+                        flash::gemm_sm80<false, false, dQ_swapAB>(
+                            acc, tdQrdS, reg, tdQsdS, smem, tiled_mma_dQ,
+                            smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+                    });
+                } else {
+                    flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB>(
+                        tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
+                        smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+                }
                 // if (cute::thread0()) { print_tensor(tdQrdQ); }
                 // We can reuse r2s_thr_copy_dQaccum for this partitioning
                 Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
@@ -1785,9 +1870,19 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 } else {
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
-                    #pragma unroll
-                    for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
-                        atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i));
+                    if constexpr (TrimPaddedHeadDim && !Is_local) {
+                        constexpr int kFull = CUTE_STATIC_V(size(tdQrdQ_atomic));
+                        static_assert(kFull % 3 == 0);
+                        int const valid = (thread_idx / (32 * AtomLayoutMdQ)) == 0 ? kFull : kFull * 2 / 3;
+                        #pragma unroll
+                        for (int i = 0; i < kFull; ++i) {
+                            if (i < valid) { atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i)); }
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
+                            atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i));
+                        }
                     }
                 }
             };
