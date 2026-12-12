@@ -12,6 +12,7 @@ struct QsaConfig {
     static constexpr bool NativeK = false, ShareKV = false;
     static constexpr bool FixedGroup = false, DirectIndex = false, SingleTile = false;
     static constexpr bool DirectGroupIndex = false;
+    static constexpr bool CombinePrivate = false;
     static constexpr bool PredicatedQ = true;
     static constexpr bool QueryFirst = false, ReuseTokenIndices = false;
 };

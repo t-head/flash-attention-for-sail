@@ -92,4 +92,28 @@ public:
     }
 
 };
+template<int BlockM>
+class QsaRunTileScheduler : public SingleTileScheduler<true, false, true, BlockM> {
+    using Base = SingleTileScheduler<true, false, true, BlockM>;
+public:
+    using typename Base::Params;
+    using typename Base::WorkTileInfo;
+    using Base::Base;
+    static dim3 get_grid_shape(Params const& p, int) {
+        return {uint32_t(p.num_blocks + p.num_batch), uint32_t(p.num_head), 1};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        int const tile = int(blockIdx.x);
+        int const* prefix = p.num_splits_dynamic_ptr;
+        if (!prefix || tile >= __ldg(prefix + p.num_batch)) { return {0, 0, -1, 0}; }
+        int first = 0, last = p.num_batch;
+        while (last - first > 1) {
+            int const middle = (first + last) / 2;
+            if (__ldg(prefix + middle) <= tile) { first = middle; }
+            else { last = middle; }
+        }
+        return {tile - __ldg(prefix + first), int(blockIdx.y), first, 0};
+    }
+};
 }  // namespace flash

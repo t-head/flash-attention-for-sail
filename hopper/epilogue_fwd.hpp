@@ -23,6 +23,17 @@ namespace flash {
 
 using namespace cute;
 
+template<bool Enabled>
+struct QsaCombineParams {};
+
+template<>
+struct QsaCombineParams<true> {
+    void const* qsa_combine_priv_ptr = nullptr;
+    float const* qsa_combine_priv_lse_ptr = nullptr;
+    int const* qsa_combine_routes_ptr = nullptr;
+    int const* qsa_any_private_ptr = nullptr;
+};
+
 template <class TileShape_MNK_PV_, class ClusterShape_, class Element_, class ArchTag_,
           int NumEpilogueThreads_, bool Varlen_, bool PackGQA_, bool Split_, bool FP8PermuteCol=false, bool Is_QSA_=false
           , class QsaConfig = flash::QsaConfig
@@ -141,7 +152,7 @@ struct CollectiveEpilogueFwd {
 #endif
 
     // Host side kernel arguments
-    struct Arguments {
+    struct Arguments : QsaCombineParams<QsaConfig::CombinePrivate> {
         Element* ptr_O;
         ShapeO const shape_O;
         StrideO const stride_O;
@@ -157,7 +168,7 @@ struct CollectiveEpilogueFwd {
     };
 
     // Device side kernel params
-    struct Params {
+    struct Params : QsaCombineParams<QsaConfig::CombinePrivate> {
         Element* ptr_O;
         ShapeO const shape_O;
         StrideO const stride_O;
@@ -220,7 +231,8 @@ struct CollectiveEpilogueFwd {
             args.stride_LSE_partial,
             make_stride(make_stride(get<1>(args.stride_LSE_partial), get<0>(args.stride_LSE_partial)), get<1>(args.stride_LSE_partial) * qhead_per_khead, get<2>(args.stride_LSE_partial), get<3>(args.stride_LSE_partial))
         );
-        return {args.ptr_O, args.shape_O, args.stride_O, shape_O_packed, stride_O_packed,
+        return {static_cast<QsaCombineParams<QsaConfig::CombinePrivate> const&>(args),
+                args.ptr_O, args.shape_O, args.stride_O, shape_O_packed, stride_O_packed,
                 args.ptr_O_partial, args.stride_O_partial, stride_O_partial_packed,
                 args.ptr_LSE, args.stride_LSE, shape_LSE_packed, stride_LSE_packed,
                 args.ptr_LSE_partial, args.stride_LSE_partial, stride_LSE_partial_packed,
@@ -294,6 +306,50 @@ struct CollectiveEpilogueFwd {
         // If we will possibly need tOrO in FP32, we'd want to permute tOrO before type conversion.
         // Otherwise we can permute after conversion.
         if constexpr (NeedFP8Permute && Split) { flash::permute_output_fp8_Vcolmajor(tOrO); }
+        if constexpr (PackGQA && QsaConfig::CombinePrivate) {
+            static_assert(Use_smem && !Split);
+            if (params.qsa_any_private_ptr && __ldg(params.qsa_any_private_ptr)) {
+                flash::SeqlenInfo<Varlen, kBlockM> lengths{bidb, size<0>(params.shape_O), params.cu_seqlens, params.seqused};
+                int const ratio = params.qhead_per_khead_divmod.divisor;
+                auto* row_lse = reinterpret_cast<float*>(shared_storage.tensors.epilogue.smem_o.data());
+                auto mma_lse = tiled_mma_lse.get_thread_slice(thread_idx);
+                Tensor coords_lse = mma_lse.partition_C(make_identity_tensor(select<0, 1>(TileShape_MNK_PV{})));
+                Tensor coords_lse_rc = make_tensor(coords_lse.data(), flash::convert_layout_acc_rowcol(coords_lse.layout()));
+                #pragma unroll
+                for (int mi = 0; mi < size(lse); ++mi) {
+                    int const row = get<0>(coords_lse_rc(mi, _0{}));
+                    if (get<1>(coords_lse_rc(_0{}, _0{})) == 0) { row_lse[row] = lse(mi); }
+                }
+                flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+                auto mma_o = tiled_mma.get_thread_slice(thread_idx);
+                Tensor coords_o = mma_o.partition_C(make_identity_tensor(select<0, 1>(TileShape_MNK_PV{})));
+                Tensor coords_o_rc = make_tensor(coords_o.data(), flash::convert_layout_acc_rowcol(coords_o.layout()));
+                Tensor output_rc = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
+                #pragma unroll
+                for (int mi = 0; mi < size<0>(output_rc); ++mi) {
+                    int const local_row = get<0>(coords_o_rc(mi, _0{}));
+                    int const packed_row = m_block * kBlockM + local_row;
+                    int const row = lengths.offset + packed_row / ratio;
+                    int const head = bidh * ratio + packed_row % ratio;
+                    if (packed_row < lengths.seqlen * ratio && __ldg(params.qsa_combine_routes_ptr + row) == 2) {
+                        float const a = row_lse[local_row];
+                        float const b = __ldg(params.qsa_combine_priv_lse_ptr + int64_t(head) * get<1>(params.stride_LSE) + row);
+                        float const maximum = fmaxf(a, b);
+                        float const ea = a == -INFINITY ? 0.f : expf(a - maximum);
+                        float const eb = b == -INFINITY ? 0.f : expf(b - maximum);
+                        float const sum = ea + eb;
+                        auto const* priv = static_cast<Element const*>(params.qsa_combine_priv_ptr)
+                            + int64_t(row) * get<0>(params.stride_O) + int64_t(head) * get<2>(params.stride_O);
+                        #pragma unroll
+                        for (int ni = 0; ni < size<1>(output_rc); ++ni) {
+                            int col = get<1>(coords_o_rc(_0{}, ni));
+                            if constexpr (PairedVColumns) { col = (col & ~72) | ((col & 8) << 3) | ((col & 64) >> 3); }
+                            output_rc(mi, ni) = sum > 0.f ? (ea * output_rc(mi, ni) + eb * float(priv[col])) / sum : 0.f;
+                        }
+                    }
+                }
+            }
+        }
         Tensor tOrO_out = make_tensor_like<Element>(tOrO);
         // SplitKV stores FP32 partials directly; the BF16 smem output is unused.
         static constexpr bool QsaSplitStore = Is_QSA
@@ -406,7 +462,30 @@ struct CollectiveEpilogueFwd {
                     if (get<1>(taccOcO_lse_row(_0{})) == 0 && row < seqlen_o) { mLSE(row) = lse(mi); }
                 }
             } else {
-                PackGQA_t::store_LSE(mLSE, lse, tiled_mma_lse, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+                if constexpr (QsaConfig::CombinePrivate) {
+                    auto combined_lse = make_tensor_like<float>(lse);
+                    #pragma unroll
+                    for (int mi = 0; mi < size(lse); ++mi) { combined_lse(mi) = lse(mi); }
+                    if (params.qsa_any_private_ptr && __ldg(params.qsa_any_private_ptr)) {
+                        int const ratio = params.qhead_per_khead_divmod.divisor;
+                        #pragma unroll
+                        for (int mi = 0; mi < size(lse); ++mi) {
+                            int const packed_row = m_block * kBlockM + get<0>(taccOcO_lse_row(mi));
+                            int const row = offset_o + packed_row / ratio;
+                            int const head = bidh * ratio + packed_row % ratio;
+                            if (packed_row < seqlen_o * ratio && __ldg(params.qsa_combine_routes_ptr + row) == 2) {
+                                float const a = lse(mi);
+                                float const b = __ldg(params.qsa_combine_priv_lse_ptr + int64_t(head) * get<1>(params.stride_LSE) + row);
+                                float const maximum = fmaxf(a, b);
+                                float const sum = (a == -INFINITY ? 0.f : expf(a - maximum)) + (b == -INFINITY ? 0.f : expf(b - maximum));
+                                combined_lse(mi) = sum > 0.f ? maximum + logf(sum) : -INFINITY;
+                            }
+                        }
+                    }
+                    PackGQA_t::store_LSE(mLSE, combined_lse, tiled_mma_lse, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+                } else {
+                    PackGQA_t::store_LSE(mLSE, lse, tiled_mma_lse, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+                }
             }
         }
 

@@ -275,11 +275,13 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #ifdef USE_PPU
-    static constexpr bool UsePersistentScheduler = !TeamPingPong && (Is_QSA || Varlen || Is_causal);
+    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || Is_causal);
     using Scheduler = std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
         flash::QsaSingleTileScheduler<Varlen, Split,
             QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
-        std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>;
+        std::conditional_t<UseDecoupled && QsaConfig::SingleTile && Varlen,
+            flash::QsaRunTileScheduler<kBlockM>,
+            std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>;
     using AttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,
@@ -364,6 +366,12 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     };
 
     typename CollectiveEpilogue::Arguments epilogue_args {
+        [&] {
+            if constexpr (QsaConfig::CombinePrivate) {
+                return flash::QsaCombineParams<true>{params.qsa_combine_priv_ptr, params.qsa_combine_priv_lse_ptr,
+                    params.qsa_combine_routes_ptr, params.qsa_any_private_ptr};
+            } else { return flash::QsaCombineParams<false>{}; }
+        }(),
         static_cast<ElementOut*>(params.o_ptr),
         {seqlen_q, params.dv, params.h, batch_q, params.num_splits},  // shape_O
         {params.o_row_stride, _1{}, params.o_head_stride, !is_varlen_q ? params.o_batch_stride : 0, 0}, // stride_O
@@ -408,9 +416,20 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 
     int device;
     CHECK_CUDA(hggcGetDevice(&device));
-    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-    });
+    typename AttnKernel::Params kernel_params = [&] {
+#ifdef USE_PPU
+        if constexpr (Arch < 90) {
+            return AttnKernel::to_underlying_arguments({
+                mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args, params.qsa_any_fallback_ptr
+            });
+        } else
+#endif
+        {
+            return AttnKernel::to_underlying_arguments({
+                mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
+            });
+        }
+    }();
 
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
     dim3 block_dims = AttnKernel::get_block_shape();
