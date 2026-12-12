@@ -77,6 +77,7 @@ def _flash_attn_forward(
     s_aux: Optional[torch.Tensor] = None,
     qsa_allow_aiu: bool = False,
     deterministic: bool = False,
+    qsa_query_loc: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _flash_attn_forward_native(**locals())
 
@@ -87,7 +88,8 @@ def _flash_attn_forward_native(
     page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary,
     q_descale, k_descale, v_descale, softmax_scale, causal, window_size_left,
     window_size_right, attention_chunk, softcap, rotary_interleaved, scheduler_metadata,
-    num_splits, pack_gqa, sm_margin, s_aux, qsa_allow_aiu, deterministic, **scheduling,
+    num_splits, pack_gqa, sm_margin, s_aux, qsa_allow_aiu, deterministic,
+    qsa_query_loc=None, **scheduling,
 ):
     # Both inference entry points normalize strides before passing tensors to the native API.
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
@@ -139,6 +141,7 @@ def _flash_attn_forward_native(
         s_aux,
         qsa_allow_aiu,
         deterministic,
+        qsa_query_loc=qsa_query_loc,
         **scheduling,
     )
     if scheduling.get("prepare_only"):
@@ -188,11 +191,17 @@ def _flash_attn_forward_fake(
     s_aux: Optional[torch.Tensor] = None,
     qsa_allow_aiu: bool = False,
     deterministic: bool = False,
+    qsa_query_loc: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
     Returns tensors with the correct shapes and dtypes without actual computation.
     """
+    if qsa_query_loc is not None:
+        if (page_table is None or page_table.ndim != 3 or qsa_query_loc.dtype != torch.int32
+                or qsa_query_loc.device != q.device or qsa_query_loc.ndim != 1
+                or not qsa_query_loc.is_contiguous() or qsa_query_loc.numel() < 2):
+            raise ValueError("qsa_query_loc must be contiguous INT32 request offsets on q.device for QSA")
 
     # Determine if we're in varlen mode
     is_varlen_q = cu_seqlens_q is not None
@@ -452,7 +461,7 @@ def setup_context(ctx, inputs, output):
         ctx.deterministic = inputs[36] or torch.are_deterministic_algorithms_enabled()
         _check_qsa_backward_options(
             (inputs[25], inputs[26]), inputs[27], inputs[28], inputs[35],
-            tuple(inputs[i] for i in (3, 4, 5, 6, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 34)),
+            tuple(inputs[i] for i in (3, 4, 5, 6, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 34, 37)),
         )
         ctx.save_for_backward(q, k, v, out, softmax_lse, page_table, cu_seqlens_q, seqused_k)
         ctx.mark_non_differentiable(*output[1:])
@@ -1104,6 +1113,7 @@ def flash_attn_with_kvcache(
     prepare_only: bool = False,
     scheduler_workspace=None,
     decode: bool = False,
+    qsa_query_loc: Optional[torch.Tensor] = None,
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -1228,7 +1238,7 @@ def flash_attn_with_kvcache(
         _check_qsa_backward_options(
             window_size, attention_chunk, softcap, qsa_allow_aiu,
             (k, v, qv, cu_seqlens_k_new, cache_batch_idx, cache_leftpad,
-             rotary_cos, rotary_sin, rotary_seqlens, q_descale, k_descale, v_descale, s_aux),
+             rotary_cos, rotary_sin, rotary_seqlens, q_descale, k_descale, v_descale, s_aux, qsa_query_loc),
         )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
@@ -1288,6 +1298,7 @@ def flash_attn_with_kvcache(
         s_aux,
         qsa_allow_aiu,
         deterministic,
+        qsa_query_loc,
     )
     if prepare_only:
         return out

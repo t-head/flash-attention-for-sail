@@ -20,6 +20,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
+#include "qsa/union_launch.h"
 #include "flash_fwd_hd128_dispatch.h"
 #include "decode_scratch.h"
 #endif
@@ -1065,6 +1066,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         , bool prepare_only = false
         , std::optional<at::Tensor> scheduler_workspace_ = {}
         , bool decode = false
+#ifndef FA3_HLLM_BUILD
+        , std::optional<at::Tensor> qsa_query_loc_ = {}
+#endif
         ) {
     CHECK_DEVICE(q);
     // Select Q's device before reading its properties and launching the kernel.
@@ -1127,6 +1131,18 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                 "deterministic KV-cache attention requires a QSA page_table");
     bool const deterministic_qsa = qsa_page_table && (deterministic || at::globalContext().deterministicAlgorithms());
     if (deterministic_qsa && num_splits <= 0) { num_splits = 1; }
+#ifndef FA3_HLLM_BUILD
+    if (qsa_query_loc_) {
+        auto const& loc = *qsa_query_loc_;
+        TORCH_CHECK(qsa_page_table, "qsa_query_loc requires a QSA page_table");
+        TORCH_CHECK(loc.device() == q.device() && loc.scalar_type() == at::kInt
+                    && loc.dim() == 1 && loc.is_contiguous() && loc.numel() >= 2
+                    && loc.numel() - 1 <= std::numeric_limits<int>::max(),
+                    "qsa_query_loc must be contiguous INT32 [num_requests + 1] on the query device");
+    }
+    bool const qsa_union_window = is_causal && window_size_left == -1 && window_size_right == -1
+        && attention_chunk == 0 && softcap == 0.0;
+#endif
 
     at::Tensor cu_seqlens_q;
     bool const is_varlen_q = cu_seqlens_q_.has_value();
@@ -1573,11 +1589,45 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     if (params.is_qsa && (params.is_e4m3 || params.seqlen_q > 1)) { params.pack_gqa = true; }
 #endif
 
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
+    auto union_candidate = params;
+    union_candidate.num_splits = 1;
+    union_candidate.pack_gqa = true;
+    auto const output_begin = reinterpret_cast<uintptr_t>(out.const_data_ptr());
+    auto const output_end = output_begin + out.numel() * out.element_size();
+    auto overlaps_output = [&](at::Tensor const& tensor) {
+        auto const begin = reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
+        auto const end = begin + at::detail::computeStorageNbytes(tensor.sizes(), tensor.strides(), tensor.element_size());
+        return begin < output_end && output_begin < end;
+    };
+    bool aligned = true;
+    for (auto const& tensor : {q, k, v, out}) {
+        aligned &= reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0;
+    }
+    bool const can_union = !prepare_only && qsa_union_window
+        && (!pack_gqa_.has_value() || pack_gqa_.value())
+        && run_qsa_union_supported(union_candidate)
+        && q.is_contiguous() && k.stride(-1) == 1 && v.stride(-1) == 1 && out.is_contiguous()
+        && k.device() == q.device() && v.device() == q.device() && out.device() == q.device()
+        && page_table.device() == q.device() && cu_seqlens_q.device() == q.device()
+        && seqused_k_->device() == q.device()
+        && int64_t(num_pages) * page_size <= std::numeric_limits<int>::max()
+        && aligned && !overlaps_output(q) && !overlaps_output(k) && !overlaps_output(v)
+        && !overlaps_output(page_table) && !overlaps_output(cu_seqlens_q)
+        && !overlaps_output(*seqused_k_) && (!qsa_query_loc_ || !overlaps_output(*qsa_query_loc_));
+    bool const qsa_union_auto = num_splits <= 0 && can_union;
+    if (qsa_union_auto) { params.num_splits = 1; params.pack_gqa = true; }
+#endif
+
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT)
     // Packing is resolved only after the initial split heuristic. Refine the
     // automatic count before allocating split buffers, using the same direct
     // path eligibility as launch and scheduler metadata.
-    if (num_splits <= 0 && qsa_small_decode_2048(params)
+    if (num_splits <= 0
+#ifndef FA3_HLLM_BUILD
+        && !qsa_union_auto
+#endif
+        && qsa_small_decode_2048(params)
         && qsa_config_supported(params)
         && (qsa_sm89_uses_single_tile(params) || qsa_sm80_uses_single_tile(params))
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
@@ -1673,6 +1723,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && params.total_q == int64_t(params.b) * params.seqlen_q
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
         && !q_v_.has_value() && !s_aux_.has_value();
+#ifndef FA3_HLLM_BUILD
+    qsa_without_scheduler_metadata |= can_union && run_qsa_union_supported(params);
+#endif
 #endif
     // A prepared plan contains immutable per-request splits and their maximum.
     // Keep the persistent scheduler's 32 atomic counters private to each launch.
@@ -2065,11 +2118,24 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
+        bool launched_union = false;
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
+        if (can_union && run_qsa_union_supported(params)) {
+            int const requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
+                : (params.seqlen_q == 1 ? 1 : params.b);
+            int32_t const* loc = qsa_query_loc_ ? qsa_query_loc_->data_ptr<int32_t>()
+                : (params.seqlen_q == 1 ? nullptr : params.cu_seqlens_q);
+            flash::QsaUnionWorkspaceLayout layout(params, requests);
+            auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
+            run_qsa_union_pipeline(params, loc, requests, workspace.data_ptr(), layout, stream);
+            launched_union = true;
+        }
+#endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-        bool const launched_tail = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
+        bool const launched_tail = !launched_union && num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
         if (!launched_tail)
 #endif
-        { run_mha_fwd(params, stream); }
+        { if (!launched_union) { run_mha_fwd(params, stream); } }
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
@@ -3034,7 +3100,8 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "bool deterministic = False,"
         "bool prepare_only = False,"
         "Tensor(workspace!)? scheduler_workspace = None,"
-        "bool decode = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "bool decode = False,"
+        "Tensor? qsa_query_loc = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"

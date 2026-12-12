@@ -1,0 +1,65 @@
+// Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include "flash.h"
+
+namespace flash {
+
+struct QsaUnionWorkspaceLayout {
+    static constexpr int chunk_queries = 256;
+    static constexpr int set_splits = 4;
+    int kv_width, hash_size, num_chunks, max_set_chunks, max_kv_slots, max_priv_rows, private_width;
+    int64_t valid_offset, fallback_offset, routes_offset, token_offsets_offset, chunks_offset;
+    int64_t cu_q_offset, cu_k_offset, used_q_offset, used_k_offset, sources_offset, tiles_offset;
+    int64_t row_cu_offset, selected_offset, shared_offset, set_bits_offset, chunk_keys_offset, chunk_indices_offset, private_table_offset;
+    int64_t kv_offset, kv_bytes, private_offset, private_bytes, private_lse_offset, bytes;
+
+    QsaUnionWorkspaceLayout(Flash_fwd_params const& p, int requests)
+        : kv_width((p.seqlen_k + 63) / 64 * 64)
+        , hash_size(p.seqlen_k <= 2051 ? 4096 : (p.seqlen_k <= 4096 ? 8192 : 16384))
+        , num_chunks((p.total_q + chunk_queries - 1) / chunk_queries + (requests == 1 ? 0 : requests))
+        , max_set_chunks(std::min(num_chunks, int((32LL << 20) / ((kv_width + set_splits * (kv_width / 32 + 2) + 2 * hash_size) * 4LL))))
+        , max_kv_slots(std::max(1, std::min({num_chunks, 256,
+              int((256LL << 20) / (2LL * kv_width * p.h_k * 512))})))
+        , max_priv_rows(p.total_q <= (128LL << 20) / (p.h * 516LL)
+              && int64_t(p.total_q) * (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) * 4 <= (64LL << 20) ? p.total_q : 0)
+        , private_width(((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64)
+        , valid_offset(0)
+        , fallback_offset(70)
+        , routes_offset(fallback_offset + p.total_q)
+        , token_offsets_offset(routes_offset + p.total_q)
+        , chunks_offset(token_offsets_offset + p.total_q)
+        , cu_q_offset(chunks_offset + int64_t(num_chunks) * 7)
+        , cu_k_offset(cu_q_offset + max_kv_slots + 1)
+        , used_q_offset(cu_k_offset + max_kv_slots + 1)
+        , used_k_offset(used_q_offset + max_kv_slots)
+        , sources_offset(used_k_offset + max_kv_slots)
+        , tiles_offset(sources_offset + max_kv_slots)
+        , row_cu_offset(tiles_offset + max_kv_slots + 1)
+        , selected_offset(row_cu_offset + p.total_q + 1)
+        , shared_offset(selected_offset + p.total_q)
+        , set_bits_offset(shared_offset + int64_t(max_set_chunks) * kv_width)
+        , chunk_keys_offset(set_bits_offset + int64_t(max_set_chunks) * set_splits * (kv_width / 32 + 2))
+        , chunk_indices_offset(chunk_keys_offset + int64_t(max_set_chunks) * hash_size)
+        , private_table_offset(chunk_indices_offset + int64_t(max_set_chunks) * hash_size)
+        , kv_offset(((private_table_offset + int64_t(max_priv_rows) * private_width) * 4 + 15) / 16 * 16)
+        , kv_bytes(int64_t(max_kv_slots) * kv_width * p.h_k * 256 * 2)
+        , private_offset(kv_offset + 2 * kv_bytes)
+        , private_bytes(int64_t(max_priv_rows) * p.h * 256 * 2)
+        , private_lse_offset(private_offset + private_bytes)
+        , bytes(private_lse_offset + int64_t(max_priv_rows) * p.h * 4) {}
+
+    int64_t elements() const { return bytes; }
+};
+
+}
+
+#if defined(USE_PPU) && !defined(FA3_HLLM_BUILD)
+void run_mha_fwd(Flash_fwd_params&, hggcStream_t);
+#endif
+
+bool run_qsa_union_supported(Flash_fwd_params const&);
+void run_qsa_union_pipeline(Flash_fwd_params const&, int32_t const*, int,
+                            void*, flash::QsaUnionWorkspaceLayout const&, hggcStream_t);
