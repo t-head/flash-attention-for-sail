@@ -16,7 +16,11 @@ struct Fp8SingleQuery : flash::QsaConfig {
     static constexpr bool DirectIndex = false, SingleTile = true;
 };
 struct Fp8SixHead : Fp8SingleQuery {
-    static constexpr bool FixedGroup = true;
+    static constexpr bool FixedGroup = true, TrimHighRows = true;
+};
+struct Fp8LowRows : Fp8SingleQuery {
+    static constexpr bool DirectGroupIndex = true, TrimHighRows = true;
+    static constexpr int KVStride = 0;
 };
 // H24 uses two independent V partitions for both decode and prefill.
 struct Fp8TwoVPart : Fp8SingleQuery {
@@ -55,6 +59,8 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
             if (p.h_k == 2) { launch_fp8<true, Fp8TwoVPart>(p, stream); }
             else { launch_fp8<true, Fp8SixHead>(p, stream); }
         }
+    } else if (qsa_fp8_uses_low_rows(p)) {
+        launch_fp8<false, Fp8LowRows>(p, stream);
     } else if (p.h / p.h_k <= 16) {
         if (p.num_splits == 1) { launch_fp8<false, Fp8Generic>(p, stream); }
         else { launch_fp8<true, Fp8Generic>(p, stream); }
