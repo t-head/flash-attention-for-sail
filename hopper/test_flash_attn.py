@@ -1289,7 +1289,7 @@ def test_flash3_bwd_public_schema():
 requires_sm89_d256_varlen_backward = pytest.mark.skipif(
     cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
     or DISABLE_BACKWARD or DISABLE_HDIM256
-    or os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_BWD", "FALSE") != "TRUE"
+    or not hasattr(torch.ops.flash_attn_3, "_bwd_autograd")
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
     reason="requires the opt-in PPU SM89 D256 backward path",
 )
@@ -1429,6 +1429,8 @@ def test_d256_varlen_bwd_packed_q_fixed_kv(q_lengths, seqlen_k, causal, determin
     (2, 129, 129),
     (4, 2048, 2048),
     (2, 4097, 4097),
+    (2, 8192, 8192),
+    (2, 8193, 8193),
     (3, 129, 257),
     (2, 257, 129),
 ])
@@ -1600,6 +1602,81 @@ def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype,
     expected = step()
     for _ in range(4):
         _assert_d256_bitwise(step(), expected)
+
+    for b, (nq, nk) in enumerate(zip(q_lengths, k_lengths)):
+        q_slice = slice(q_offsets[b], q_offsets[b + 1])
+        k_slice = slice(k_offsets[b], k_offsets[b + 1])
+        indices = (q_slice, q_slice, k_slice, k_slice)
+        actual = [t[s] for t, s in zip((expected[0], *expected[2:]), indices)]
+        if not nq or not nk:
+            for tensor in actual:
+                assert torch.count_nonzero(tensor).item() == 0
+            continue
+
+        # For the long, square case, check the middle 128 rows. Each sampled
+        # key needs all contributing queries and the full window of each query.
+        check = slice(None)
+        if nq > 2048:
+            assert nq == nk and min(window) >= 0
+            halo = sum(window)
+            start = nq // 2 - 64
+            region = slice(start - halo, start + 128 + halo)
+            q_slice = slice(q_slice.start + region.start, q_slice.start + region.stop)
+            k_slice = slice(k_slice.start + region.start, k_slice.start + region.stop)
+            actual = [t[region] for t in actual]
+            check = slice(halo, halo + 128)
+
+        ref_qkv = tuple(
+            t[s].detach().cpu().float().unsqueeze(0).requires_grad_()
+            for t, s in zip(qkv, (q_slice, k_slice, k_slice))
+        )
+        ref_out = attention_ref(*ref_qkv, window_size=window)[0]
+        ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout[q_slice].cpu().float().unsqueeze(0))
+        for name, result, ref in zip(("out", "dQ", "dK", "dV"), actual, (ref_out, *ref_grads)):
+            _assert_d256_close(result[check].cpu(), ref[0, check], name)
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.skipif(DISABLE_LOCAL, reason="local attention is disabled")
+@pytest.mark.parametrize("seqlen,heads,kv_heads,window,dout_offset", [
+    pytest.param(2177, 1, 1, (512, 0), 0, id="one-sided-final-stripe-tail"),
+    pytest.param(3200, 4, 2, (129, 255), 0, id="two-sided-gqa"),
+    pytest.param(2048, 2, 1, (1024, 0), 0, id="short-gqa-wide-window"),
+    pytest.param(2048, 2, 1, (512, 0), 0, id="short-gqa-narrow-window"),
+    pytest.param(1024, 2, 1, (512, 0), 0, id="short-gqa-replay"),
+    pytest.param(1024, 2, 1, (64, 1), 1, id="offset-dout"),
+    pytest.param(2048, 4, 1, (512, 0), 0, id="four-head-mqa"),
+])
+def test_d256_fixed_sliding_window_ordered_stripes(seqlen, heads, kv_heads, window, dout_offset):
+    torch.random.manual_seed(0)
+    qkv = tuple(
+        torch.randn(1, seqlen, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for h in (heads, kv_heads, kv_heads)
+    )
+    dout = torch.randn(qkv[0].numel() + dout_offset, device="cuda", dtype=qkv[0].dtype)
+    dout = dout[dout_offset:].view_as(qkv[0])
+
+    def step():
+        out, lse = flash_attn_func(
+            *qkv, window_size=window, deterministic=True, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    actual = step()
+    # The public backward does not use the autograd stripe workspace.
+    reference = torch.ops.flash_attn_3.bwd(
+        dout.clone(), *qkv, actual[0], actual[1], window_size_left=window[0],
+        window_size_right=window[1], deterministic=True,
+    )[:3]
+    _assert_d256_bitwise(actual, (*actual[:2], *reference))
+    _assert_d256_bitwise(actual, step())
+
+    ref_qkv = tuple(t.detach().to(device="cpu", dtype=torch.float32).requires_grad_() for t in qkv)
+    ref_out = attention_ref(*ref_qkv, window_size=window)[0]
+    ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout.cpu().float())
+    for name, result, expected in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                      (ref_out, *ref_grads)):
+        _assert_d256_close(result.cpu(), expected, name)
 
 
 @requires_sm89_d256_varlen_backward

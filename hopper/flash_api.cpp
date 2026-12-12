@@ -2503,6 +2503,13 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
             at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
             out_padded.narrow(1, 0, seqlen_q).copy_(out);
             out = out_padded;
+        } else if (head_size == 256 && q_type == torch::kBFloat16 && deterministic
+                   && !is_causal && (window_size_left >= 0 || window_size_right >= 0)
+                   && (reinterpret_cast<uintptr_t>(dout.data_ptr()) % 16 != 0
+                       || dout.stride(-2) % 8 || dout.stride(-3) % 8 || (batch_size > 1 && dout.stride(0) % 8))) {
+            // Full tiles read dO in 16-byte vectors. A contiguous view can
+            // still have an unaligned storage offset.
+            dout = dout.clone(at::MemoryFormat::Contiguous);
         }
     }
     if (enable_bwd_seqlen_padding && total_k > 0) {
@@ -2553,12 +2560,56 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const phased_d256 = phased_packed_d256 || (d256_training && deterministic
         && (batch_size == 1 ? seqlen_q > d256_fixed_short_max_seqlen
             : (!is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen)));
-    if (!phased_d256 && !is_varlen) {
+    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
+    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    bool const fused_local_kv = arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+        && deterministic && softcap == 0.0 && batch_size == 1
+        && (num_heads == 2 * num_heads_k || num_heads == 4 * num_heads_k)
+        && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
+        && !is_causal && (window_size_left >= 0 || window_size_right >= 0);
+    bool const short_local_replay = fused_local_kv && Autograd && sm_margin == 0
+        && num_heads == 2 && seqlen_k >= 1024 && n_blocks <= 16
+        && window_size_left >= 0 && window_size_left <= 1024 && window_size_right == 0
+        && n_blocks <= (window_size_left + kBlockM - 1) / kBlockM;
+    bool const raw_local_dq = !short_local_replay && Autograd && arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+        && deterministic && softcap == 0.0 && sm_margin == 0 && !is_causal
+        && batch_size == 1 && num_heads <= 2
+        && (num_heads == num_heads_k || (fused_local_kv && seqlen_k <= 2048))
+        && kBlockM == 64 && kBlockN == 128 && head_size == 256 && head_size_v == 256
+        && seqlen_q == seqlen_k && seqlen_k >= 1024 && seqlen_k <= 8192
+        && window_size_left >= 0 && window_size_right >= 0
+        && int64_t(window_size_left) + window_size_right <= 512;
+#else
+    constexpr bool fused_local_kv = false;
+    constexpr bool raw_local_dq = false;
+    constexpr bool short_local_replay = false;
+#endif
+    at::Tensor joined_kv_workspace;
+    uint8_t* joined_kv = nullptr;
+    int64_t const kv_plane_bytes = int64_t(seqlen_k_rounded) * head_size_rounded * num_heads_k * sizeof(float);
+    int64_t const kv_flag_bytes = int64_t(n_blocks) * num_heads_k * sizeof(int);
+    int raw_dq_slots = 0;
+    int const left_tiles = raw_local_dq ? (window_size_left + kBlockM - 1) / kBlockM : 0;
+    int const right_tiles = raw_local_dq ? (window_size_right + kBlockM - 1) / kBlockM : 0;
+    if (raw_local_dq) {
+        raw_dq_slots = D256LocalDqWorkspace::raw_tail_slots_before(n_blocks, m_blocks, left_tiles, right_tiles);
+        dq_accum = torch::empty({int64_t(m_blocks + raw_dq_slots) * num_heads * kBlockM * head_size}, opts.dtype(at::kFloat));
+    } else if (!phased_d256 && !is_varlen) {
         dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     } else if (!phased_d256) {
         dq_accum = torch::empty({num_heads, total_q_padded_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     }
-    if (num_heads_k != num_heads && !phased_d256) {  // MQA / GQA
+    if (fused_local_kv) {
+        // A single wave of short two-head groups needs only two FP32 additions
+        // per element. Otherwise, the first head initializes both tiles.
+        joined_kv_workspace = raw_local_dq
+            ? torch::zeros({2 * kv_plane_bytes}, opts.dtype(at::kByte))
+            : torch::empty({2 * kv_plane_bytes + kv_flag_bytes}, opts.dtype(at::kByte));
+        joined_kv = joined_kv_workspace.data_ptr<uint8_t>();
+    } else if (num_heads_k != num_heads && !phased_d256) {  // MQA / GQA
         if (!is_varlen) {
             dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
@@ -2582,8 +2633,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
                      dq_accum.defined() ? dq_accum.data_ptr() : nullptr,
-                     dk_accum.defined() ? dk_accum.data_ptr() : nullptr,
-                     dv_accum.defined() ? dv_accum.data_ptr() : nullptr,
+                     joined_kv ? joined_kv : (dk_accum.defined() ? dk_accum.data_ptr() : nullptr),
+                     joined_kv ? joined_kv + kv_plane_bytes : (dv_accum.defined() ? dv_accum.data_ptr() : nullptr),
                      softmax_lse.data_ptr(),
                      softmax_d.data_ptr(),
                      /*p_dropout=*/0.f,
@@ -2603,16 +2654,64 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     // params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
     // Will be zero'ed out in the backward preprocess kernel
-    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
-    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
     bool const use_cursor = !d256_training && !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
         && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
     at::Tensor dq_semaphore = use_cursor
         ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
         : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    at::Tensor local_dq_partials;
+    if (raw_local_dq) {
+        auto* const tails = dq_accum.data_ptr<float>() + int64_t(m_blocks) * num_heads * kBlockM * head_size;
+        params.local_dq = {tails, D256LocalDqWorkspace::RawContributions, right_tiles, left_tiles, raw_dq_slots};
+    } else if (Autograd && arch == 89 && q_type == torch::kBFloat16 && head_size == 256 && head_size_v == 256
+        && params.is_local && deterministic && softcap == 0.0 && sm_margin == 0
+        && !is_varlen && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && batch_size == 1 && num_heads <= 8 && seqlen_q == seqlen_k
+        && seqlen_k >= 1024
+        && window_size_left >= 0 && window_size_left <= 1024
+        && window_size_right >= 0 && window_size_right <= 1024) {
+        int const before = (window_size_right + kBlockM - 1) / kBlockM;
+        int const crossing = before + (window_size_left + kBlockM - 1) / kBlockM;
+        // A short two-head group fits on a single wave with one CTA per K tile.
+        if (short_local_replay) {
+            int const slots = D256LocalDqWorkspace::short_slots_before(n_blocks, m_blocks, crossing);
+            local_dq_partials = torch::empty({int64_t(slots) * num_heads * kBlockM * head_size}, opts.dtype(at::kFloat));
+            params.local_dq = {local_dq_partials.data_ptr<float>(), 0, before, crossing, slots};
+        }
+        // Wider overlaps are worth replaying only for smaller head groups.
+        else if (seqlen_k >= 2048 && crossing > 0 && crossing <= 16 && n_blocks > crossing
+            && (num_heads <= 4 || crossing <= 8)) {
+            // For each pair of Q tiles crossing a boundary, the right stripe
+            // contributes one more K tile than for the preceding pair.
+            int const slots = ((crossing + 1) / 2) * (crossing / 2 + 1);
+            constexpr int64_t max_partial_elements = (64 * 1024 * 1024) / sizeof(float);
+            for (int shift = 2; shift <= 8; ++shift) {
+                int const stripe_tiles = 1 << shift;
+                // A Q tile can overlap at most one boundary.
+                if (crossing > 2 * stripe_tiles) { continue; }
+                int const boundaries = (n_blocks - 1) / stripe_tiles;
+                if (boundaries == 0) { break; }
+                int64_t const elements = int64_t(boundaries) * slots * num_heads * kBlockM * head_size;
+                if (elements > max_partial_elements) { continue; }
+                // With long narrow windows, sixteen independent stripes already
+                // cover the ordered writes. Favor fewer boundary fragments.
+                if (crossing <= 8 && n_blocks >= 128 && shift < 8
+                    && int64_t(n_blocks) * num_heads >= 32 * stripe_tiles) { continue; }
+                local_dq_partials = torch::empty({elements}, opts.dtype(at::kFloat));
+                params.local_dq = {local_dq_partials.data_ptr<float>(), shift, before, crossing, slots};
+                break;
+            }
+        }
+    }
+#endif
     at::Tensor dk_semaphore, dv_semaphore;
-    if (num_heads_k != num_heads && params.deterministic && !phased_d256) {
+    if (joined_kv) {
+        if (!raw_local_dq) { params.dk_semaphore = reinterpret_cast<int*>(joined_kv + 2 * kv_plane_bytes); }
+    } else if (num_heads_k != num_heads && params.deterministic && !phased_d256) {
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,
         // so these must start at zero. They also have to outlive this block because the kernel is
         // launched further below.

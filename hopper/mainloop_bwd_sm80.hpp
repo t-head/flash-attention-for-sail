@@ -216,7 +216,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
-        bool V_in_regs=false, bool OwnsDqPartition_=false, bool PackedD256_=false, bool ParallelD256_=false>
+        bool V_in_regs=false, bool OwnsDqPartition_=false, bool PackedD256_=false, bool ParallelD256_=false, bool RawLocalDq=false>
 #else
         bool V_in_regs=false>
 #endif
@@ -328,7 +328,7 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool Mma_dKV_is_RS = AtomLayoutMSdP == 1 && AtomLayoutNdKV == NumMmaWarps && SdP_swapAB && !dKV_swapAB;
 #ifdef FLASHATTENTION_D256_BWD
     static constexpr bool OwnsDqPartition = OwnsDqPartition_;
-    static constexpr bool UseDqSemaphore = Deterministic && !OwnsDqPartition;
+    static constexpr bool UseDqSemaphore = Deterministic && !OwnsDqPartition && !RawLocalDq;
     static constexpr bool PackedD256 = PackedD256_;
     static constexpr bool ParallelD256 = ParallelD256_;
 #else
@@ -354,11 +354,14 @@ struct CollectiveMainloopBwdSm80 {
     // back to the original [dV][dK][dQ] order (Load_dO_in_S stays on, so the tail dO load is still
     // covered and the static_assert below is satisfied).
 #ifdef FLASHATTENTION_D256_BWD
-    // Local deterministic backward keeps its non-staggered warp order.
+    static constexpr bool UseLocalDqCtaWait = D256Training && UseDqSemaphore && Is_local && !Has_softcap
+        && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>;
+    // Fixed BF16 windows wait once for both staggered warp groups.
     static constexpr bool Stagger_dQ_dV =
         ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS
-        && (!D256Training || !Deterministic || !Is_local || Has_softcap);
+        && (!D256Training || !Deterministic || !Is_local || Has_softcap || RawLocalDq || (UseLocalDqCtaWait && !Varlen));
 #else
+    static constexpr bool UseLocalDqCtaWait = false;
     static constexpr bool Stagger_dQ_dV =
         ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS;
 #endif
@@ -390,6 +393,10 @@ struct CollectiveMainloopBwdSm80 {
     // trailing the iteration. Local masking needs the registers back (it spills otherwise).
     static constexpr bool KV_in_regs =
         kHeadDim == 64 && kBlockM == 64 && kBlockN == 128 && kStages > 1 && !SdP_swapAB && !V_in_regs && !Is_local;
+    static constexpr bool UseLocalDqStripes = UseLocalDqCtaWait && !Varlen && !Has_softcap;
+#ifdef FLASHATTENTION_D256_BWD
+    static_assert(!RawLocalDq || (Is_local && !Varlen && !Use_CVT_SWZL_LD && Stagger_dQ_dV));
+#endif
 
     using AtomLayoutSdP = std::conditional_t<
         !SdP_swapAB,
@@ -883,6 +890,7 @@ struct CollectiveMainloopBwdSm80 {
         int dq_flag_m_blocks = 0;
 #ifdef FLASHATTENTION_D256_BWD
         D256PackedBwdPlan const* pack_plan = nullptr;
+        D256LocalDqWorkspace local_dq;
 #endif
     };
 
@@ -991,6 +999,22 @@ struct CollectiveMainloopBwdSm80 {
         int64_t const cursor_stride = int64_t(dq_num_batch) * dq_num_head;
         int64_t const cursor_index = int64_t(n_block) * cursor_stride + bidb * dq_num_head + bidh;
         int covered_until = 0;  // Only lane 0 of warp 0 consumes this value.
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+        // Dense local backward can also publish a K tile's completed Q prefix.
+        // Only reuse the preprocessed flags when every cursor slot was cleared.
+        bool const use_local_cursor = UseLocalDqCtaWait && !Varlen
+            && params.seqused_q == nullptr && params.seqused_k == nullptr
+            && cute::ceil_div(seqlen_info.seqlen_k, kBlockN) <= cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
+#else
+        constexpr bool use_local_cursor = false;
+#endif
+        auto local_dq_rank = [&](int mb) {
+            // Invert BlockMN_t's left-window bound. Skipped K tiles never
+            // advance the dQ semaphore for this Q tile.
+            int const first_key = mb * kBlockM + seqlen_info.seqlen_k - seqlen_info.seqlen_q
+                - params.window_size_left;
+            return n_block - std::max(0, first_key / kBlockN);
+        };
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sdO = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdO{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
@@ -1061,6 +1085,22 @@ struct CollectiveMainloopBwdSm80 {
         Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.ptr_dQaccum)),
 #endif
                                       params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen_q ? bidb : 0);
+#ifdef FLASHATTENTION_D256_BWD
+        auto const tail_offset = [&]() -> int64_t {
+            if constexpr (RawLocalDq) {
+                auto const& workspace = params.local_dq;
+                constexpr int tile_elements = kBlockM * kHeadDim;
+                int const q_tiles = cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
+                int const first_slot = D256LocalDqWorkspace::raw_tail_slots_before(
+                    n_block, q_tiles, workspace.crossing_tiles, workspace.tiles_before_boundary);
+                int64_t const tile = int64_t(bidh) * workspace.slots_per_boundary + first_slot - m_block_min;
+                return workspace.partials - mdQaccum.data().get() + tile * tile_elements;
+            }
+            return 0;
+        }();
+        int const first_atomic_m = n_block < D256LocalDqWorkspace::RawPrefixTiles ? m_block_min
+            : 2 * (n_block + 1 - D256LocalDqWorkspace::RawPrefixTiles) + params.local_dq.crossing_tiles;
+#endif
 
         Tensor gQ = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
         Tensor gdO = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
@@ -1930,6 +1970,28 @@ struct CollectiveMainloopBwdSm80 {
 #else
         constexpr bool EarlyDout = false;
 #endif
+        auto const& local_dq = params.local_dq;
+        int const local_stripe = UseLocalDqStripes && local_dq.partials
+            ? n_block >> local_dq.stripe_shift : 0;
+        int const local_first_n = local_stripe << local_dq.stripe_shift;
+        int const local_first_m = local_first_n * (kBlockN / kBlockM) - local_dq.tiles_before_boundary;
+        int64_t const partial_start = [&]() -> int64_t {
+            if constexpr (UseLocalDqStripes) {
+                if (local_stripe > 0) {
+                    if (local_dq.stripe_shift == 0) {
+                        return dq_bh * local_dq.slots_per_boundary + D256LocalDqWorkspace::short_slots_before(
+                            local_first_n, cute::ceil_div(seqlen_q, kBlockM), local_dq.crossing_tiles);
+                    }
+                    int const boundaries = (cute::ceil_div(seqlen_k, kBlockN) - 1) >> local_dq.stripe_shift;
+                    return (dq_bh * boundaries + local_stripe - 1) * local_dq.slots_per_boundary;
+                }
+            }
+            return 0;
+        }();
+        auto local_boundary_row = [&](int mb) {
+            int const row = mb - local_first_m;
+            return local_stripe > 0 && row >= 0 && row < local_dq.crossing_tiles ? row : -1;
+        };
         auto bwd_step = [&](int m_block, auto mask_fn) {
             Tensor tSrS = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             clear(tSrS);
@@ -2231,20 +2293,26 @@ struct CollectiveMainloopBwdSm80 {
                 // if (cute::thread0()) { print_tensor(tdVrdV); }
             };
             auto wait_dq = [&] {
-                // SyncwarpSync requires the lane index so every warp observes the predecessor.
-                int dq_rank = n_block;
-                if constexpr (Is_local) {
-                    constexpr int kBlockN = get<1>(TileShape_MNK{});
-                    // Invert BlockMN_t::get_m_block_min_max's left-window bound.
-                    // Skipped K tiles never advance this Q tile's semaphore.
-                    int const first_key = m_block * kBlockM + seqlen_k - seqlen_q - params.window_size_left;
-                    dq_rank -= std::max(0, first_key / kBlockN);
-                }
+                int const dq_rank = Is_local ? local_dq_rank(m_block) : n_block;
                 if ((!SkipDqSemaphoreEnds && !Is_local) || dq_rank != 0) {
-                    if constexpr (PackedD256) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+                    if (use_local_cursor) {
+                        if (thread_idx == 0 && covered_until <= m_block) {
+                            int const* pred = params.dq_semaphore + cursor_index - cursor_stride;
+                            do {
+                                asm volatile ("ppu.ld.global.acquire.gpu.b32 %0, [%1];\n"
+                                              : "=r"(covered_until) : "l"(pred) : "memory");
+                            } while (covered_until <= m_block);
+                        }
+                        __syncthreads();
+                        return;
+                    }
+#endif
+                    if constexpr (PackedD256 || UseLocalDqCtaWait) {
                         cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
                             dq_lock_ptr, thread_idx, m_block * dq_m_stride, dq_rank);
                     } else {
+                        // SyncwarpSync requires the lane index of every warp.
                         DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
                                            m_block * dq_m_stride, dq_rank);
                     }
@@ -2280,7 +2348,34 @@ struct CollectiveMainloopBwdSm80 {
                         tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                         smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
                 }
-                if constexpr (UseDqSemaphore && (Is_local || PackedD256)) { wait_dq(); }
+                if constexpr (UseLocalDqStripes) {
+                    int const boundary_row = local_boundary_row(m_block);
+                    if (boundary_row >= 0) {
+                        // Save each later K tile separately. The merge replays
+                        // these FP32 additions after the earlier stripe.
+                        int const prior_slots = ((boundary_row + 1) / 2) * (boundary_row / 2 + 1);
+                        int64_t const slot = partial_start + (local_dq.stripe_shift == 0 ? boundary_row
+                            : prior_slots + n_block - local_first_n);
+                        float* const partial = local_dq.partials + slot * (kBlockM * kHeadDim);
+                        float* const tile = &gdQaccum(0, m_block);
+                        if constexpr (Use_CVT_SWZL_LD) {
+                            publish_dq(tdQrdQ, partial + (dq_base(m_block) - tile),
+                                       _0{}, size(tdQrdQ), cute::true_type{});
+                        } else {
+                            auto source = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
+                            auto dest = tdQgdQaccum(_, _, m_block);
+                            #pragma unroll
+                            for (int i = 0; i < size(source); ++i) {
+                                partial[&dest(i) - tile] = source(i);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if constexpr (UseDqSemaphore && ((Is_local && !Stagger_dQ_dV) || PackedD256
+                                                 || (Is_local && !UseLocalDqCtaWait))) {
+                    wait_dq();
+                }
 #else
                     flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dKV_swapAB>(
                         tdVrdV, tdVrP, tdVrdO, tdVsPt, tdVsdO_cur,
@@ -2375,6 +2470,17 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 } else {
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
+#ifdef FLASHATTENTION_D256_BWD
+                    if constexpr (RawLocalDq) {
+                        if (m_block < first_atomic_m) {
+                            #pragma unroll
+                            for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
+                                *(&tdQgdQaccum_atomic(i) + tail_offset) = tdQrdQ_atomic(i);
+                            }
+                            return;
+                        }
+                    }
+#endif
                     #pragma unroll
                     for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
                         atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i));
@@ -2417,6 +2523,11 @@ struct CollectiveMainloopBwdSm80 {
                 // the next iteration can be issued from inside the staggered region's first gemm.
                 do_mma_dK(nullptr);
                 __syncthreads();
+#ifdef FLASHATTENTION_D256_BWD
+                if constexpr (UseLocalDqCtaWait) {
+                    if (!UseLocalDqStripes || local_boundary_row(m_block) < 0) { wait_dq(); }
+                }
+#endif
                 if constexpr (UseCtaDqWait) {
                     // One acquiring poller per CTA. The full-CTA barrier is outside
                     // the staggered region, so both halves have matching barriers.
@@ -2438,7 +2549,10 @@ struct CollectiveMainloopBwdSm80 {
                             dq_lock_ptr, thread_idx, m_block * dq_m_stride, n_block);
                     }
                 }
-                if (thread_idx >= NumMmaThreads / 2) {
+                // Start more dQ warps early so their ordered writes can
+                // overlap dV. Both groups issue exactly one Q prefetch.
+                constexpr int dv_first_threads = NumMmaThreads / (UseLocalDqStripes ? 4 : 2);
+                if (thread_idx >= dv_first_threads) {
                     do_mma_dQ(load_Q_next);
                     do_mma_dV(nullptr);
                 } else {
@@ -2503,6 +2617,14 @@ struct CollectiveMainloopBwdSm80 {
         auto dq_deterministic_arrive = [&](int mb) {
             if constexpr (UseDqSemaphore) {
 #ifdef FLASHATTENTION_D256_BWD
+                if constexpr (UseLocalDqStripes) {
+                    int const stripe_tiles = 1 << local_dq.stripe_shift;
+                    // The next stripe stores its overlap out of line, so no
+                    // semaphore crosses a stripe boundary.
+                    if (local_dq.partials && (((n_block + 1) & (stripe_tiles - 1)) == 0 || local_boundary_row(mb) >= 0)) {
+                        return;
+                    }
+                }
                 if constexpr (SkipDqSemaphoreEnds || Is_local) {
                     int const q_end = std::min((mb + 1) * kBlockM, seqlen_q);
                     int const k_end = (n_block + 1) * get<1>(TileShape_MNK{});
@@ -2512,22 +2634,22 @@ struct CollectiveMainloopBwdSm80 {
                     if (k_end >= last_key_end) { return; }
                 }
 #endif
-                __syncthreads();
+                // The fixed local stagger already synchronized after writing dQ.
+                if constexpr (!(UseLocalDqStripes && Stagger_dQ_dV)) { __syncthreads(); }
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-                    if constexpr ((UseCtaDqWait || PackedD256) && ArchTag::kMinComputeCapability == 89
+                    if constexpr ((UseCtaDqWait || PackedD256 || UseLocalDqCtaWait) && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128) {
                         // Same full first-warp synchronization as arrive_inc().
                         cutlass::detail::SyncwarpSync::sync();
                         if (thread_idx == 0) {
-                            int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
-                            int const next = UseCursor ? mb + 1 : n_block + 1;
-                            // Dense publishes the last completed Q tile plus one. Packed
-                            // publishes the next KV contributor to this Q tile. The GPU
-                            // fence orders all writes preceding the full-CTA barrier.
+                            bool const cursor = UseCursor || use_local_cursor;
+                            int* flag = cursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
+                            int const next = cursor ? mb + 1 : (Is_local ? local_dq_rank(mb) : n_block) + 1;
+                            // The GPU fence orders all writes preceding the full-CTA barrier.
                             asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
                             asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
                                           :: "l"(flag), "r"(next) : "memory");
@@ -2562,6 +2684,32 @@ struct CollectiveMainloopBwdSm80 {
             : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
 
         auto mask_fn = [&](auto& tSrS, int m_block) {
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr ((UseLocalDqStripes || RawLocalDq) && !SdP_swapAB && !SeparateMaskingIterations) {
+                // Backward has no sink tokens or attention chunks. With bottom-right
+                // alignment the local band is 0 <= q - k + right <= left + right.
+                auto coords = thr_mma_SdP.partition_C(make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{}));
+                int const key = n_block * kBlockN;
+                unsigned const origin = unsigned(m_block * kBlockM - key) + unsigned(seqlen_k - seqlen_q)
+                    + unsigned(params.window_size_right);
+                unsigned const width = unsigned(params.window_size_left) + unsigned(params.window_size_right);
+                if (key <= seqlen_k - kBlockN && width >= kBlockM + kBlockN - 2
+                    && origin - (kBlockN - 1) <= width - (kBlockM + kBlockN - 2)) { return; }
+                auto mask_band = [&](auto full_key) {
+                    #pragma unroll
+                    for (int i = 0; i < size(tSrS); ++i) {
+                        int const col = get<1>(coords(i));
+                        if ((!decltype(full_key)::value && col >= seqlen_k - key)
+                            || origin + int(get<0>(coords(i))) - col > width) {
+                            tSrS(i) = -INFINITY;
+                        }
+                    }
+                };
+                if (key <= seqlen_k - kBlockN) { mask_band(cute::true_type{}); }
+                else { mask_band(cute::false_type{}); }
+                return;
+            }
+#endif
             if constexpr ((Deterministic && Is_causal && !Is_local && !Has_softcap
                           && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
                           && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
