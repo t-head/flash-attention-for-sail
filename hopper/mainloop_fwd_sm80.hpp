@@ -42,7 +42,6 @@ template <int kNWarps, int Stages, bool Q_in_regs, class TileShape_MNK_, int kHe
         bool PackGQA_, bool Split_, class ElementSAux_, bool Is_QSA_=false
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
-          , bool DisableSkipRescale = false
           >
 struct CollectiveMainloopFwdSm80 {
 
@@ -147,7 +146,7 @@ struct CollectiveMainloopFwdSm80 {
 #ifdef USE_PPU
     // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
     // with FA4SkipRescaleO it is 1-4% slower on windowed training shapes.
-    static constexpr bool FA4SkipRescaleO = !DisableSkipRescale && !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
+    static constexpr bool FA4SkipRescaleO = !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
         (kBlockM >  16 && (ArchTag::kMinComputeCapability >= 89 || (kHeadDim != 64 && kHeadDim != 192) || (kHeadDim == 64 && kHeadDimV == 64 && kNWarps == 2 && !Q_in_regs && !Is_local))) ||   // prefill
         (kBlockM == 16 && (ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256))  // decode
     );
@@ -1499,7 +1498,7 @@ struct CollectiveMainloopFwdSm80 {
             auto scores_scale = [&]() {
                 if constexpr (Is_QSA_FP8) {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf, true>(tSrS);
-                } else if constexpr (FA4SkipRescaleO) {
+                } else if constexpr (SharedStorage::kSkipRescaleO) {
                     return softmax.template max_get_scale_skip<Is_first_iter, Check_inf>(tSrS);
                 } else {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf>(tSrS);
@@ -1545,7 +1544,7 @@ struct CollectiveMainloopFwdSm80 {
                 }
             }
 #ifdef USE_PPU
-            if constexpr (FA4SkipRescaleO && !Fp8PvNsplit) {
+            if constexpr (SharedStorage::kSkipRescaleO && !Fp8PvNsplit) {
                 if (softmax.need_rescale) {
                     softmax.rescale_o(tOrO, scores_scale);   // move rescale here to make mma in PV gemm interleave with exp2/add/fma
                 }
@@ -1590,7 +1589,7 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 #ifdef USE_PPU
             if constexpr (!Fp8PvNsplit) {
-                if constexpr ((!Is_first_iter) && (!FA4SkipRescaleO)) {
+                if constexpr ((!Is_first_iter) && (!SharedStorage::kSkipRescaleO)) {
                     if constexpr (Is_QSA_FP8) { softmax.template rescale_o<true>(tOrO, scores_scale); }
                     else { softmax.rescale_o(tOrO, scores_scale); }
                 }
@@ -2082,7 +2081,7 @@ struct CollectiveMainloopFwdSm80 {
             }
         };
         apply_mask(n);
-        if constexpr (DisableSkipRescale) { softmax.template max_get_scale<true, true>(scores); }
+        if constexpr (!SharedStorage::kSkipRescaleO) { softmax.template max_get_scale<true, true>(scores); }
         else { softmax.template max_get_scale_skip<true, true>(scores); }
         softmax.template online_softmax<true, true>(scores);
         convert_p();
@@ -2107,7 +2106,7 @@ struct CollectiveMainloopFwdSm80 {
             end(phase);
             bool const masked = (Is_causal || Is_local) && (n >= masked_right || (Is_local && n < masked_left));
             if (masked) { apply_mask(n); }
-            if (DisableSkipRescale || masked) {
+            if (!SharedStorage::kSkipRescaleO || masked) {
                 auto scales = softmax.template max_get_scale<false, true>(scores);
                 softmax.template online_softmax<false, true>(scores);
                 softmax.rescale_o(output, scales);

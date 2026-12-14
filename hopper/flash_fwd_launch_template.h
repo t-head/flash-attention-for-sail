@@ -136,7 +136,6 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , bool UseDecoupled = false
           , bool TeamPingPong = false
           , bool PreparedDecode = false
-          , bool DisableSkipRescale = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
@@ -155,7 +154,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                 PagedKVAiu, kBlockNPagedPerAiuLoad_,
 #endif
                 AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
-                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, true /*PreparedDecode*/, DisableSkipRescale>(params, stream);
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, true>(params, stream);
         }
     }
     static_assert(!QsaConfig::M || (Is_QSA && kHeadDim == 256
@@ -228,29 +227,12 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(USE_PPU) && USE_AIU
     static constexpr int kBlockNPagedPerAiuLoad = kBlockN % kBlockNPagedPerAiuLoad_ == 0 ? kBlockNPagedPerAiuLoad_ : 16;   // kBlockNPagedPerAiuLoad_ = 64 or 16
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
-            , QsaConfig, UseDecoupled, DisableSkipRescale
+            , QsaConfig, UseDecoupled
             >;
 #else
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, ElementS, Is_QSA
             , QsaConfig, UseDecoupled
-#ifdef USE_PPU
-            , DisableSkipRescale
-#endif
             >;
-#endif
-#ifdef USE_PPU
-    // Select the rescale policy on the host, before launching the KV loop.
-    if constexpr (cute::is_same_v<Element, cutlass::bfloat16_t> && CollectiveMainloop::FA4SkipRescaleO) {
-        if (flash::bf16_skip_rescale_disabled()) {
-            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
-                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
-#if USE_AIU
-                PagedKVAiu, kBlockNPagedPerAiuLoad_,
-#endif
-                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
-                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, PreparedDecode, true /*DisableSkipRescale*/>(params, stream);
-        }
-    }
 #endif
 #endif
 #if defined(USE_PPU)
@@ -432,6 +414,15 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 
     int device;
     CHECK_CUDA(hggcGetDevice(&device));
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    // Dispatch once on the host. Both kernels use the same tiling and scheduler.
+    static constexpr bool CanSkip = cute::is_same_v<Element, cutlass::bfloat16_t> && CollectiveMainloop::FA4SkipRescaleO;
+    using DefaultKernel = AttnKernel;
+    using RescaleKernel = std::conditional_t<Arch >= 89, flash::enable_sm89<typename DefaultKernel::WithRescale>,
+                                                        flash::enable_sm80<typename DefaultKernel::WithRescale>>;
+    BOOL_SWITCH(CanSkip && flash::bf16_skip_rescale_disabled(), ForceRescale, [&] {
+    using AttnKernel = std::conditional_t<CanSkip && ForceRescale, RescaleKernel, DefaultKernel>;
+#endif
     typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
         mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
     });
@@ -480,6 +471,9 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                                            Arch >= 90 && Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation /*launch_with_pdl*/);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    });
+#endif
 }
 
 template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA>
