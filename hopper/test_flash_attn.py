@@ -1263,19 +1263,38 @@ def _d256_forward_with_dispatch_check(run, expected_team):
 
 
 @requires_sm89_d256_forward
-@pytest.mark.parametrize("layout,q_lengths,k_lengths", [
-    ("fixed", (2049, 2049), (2049, 2049)),
-    ("fixed", (129, 129), (65, 65)),
-    ("varlen", (1,), (1,)),
-    ("varlen", (8193,), (8193,)),
-    ("varlen", (129, 513, 2048), (129, 513, 2048)),
-    ("varlen", (129, 257, 1025), (0, 129, 1025)),
-    ("varlen", (8193, 8193), (8193, 8193)),
+@pytest.mark.parametrize("layout,q_lengths,k_lengths,pack_gqa,expect_team", [
+    ("fixed", (2049, 2049), (2049, 2049), False, True),
+    ("fixed", (129, 129), (65, 65), False, True),
+    ("varlen", (1,), (1,), False, True),
+    ("varlen", (8193,), (8193,), False, True),
+    ("varlen", (129, 513, 2048), (129, 513, 2048), False, True),
+    ("varlen", (129, 257, 1025), (0, 129, 1025), False, True),
+    ("varlen", (8193, 8193), (8193, 8193), False, True),
+    ("fixed", (8,) * 8, (2048,) * 8, None, True),
+    ("fixed", (8,) * 64, (2048,) * 64, None, False),
+    ("fixed", (8,) * 64, (2048,) * 64, False, True),
+    ("fixed", (129,) * 32, (65,) * 32, None, False),
+    ("varlen", (16,) * 16, (8192,) * 16, None, False),
+    ("varlen", (64,) * 32, (2048,) * 32, None, True),
+    ("varlen", (65,) * 32, (2048,) * 32, None, False),
+    ("varlen", (3,) * 255 + (1025,), (3,) * 255 + (1025,), None, False),
+    ("varlen", (64,) * 63 + (1536,), (64,) * 63 + (1536,), None, True),
+    ("varlen", (2048,) + (32,) * 63, (2048,) + (32,) * 63, None, True),
+    ("varlen", (64,) * 63 + (2048,), (64,) * 63 + (2048,), None, True),
+    ("varlen", (32,) * 255 + (4096,), (32,) * 255 + (4096,), None, True),
+    ("varlen", (64,) * 255 + (4096,), (64,) * 255 + (4096,), None, True),
+    ("varlen", (31,) * 63 + (2048,), (31,) * 63 + (2048,), None, False),
+    ("varlen", (65,) * 63 + (2048,), (65,) * 63 + (2048,), None, False),
+    ("varlen", (64,) * 63 + (1025,), (64,) * 63 + (1025,), None, False),
+    ("varlen", (3,) * 255 + (4096,), (3,) * 255 + (4096,), None, False),
+    ("varlen", (64,) * 63 + (2048,), (32,) * 63 + (2048,), None, False),
+    ("varlen", (8193,) + (3,) * 255, (8193,) + (3,) * 255, None, True),
 ])
-def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
+def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, expect_team):
     torch.manual_seed(0)
     options = {"device": "cuda", "dtype": torch.bfloat16}
-    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": False, "return_attn_probs": True}
+    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": pack_gqa, "return_attn_probs": True}
     offsets_q = list(itertools.accumulate(q_lengths, initial=0))
     if layout == "fixed":
         q = torch.randn(len(q_lengths), q_lengths[0], 16, 256, **options)
@@ -1291,7 +1310,7 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
 
     packed = layout == "varlen" and len(q_lengths) > 1
     output, lse = _d256_forward_with_dispatch_check(
-        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192),
+        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192) if expect_team or DISABLE_PACKGQA else None,
     )
     again, lse_again = op(*args, **kwargs)
     reference, reference_lse = op(*args, **kwargs, sm_margin=1)

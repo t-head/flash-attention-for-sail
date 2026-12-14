@@ -650,6 +650,51 @@ bool launch_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     // work for the smaller persistent CTA to hide its setup cost.
     bool const prefer_persistent = packed_sequences && p.seqlen_q <= 1024
         && p.seqlen_k <= 1024 && (p.b >= 32 || p.cu_seqlens_q != p.cu_seqlens_k);
+    // Prefer automatic PackGQA when a mostly empty 64-row tile would
+    // reload the same K/V for each Q head. Respect explicit unpacked calls.
+    if (p.pack_gqa && p.b > 1) {
+        // Four packed CTAs fit per SM. Below two full 64-row tiles
+        // per KV head, a long scan needs more parallel Q heads.
+        int const waves = p.seqlen_q < 16 && p.seqlen_k > 1024 ? 2 : 1;
+        if (p.seqlen_q <= 32 && int64_t(p.b) * p.h >= 4 * waves * p.num_sm) {
+            return false;
+        }
+        // With two Q tiles and four heads per CTA, a nearly empty
+        // second tile is expensive if at least 1/8 of the grid is idle.
+        if (fixed_batch && p.seqlen_q > 64 && p.seqlen_q <= 72) {
+            int64_t const blocks = int64_t(p.b) * (p.h / 4) * 2;
+            if (p.num_sm > 0 && blocks > 3LL * p.num_sm) {
+                int64_t const capacity = (blocks + p.num_sm - 1) / p.num_sm * p.num_sm;
+                if (8 * blocks <= 7 * capacity) { return false; }
+            }
+        }
+        if (fixed_batch && p.b >= 8 && p.seqlen_q > p.seqlen_k && p.seqlen_k <= 128) {
+            return false;
+        }
+        // For short THD batches, pack a sparse second or third tile.
+        // Small batches still benefit from parallel Q heads.
+        if (packed_sequences && p.b >= 8 && p.seqlen_q > 64 && p.seqlen_q <= 2 * 64 + 16
+            && (p.seqlen_q - 1) % 64 < (p.b >= 16 ? 32 : 8)) {
+            return false;
+        }
+        // Estimate boundary waste without reading cu_seqlens back from the device.
+        constexpr int64_t kShortRows = 256;
+        if (packed_sequences && p.seqlen_q > 1024
+            && p.total_q - p.seqlen_q <= kShortRows * (p.b - 1)
+            && int64_t(p.seqlen_q) * p.seqlen_k <= kShortRows * kShortRows * p.b) {
+            // For self-attention, keep four teams when the other sequences
+            // average half to one Q tile and the longest has enough full 64x48
+            // tiles. Small batches need fewer tiles if the mean spans two K tiles.
+            int64_t const rows = p.total_q - p.seqlen_q;
+            int64_t const count = p.b - 1;
+            int64_t const tiles = int64_t(p.seqlen_q / 64) * (p.seqlen_k / 48);
+            bool const keep_teams = p.seqlen_q == p.seqlen_k && p.total_q == p.total_k
+                && rows >= 32 * count && rows <= 64 * count
+                && (tiles >= 20LL * p.b
+                    || (p.b <= 2 * p.num_sm && rows > 48 * count && tiles >= 12LL * p.b));
+            if (!keep_teams) { return false; }
+        }
+    }
     if (!(p.v_dim_stride == 1
             && (p.is_causal || singleton) && !p.is_local
             && (single_sequence || packed_sequences || fixed_batch)
