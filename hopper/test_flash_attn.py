@@ -1357,6 +1357,57 @@ def test_flash_attn_hd128_bf16_skip_softmax_cancellation():
     assert abs(got - expected) < 5e-5, f"expected ~{expected:.8f}, got {got:.8f}"
 
 
+@pytest.mark.skipif(128 not in COMPILED_HDIMS, reason="requires HD128")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("seqlen_k", [4097, 4103, 4111])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_flash_attn_hd128_partial_tail_and_rescale(dtype, seqlen_k, varlen):
+    if (
+        varlen
+        and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE"
+    ):
+        pytest.skip("varlen disabled")
+    torch.manual_seed(211)
+    sq, nh, nhk, d = 4096, 16, 8, 128
+    q = torch.randn(1, sq, nh, d, device="cuda", dtype=dtype)
+    k = torch.randn(1, seqlen_k, nhk, d, device="cuda", dtype=dtype)
+    v = torch.randn(1, seqlen_k, nhk, d, device="cuda", dtype=dtype)
+    # Inject a late interior score spike after the tiny partial tail tile.
+    q[:, 0:32, :, 0] = 8.0
+    k[:, 1024:1040, :, 0] = 12.0
+    if varlen:
+        cu_q = torch.tensor([0, sq], device="cuda", dtype=torch.int32)
+        cu_k = torch.tensor([0, seqlen_k], device="cuda", dtype=torch.int32)
+        out, lse = flash_attn_varlen_func(
+            q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_q, cu_k, sq, seqlen_k,
+            causal=False, num_splits=1, return_attn_probs=True,
+        )[:2]
+        out = out.unsqueeze(0)
+        lse = lse.unsqueeze(0)
+    else:
+        out, lse = flash_attn_func(
+            q, k, v, causal=False, num_splits=1, return_attn_probs=True
+        )[:2]
+    rows = [0, 15, 2048, sq - 1]
+    h_idx = torch.arange(nh, device=q.device) // (nh // nhk)
+    scores = (
+        q[:, rows].double().transpose(1, 2)
+        @ k[:, :, h_idx].double().permute(0, 2, 3, 1)
+    ) * (d ** -0.5)
+    expected = (
+        scores.softmax(-1) @ v[:, :, h_idx].double().transpose(1, 2)
+    ).transpose(1, 2)
+    tol = 0.02 if dtype == torch.bfloat16 else 0.003
+    torch.testing.assert_close(
+        out[:, rows].double(), expected, rtol=tol, atol=tol
+    )
+    torch.testing.assert_close(
+        lse[:, :, rows].double(), scores.logsumexp(-1), rtol=2e-5, atol=2e-4
+    )
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.

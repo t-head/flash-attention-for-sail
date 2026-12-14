@@ -2055,7 +2055,7 @@ struct CollectiveMainloopFwdSm80 {
             constexpr int Rows = decltype(size<0>(x))::value, Cols = decltype(size<1>(x))::value;
             constexpr int Parts = decltype(size<2>(p_frag))::value;
             constexpr int Width = Cols / Parts;
-            static_assert(Cols % Parts == 0);
+            static_assert(Cols % Parts == 0 && Width % 2 == 0);
             float const scale = softmax.softmax_scale_log2;
             float offsets[Rows], shifted[Rows], sums[Rows];
             #pragma unroll
@@ -2064,27 +2064,34 @@ struct CollectiveMainloopFwdSm80 {
                 #pragma unroll
                 for (int col = 0; col < Cols; ++col) { x(row, col) = __fmaf_rn(x(row, col), scale, -offsets[row]); }
             }
+            auto p_frag_rc = make_tensor(p_frag.data(),
+                make_layout(make_layout(get<0, 1>(p_frag.layout()), get<1>(p_frag.layout())),
+                            make_layout(get<0, 0>(p_frag.layout()), get<0, 2>(p_frag.layout())),
+                            get<2>(p_frag.layout())));
             auto probabilities = [&](auto rare) {
-                Tensor p_slice = make_tensor<float>(make_shape(get<0>(p_frag.shape()), get<1>(p_frag.shape())));
-                auto p_slice_rc = make_tensor(p_slice.data(),
-                    make_layout(make_layout(get<0, 1>(p_slice.layout()), get<1>(p_slice.layout())),
-                                make_layout(get<0, 0>(p_slice.layout()), get<0, 2>(p_slice.layout()))));
+                cutlass::NumericArrayConverter<Element, float, 2> cvt2;
                 #pragma unroll
                 for (int row = 0; row < Rows; ++row) { sums[row] = 0.f; }
                 #pragma unroll
                 for (int k = 0; k < Parts; ++k) {
                     #pragma unroll
                     for (int row = 0; row < Rows; ++row) {
+                        float p_row[Width];
                         #pragma unroll
                         for (int col = 0; col < Width; ++col) {
                             float const z = x(row, k * Width + col);
-                            if constexpr (decltype(rare)::value) { p_slice_rc(row, col) = exp2f(z - shifted[row]); }
-                            else { p_slice_rc(row, col) = exp2f(z); }
+                            if constexpr (decltype(rare)::value) { p_row[col] = exp2f(z - shifted[row]); }
+                            else { p_row[col] = exp2f(z); }
                         }
-                        sums[row] += hd128_reduce<Width>([&](int i) { return p_slice_rc(row, i); }, SumOp<float>{});
+                        #pragma unroll
+                        for (int pair = 0; pair < Width / 2; ++pair) {
+                            cutlass::Array<float, 2> src2;
+                            src2[0] = p_row[2 * pair];
+                            src2[1] = p_row[2 * pair + 1];
+                            *reinterpret_cast<cutlass::Array<Element, 2>*>(&p_frag_rc(row, 2 * pair, k)) = cvt2(src2);
+                        }
+                        sums[row] += hd128_reduce<Width>([&](int i) { return p_row[i]; }, SumOp<float>{});
                     }
-                    Tensor dst = p_frag(_, _, k);
-                    convert_type_out(p_slice, dst);
                 }
                 bool maybe = false;
                 #pragma unroll
@@ -2115,7 +2122,7 @@ struct CollectiveMainloopFwdSm80 {
                         scales(row) = old_max == -INFINITY ? 0.f : (new_max > old_max ? exp2f((old_max - cur_safe) * scale) : 1.f);
                         shifted[row] = new_max > old_max ? (cur_safe * scale - offsets[row]) : 0.f;
                         softmax.row_max(row) = new_max;
-                        softmax.row_sum(row) *= scales(row);
+                        softmax.row_sum(row) = __fmul_rn(softmax.row_sum(row), scales(row));
                     }
                     softmax.rescale_o(output, scales);
                     probabilities(true_type{});
@@ -2180,34 +2187,6 @@ struct CollectiveMainloopFwdSm80 {
             lengths, m, n_min, params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
         int const masked_left = !Is_local ? n_min : BlockMN_t::get_n_block_min_before_local_mask(
             lengths, m, n_min, params.window_size_left, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
-#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
-        // When Full attention starts on a tiny partial tail tile (1..15 tokens),
-        // row_max can be abnormally low; refresh it once on the first full tile
-        // outside the hot loop so exact_skip_softmax stays on its fast path.
-        if constexpr (!(Is_causal || Is_local)) {
-            int const tail = sk % kBlockN;
-            if (__builtin_expect(n > n_min && tail != 0 && tail < 16, 0)) {
-                --n;
-                int const phase = 1;
-                flash::cp_async_wait<1>();
-                begin(phase);
-                pv();
-                flash::cp_async_wait<0>();
-                sync();
-                load_v(n);
-                cute::cp_async_fence();
-                qk();
-                sync();
-                if (n > n_min) { load_k(n - 1); }
-                cute::cp_async_fence();
-                end(phase);
-                auto scales = softmax.template max_get_scale<false, true>(scores);
-                softmax.template online_softmax<false, true>(scores);
-                softmax.rescale_o(output, scales);
-                convert_p();
-            }
-        }
-#endif
         CUTLASS_PRAGMA_NO_UNROLL
         for (--n; n >= n_min; --n) {
             int const phase = n_max - 1 - n;
