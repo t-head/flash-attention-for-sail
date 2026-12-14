@@ -18,7 +18,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen>
+template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false>
 class FlashAttnBwdPreprocess {
 
 public:
@@ -242,7 +242,10 @@ public:
         if (params.dq_semaphore != nullptr && thread_idx == 0) {
             int const num_batch = params.num_batch;
             int const num_head = get<2>(params.shape_O);
-            params.dq_semaphore[bidh + bidb * num_head + m_block * num_head * num_batch] = 0;
+            auto const bh = static_cast<int64_t>(bidb) * num_head + bidh;
+            auto const offset = HeadMajorDqFlags ? bh * gridDim.x + m_block
+                                                 : bh + static_cast<int64_t>(m_block) * num_head * num_batch;
+            params.dq_semaphore[offset] = 0;
         }
 
     }
