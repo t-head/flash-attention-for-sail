@@ -437,6 +437,9 @@ template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
          int PrefetchB=1,
 #endif
+#ifdef USE_PPU
+         bool PrefetchAB=false, bool MOuter=false, bool Serpentine=false,
+#endif
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
          typename TiledMma, typename TiledCopyA, typename TiledCopyB,
@@ -467,10 +470,21 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
         }
 #endif
+        if constexpr (PrefetchAB) {
+            static_assert(!A_in_regs && !B_in_regs && !SwapAB);
+            cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
+            cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
+        }
         #pragma unroll
         for (int i = 0; i < size<2>(tCrA); ++i) {
-            if (!A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i), tCrA_copy_view(_, _, i)); }
-            if (!B_in_regs) {
+            if constexpr (PrefetchAB) {
+                if (i + 1 < size<2>(tCrA)) {
+                    cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1));
+                    cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
+                }
+            }
+            if (!PrefetchAB && !A_in_regs) { cute::copy(smem_tiled_copy_A, tCsA(_, _, i), tCrA_copy_view(_, _, i)); }
+            if (!PrefetchAB && !B_in_regs) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                 if constexpr (PrefetchB == 2) {
                     if (i + 1 < size<2>(tCrA)) {
@@ -489,7 +503,19 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             if constexpr (PrefetchB == 2) { __ppu_sched_bound(); }
 #endif
-            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+            if constexpr (PrefetchAB) { __ppu_sched_bound(); }
+            if constexpr (MOuter) {
+                for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
+                    for_each(make_int_sequence<decltype(size<2>(acc))::value>{}, [&](auto n) {
+                        // Alternate direction across rows to reuse the last K fragment.
+                        constexpr int col = Serpentine && (decltype(m)::value % 2)
+                            ? decltype(size<2>(acc))::value - 1 - decltype(n)::value : decltype(n)::value;
+                        cute::gemm(tiled_mma, tCrA(_, m, i), tCrB(_, Int<col>{}, i), acc(_, m, Int<col>{}));
+                    });
+                });
+            } else {
+                cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+            }
         }
         }
 #else
