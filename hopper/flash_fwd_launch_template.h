@@ -25,8 +25,6 @@
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
 #ifdef USE_PPU
-#include <cstdlib>
-#include <cstring>
 #include "qsa/tile_scheduler.hpp"
 #endif
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -43,10 +41,7 @@ using namespace cute;
 
 #ifdef USE_PPU
 namespace flash {
-inline bool bf16_skip_rescale_disabled() {
-    const char* value = std::getenv("FA3_DISABLE_BF16_SKIP_RESCALE");
-    return value != nullptr && std::strcmp(value, "1") == 0;
-}
+bool bf16_skip_rescale_disabled();
 } // namespace flash
 #endif
 

@@ -9,7 +9,6 @@ from flash_attn_interface import flash_attn_func, flash_attn_varlen_func, flash_
 from test_hggc_graph import capture_graph
 
 
-ENV = "FA3_DISABLE_BF16_SKIP_RESCALE"
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or "M890" not in torch.cuda.get_device_name()
@@ -17,6 +16,15 @@ pytestmark = pytest.mark.skipif(
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
     reason="requires M890 BF16 HD128 varlen forward",
 )
+
+
+@pytest.fixture(autouse=True)
+def restore_determinism():
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        yield
+    finally:
+        torch.set_deterministic_debug_mode(previous)
 
 
 def offsets(*values):
@@ -54,24 +62,24 @@ def varlen():
     return forward
 
 
-def check_switch(monkeypatch, varlen, forward):
-    monkeypatch.delenv(ENV, raising=False)
+def check_switch(varlen, forward):
+    torch.use_deterministic_algorithms(False)
     reference = varlen(31)[-1, 0].view(torch.int16)
     default = forward().view(torch.int16)
     assert not torch.equal(default, reference), "expected the skip-rescale reproducer to trigger"
-    monkeypatch.setenv(ENV, "1")
+    torch.use_deterministic_algorithms(True)
     assert torch.equal(varlen(31)[-1, 0].view(torch.int16), reference)
     assert torch.equal(forward().view(torch.int16), reference)
-    monkeypatch.setenv(ENV, "0")
+    torch.use_deterministic_algorithms(False)
     assert torch.equal(forward().view(torch.int16), default)
 
 
-def test_query_chunking(monkeypatch, varlen):
-    check_switch(monkeypatch, varlen, lambda: varlen(65)[-1, 0])
+def test_query_chunking(varlen):
+    check_switch(varlen, lambda: varlen(65)[-1, 0])
 
 
 @pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
-def test_hd128_team(monkeypatch, varlen, paged):
+def test_hd128_team(varlen, paged):
     if paged and os.getenv("FLASH_ATTENTION_DISABLE_PAGEDKV") == "TRUE":
         pytest.skip("requires paged KV")
     options = dict(softmax_scale=1.0, num_splits=1, pack_gqa=False)
@@ -93,15 +101,15 @@ def test_hd128_team(monkeypatch, varlen, paged):
         def forward():
             return flash_attn_func(q[None], k[None], v[None], causal=False, **options)[0, -1, 0]
 
-    check_switch(monkeypatch, varlen, forward)
+    check_switch(varlen, forward)
 
 
-@pytest.mark.parametrize("mode,opposite", [("0", "1"), ("1", "0")])
-def test_graph_keeps_capture_policy(monkeypatch, varlen, mode, opposite):
-    monkeypatch.setenv(ENV, mode)
+@pytest.mark.parametrize("mode", [False, True])
+def test_graph_keeps_capture_policy(varlen, mode):
+    torch.use_deterministic_algorithms(mode)
     expected = varlen(65)
     graph, output = capture_graph(lambda: varlen(65))
-    monkeypatch.setenv(ENV, opposite)
+    torch.use_deterministic_algorithms(not mode)
     assert not torch.equal(varlen(65), expected)
     output.fill_(float("nan"))
     graph.replay()
