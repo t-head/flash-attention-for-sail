@@ -107,7 +107,7 @@ public:
     struct SharedStorage {    // smem_scheduler can be overlap with tensors
 #ifdef USE_PPU
         // Carry the selected policy into mma without allocating shared memory.
-        static constexpr bool kSkipRescaleO = CollectiveMainloop::FA4SkipRescaleO;
+        static constexpr bool FA4SkipRescaleO = CollectiveMainloop::FA4SkipRescaleO;
 #endif
         union {
             TensorStorage tensors;
