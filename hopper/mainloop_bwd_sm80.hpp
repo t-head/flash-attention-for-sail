@@ -244,26 +244,22 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
 
-    // Both the SM89 64x128 CVT tile and the SM80 64x128 non-softcap tile fit two CTAs per CU
-    // by sharing the P/dS buffer and reading the padded LSE and dPsum directly from global memory.
-    static constexpr bool CvtAliasPdS = Use_CVT_SWZL_LD && kBlockM == 64;
+    // The PPU 64x128 HD128 tiles fit two CTAs per CU by sharing the P/dS
+    // buffer and reading the padded LSE and dPsum directly from global memory.
 #ifdef USE_PPU
-    static constexpr bool Sm80AliasPdS =
-        (ArchTag::kMinComputeCapability == 80) && (kHeadDim == 128) && (kBlockM == 64)
-        && (kBlockN == 128) && (kStages == 2) && (kStages_dO == 1);
+    static constexpr bool AliasPdS = kBlockM == 64 && kBlockN == 128 && kHeadDim == 128
+        && (Use_CVT_SWZL_LD || ArchTag::kMinComputeCapability == 80);
 #else
-    static constexpr bool Sm80AliasPdS = false;
+    static constexpr bool AliasPdS = false;
 #endif
-    static constexpr bool AliasPdS = CvtAliasPdS || Sm80AliasPdS;
-    static_assert(!CvtAliasPdS || (AtomLayoutMSdP == 2 && AtomLayoutNdKV == 2 && AtomLayoutMdQ == 2
-                               && !SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs));
-    static_assert(!Sm80AliasPdS || (AtomLayoutMSdP == 2 && AtomLayoutNdKV == 4 && AtomLayoutMdQ == 2
-                               && !SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs && !Has_softcap));
-    static constexpr bool CombineQdOCopy = CvtAliasPdS && !Has_softcap && !Varlen && kStages == 2 && kStages_dO == 1;
-    static constexpr bool OverlapExpInDP = CvtAliasPdS && !Has_softcap && kStages == 2 && kStages_dO == 1;
-    static constexpr bool MoveQToDQ = Sm80AliasPdS && !Is_causal && !Is_local;
-    static constexpr bool TightDetLock = Sm80AliasPdS && Deterministic;
-    static constexpr bool PrefetchSdQ = Sm80AliasPdS && !Is_local;
+    static_assert(!AliasPdS || (!SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
+                               && (!Use_CVT_SWZL_LD || AtomLayoutMdQ == 2)));
+    static constexpr bool CombineQdOCopy = AliasPdS && !Has_softcap && (!Varlen || !Use_CVT_SWZL_LD) && kStages == 2 && kStages_dO == 1;
+    static constexpr bool OverlapExpInDP = AliasPdS && !Has_softcap && kStages == 2 && kStages_dO == 1;
+    static constexpr bool OverlapDSInDV = AliasPdS && !Use_CVT_SWZL_LD && !Has_softcap && kStages == 2 && kStages_dO == 1;
+    static constexpr bool MoveQToDQ = OverlapDSInDV && !Is_causal && !Is_local;
+    static constexpr bool TightDetLock = OverlapDSInDV && Deterministic;
+    static constexpr bool PrefetchSdQ = OverlapDSInDV && !Is_local;
 
     // ArchTag-aware gating for the R2S slice-layout fast paths.
     // The file-scope PPU1v0_R2S_SLICE_LAYOUT / PPU1v5_R2S_SLICE_LAYOUT macros only inspect
@@ -356,8 +352,7 @@ struct CollectiveMainloopBwdSm80 {
     // trailing the iteration. Local masking needs the registers back (it spills otherwise).
     static constexpr bool KV_in_regs =
         kHeadDim == 64 && kBlockM == 64 && kBlockN == 128 && kStages > 1 && !SdP_swapAB && !V_in_regs && !Is_local;
-    static constexpr bool InterleaveDQAtomics = KV_in_regs || ((CombineQdOCopy || Sm80AliasPdS) && !Deterministic);
-    static_assert(!Sm80AliasPdS || InterleaveDQAtomics || TightDetLock);
+    static constexpr bool InterleaveDQAtomics = KV_in_regs || (CombineQdOCopy && !Deterministic);
 
     using AtomLayoutSdP = std::conditional_t<
         !SdP_swapAB,
@@ -723,7 +718,6 @@ struct CollectiveMainloopBwdSm80 {
     // static constexpr bool ShuffledPsum = SdP_swapAB && kHeadDim <= 64;
     static constexpr bool ShuffleLSE = SdP_swapAB && false;
     static constexpr bool ShuffledPsum = SdP_swapAB && false;
-    static_assert(!Sm80AliasPdS || (!Mma_dKV_is_RS && !Stagger_dQ_dV && !ShuffleLSE && !ShuffledPsum));
 
     static constexpr bool Share_QV_Smem = V_in_regs;
     using SmemP_t = std::conditional_t<Mma_dKV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>>>;
@@ -1658,7 +1652,7 @@ struct CollectiveMainloopBwdSm80 {
             if (m_block + (kStages > 1 ? kStages - 1 : 1) < m_block_max) {
                 load_Q_LSE(m_block + (kStages > 1 ? kStages - 1 : 1), kStages > 1 ? smem_pipe_write : 0);
             }
-            if constexpr (!CombineQdOCopy && !Sm80AliasPdS) { cute::cp_async_fence(); }
+            if constexpr (!CombineQdOCopy) { cute::cp_async_fence(); }
         };
 
         auto load_dO_next = [&] {
@@ -1671,7 +1665,7 @@ struct CollectiveMainloopBwdSm80 {
             if (m_block + kStages_dO < m_block_max) {
                 load_dO_dPsum(m_block + kStages_dO, kStages_dO > 1 ? smem_pipe_write_do : 0);
             }
-            if constexpr (!CombineQdOCopy && !Sm80AliasPdS) { cute::cp_async_fence(); }
+            if constexpr (!CombineQdOCopy) { cute::cp_async_fence(); }
         };
 
         // With Load_dO_in_S, each iteration loads the dO its own dP gemm consumes (block m_block)
@@ -1696,7 +1690,7 @@ struct CollectiveMainloopBwdSm80 {
 
         // With MdQ=2 the CVT column permutation stays within each thread.
         auto dq_accum_index = [](int i) {
-            if constexpr (CvtAliasPdS) { return (i & ~0x14) | ((i & 0x4) << 2) | ((i & 0x10) >> 2); }
+            if constexpr (AliasPdS && Use_CVT_SWZL_LD) { return (i & ~0x14) | ((i & 0x4) << 2) | ((i & 0x10) >> 2); }
             else { return i; }
         };
 
@@ -1708,15 +1702,13 @@ struct CollectiveMainloopBwdSm80 {
             // the loop top. Multi-stage head dims keep one Q group in flight, hence wait<1>.
             Tensor tLSErLSE = cute::conditional_return<!ShuffleLSE>(make_fragment_like(tSsLSE(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
             Tensor tLSErdPsum = cute::conditional_return<!ShuffledPsum>(make_fragment_like(tSsdPsum(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
-            if constexpr (OverlapExpInDP || Sm80AliasPdS) {
-                cute::copy(tSsLSE(_, m_block), tLSErLSE);
-            }
             if constexpr (OverlapExpInDP) {
-                cute::copy(tSsdPsum(_, m_block), tLSErdPsum);
+                cute::copy(tSsLSE(_, m_block), tLSErLSE);
+                if constexpr (!OverlapDSInDV) { cute::copy(tSsdPsum(_, m_block), tLSErdPsum); }
             }
             flash::cp_async_wait<(kStages > 1 && !CombineQdOCopy && !AliasPdS) ? 1 : 0>();
 #if defined(USE_PPU) && USE_AIU
-            if constexpr (CvtAliasPdS) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
+            if constexpr (AliasPdS && Use_CVT_SWZL_LD) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
             else
 #endif
             { __syncthreads(); }
@@ -1729,12 +1721,12 @@ struct CollectiveMainloopBwdSm80 {
                 , 1 /*PrefetchB*/
 #endif
 #ifdef USE_PPU
-                , PrefetchSdQ, PrefetchSdQ /*MOuter*/, PrefetchSdQ /*Serpentine*/
+                , PrefetchSdQ
 #endif
             >(
                 tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr) /*hook*/);
-            if constexpr (!OverlapExpInDP && !Sm80AliasPdS && !ShuffleLSE) {
+            if constexpr (!OverlapExpInDP && !ShuffleLSE) {
                 cute::copy(tSsLSE(_, AliasPdS ? m_block : (kStages > 1 ? smem_pipe_read : 0)), tLSErLSE);
             } else if constexpr (ShuffleLSE) {
                 #pragma unroll
@@ -1764,7 +1756,7 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 }
             };
-            if constexpr (!OverlapExpInDP && !Sm80AliasPdS) {
+            if constexpr (!OverlapExpInDP) {
                 #pragma unroll
                 for (int mi = 0; mi < size<0>(scores); ++mi) {
                     float const lse_scaled = [&] {
@@ -1781,7 +1773,7 @@ struct CollectiveMainloopBwdSm80 {
             /** dP = dO*V^T  */
             Tensor tdPrdP = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             clear(tdPrdP);
-            if constexpr (Sm80AliasPdS) {
+            if constexpr (OverlapDSInDV) {
                 cute::copy(tSsdPsum(_, m_block), tLSErdPsum);
             }
             int smem_pipe_read_do_cur = Q_dO_same_stages ? smem_pipe_read : smem_pipe_read_do;
@@ -1789,9 +1781,9 @@ struct CollectiveMainloopBwdSm80 {
                 flash::cp_async_wait<(kStages_dO > 1) ? 1 : 0>();
                 __syncthreads();
             }
-            auto rP = cute::conditional_return<!Sm80AliasPdS>(make_tensor_like<Element>(tSrS), nullptr);
+            auto rP = cute::conditional_return<!OverlapDSInDV>(make_tensor_like<Element>(tSrS), nullptr);
             auto hook = [&] {
-                if constexpr (OverlapExpInDP) {
+                if constexpr (OverlapExpInDP && Use_CVT_SWZL_LD) {
                     return [&](int step, int steps) {
                         if (step == 0) { load_Q_next(); }
                         Tensor p = r2s_thr_copy_PdS.retile_S(rP);
@@ -1806,7 +1798,7 @@ struct CollectiveMainloopBwdSm80 {
                                                            tPsP(_, piece % rows, piece / rows));
                         }
                     };
-                } else if constexpr (Sm80AliasPdS) {
+                } else if constexpr (OverlapExpInDP) {
                     return [&](int step, int steps) {
                         if constexpr (!MoveQToDQ) {
                             if (step == 0) { load_Q_next(); }
@@ -1836,7 +1828,7 @@ struct CollectiveMainloopBwdSm80 {
                 tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
             /** D=rowsum(dO) step1: reduce row data inside a warp range*/
-            if constexpr (!OverlapExpInDP && !Sm80AliasPdS && !ShuffledPsum) {
+            if constexpr (!OverlapExpInDP && !ShuffledPsum) {
                 cute::copy(tSsdPsum(_, AliasPdS ? m_block : (kStages_dO > 1 ? smem_pipe_read_do_cur : 0)), tLSErdPsum);
             } else if constexpr (ShuffledPsum) {
                 #pragma unroll
@@ -1848,7 +1840,7 @@ struct CollectiveMainloopBwdSm80 {
             // Reshape tdPrdP from (4, MMA_N, MMA_M) to (nrow=(2, MMA_M), ncol=(2, MMA_N))
              /** D=rowsum(dO) step2: __shfl_sync warp dreduce*/
             Tensor dS = make_tensor(tdPrdP.data(), scores.layout());
-            if constexpr (!Sm80AliasPdS) {
+            if constexpr (!OverlapDSInDV) {
                 #pragma unroll
                 for (int mi = 0; mi < size<0>(dS); ++mi) {
                     float const dP_sum_cur = [&] {
@@ -1864,7 +1856,7 @@ struct CollectiveMainloopBwdSm80 {
             }
 
             // Convert scores from fp32 to fp16/bf16
-            if constexpr (!OverlapExpInDP && !Sm80AliasPdS) {
+            if constexpr (!OverlapExpInDP) {
                 flash::convert_type_out(tSrS, rP);
                 if constexpr (!Mma_dKV_is_RS) {
                     Tensor tPaP = r2s_thr_copy_PdS.retile_S(rP);  // ((Atom,AtomNum), MMA_N, MMA_N)
@@ -1872,11 +1864,11 @@ struct CollectiveMainloopBwdSm80 {
                 }
             }
             Tensor rdS = make_tensor_like<Element>(tdPrdP);
-            if constexpr (!Sm80AliasPdS) {
+            if constexpr (!OverlapDSInDV) {
                 flash::convert_type_out(tdPrdP, rdS);
             }
 #if defined(USE_PPU) && USE_AIU
-            if constexpr (CvtAliasPdS) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
+            if constexpr (AliasPdS && Use_CVT_SWZL_LD) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
             else
 #endif
             if constexpr (!Mma_dKV_is_RS && !Stagger_dQ_dV) { __syncthreads(); }  // Make sure P is written
@@ -1937,7 +1929,7 @@ struct CollectiveMainloopBwdSm80 {
                     , 1 /*PrefetchB*/
 #endif
 #ifdef USE_PPU
-                    , PrefetchSdQ, PrefetchSdQ /*MOuter*/, PrefetchSdQ /*Serpentine*/
+                    , PrefetchSdQ
 #endif
                 >(
                     tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
@@ -1989,7 +1981,6 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 } else {
                     if constexpr (TightDetLock) {
-                        cute::cp_async_fence();
                         DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
                                            m_block * dq_m_stride, n_block);
                     }
@@ -2075,7 +2066,7 @@ struct CollectiveMainloopBwdSm80 {
                 // itself is loaded from the S-gemm hook (Load_dO_in_S), not prefetched here.
                 __syncthreads();
             } else {
-                if constexpr (Sm80AliasPdS) {
+                if constexpr (OverlapDSInDV) {
                     do_mma_dV([&](int step, int steps) {
                         constexpr int n_m = decltype(size<1>(tdPrdP))::value;
                         constexpr int n_n = decltype(size<2>(tdPrdP))::value;
@@ -2102,26 +2093,28 @@ struct CollectiveMainloopBwdSm80 {
                             }
                         }
                     });
-                    __syncthreads();  // make sure dV finished reading sP before sdS overwrites it
-                    cute::copy(r2s_tiled_copy_PdS, tdSadS, tdSsdS);
-                    __syncthreads();  // make sure sdS is written
                 } else {
                     do_mma_dV(nullptr);
+                }
+                if constexpr (AliasPdS) {
 #if defined(USE_PPU) && USE_AIU
-                    if constexpr (CvtAliasPdS) {
-                        __ppu_barrier_sync(0, NumMmaThreads, 1);  // All warps have finished reading P and dO.
-                        cute::copy(r2s_tiled_copy_PdS, tdSadS, tdSsdS);
-                        __ppu_barrier_sync(0, NumMmaThreads, 1);  // dS is visible to dQ and dK.
-                    } else
+                    if constexpr (Use_CVT_SWZL_LD) { __ppu_barrier_sync(0, NumMmaThreads, 1); }  // All warps have finished reading P and dO.
+                    else
 #endif
-                    {
-                        __syncthreads();  // make sure sdS is written
-                    }
+                    { __syncthreads(); }  // make sure dV finished reading sP before sdS overwrites it
+                    cute::copy(r2s_tiled_copy_PdS, tdSadS, tdSsdS);
+                }
+#if defined(USE_PPU) && USE_AIU
+                if constexpr (AliasPdS && Use_CVT_SWZL_LD) {
+                    __ppu_barrier_sync(0, NumMmaThreads, 1);  // dS is visible to dQ and dK.
+                } else
+#endif
+                {
+                    __syncthreads();  // make sure sdS is written
                 }
                 // If kStages == 1, we want to do Mma_dK first so we can start loading Q for the next iteration
                 if constexpr (InterleaveDQAtomics) {
                     Tensor tdQrdQ = do_mma_dQ(load_dO_next);
-                    if constexpr (Sm80AliasPdS) { cute::cp_async_fence(); }
                     Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
                     do_mma_dK([&] (int k, int num_k) {

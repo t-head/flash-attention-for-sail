@@ -431,6 +431,8 @@ void run_mha_bwd_hdim128(Flash_bwd_params &params, hggcStream_t stream) {
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
 #ifdef USE_PPU
         if constexpr (Arch == 80) {
+            // Softcap keeps the 64x96 tile: at 64x128 its extra dtanh fragment hits the 256 VReg
+            // limit and spills (8-20 B in 20/48 kernels), regressing SM80 softcap backward by 6-11%.
             if constexpr (!Has_softcap) {
                 run_mha_bwd_dispatch<Arch, T, 64, 128, 128, Is_causal, Is_local, Has_softcap, 1, 2, false, false, false, 2, 2, 4, 2, false>(params, stream);
             } else {
