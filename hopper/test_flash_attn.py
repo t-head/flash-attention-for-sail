@@ -1553,7 +1553,10 @@ def test_d256_batched_fixed_training(batch, seqlen_q, seqlen_k, deterministic):
     ((0, 63, 512, 513, 7), None),
     ((0, 31, 129, 257, 65), (96, 0, 257, 194, 65)),
     ((3, 3, 2049, 3, 3, 3, 3, 3), None),
-], ids=["packed-gaps", "independent-q-k", "packed-skew"])
+    ((8192, 8192), None),
+    ((8193, 4097), None),
+    ((0, 8192, 1), None),
+], ids=["packed-gaps", "independent-q-k", "packed-skew", "two-equal", "two-ragged", "long-skew"])
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_d256_packed_varlen_training(q_lengths, k_lengths, deterministic):
     torch.random.manual_seed(0)

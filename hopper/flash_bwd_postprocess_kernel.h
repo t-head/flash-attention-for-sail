@@ -214,6 +214,12 @@ public:
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
         bool const is_varlen = params.cu_seqlens;
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (ParallelDq && CausalDq) {
+            if (m_block < __ld_smem(&params.pack_plan->first_m)
+                || m_block >= __ld_smem(&params.pack_plan->end_m)) { return; }
+        }
+#endif
 
         R2STiledCopydQaccum s2r_tiled_copy_dQaccum;
         auto s2r_thr_copy_dQaccum = s2r_tiled_copy_dQaccum.get_thread_slice(thread_idx);

@@ -2545,14 +2545,16 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     constexpr int d256_fixed_short_max_seqlen = 4096;
     constexpr int d256_partitions = 9;
     constexpr int d256_phase_heads = 4;
-    // Reuse one sequence's ordered workspace only when it fits within the
-    // batch-wide FP32 workspace and the pack has enough work per launch.
+    // Size the Q stripes independently of dispatch. A two-sequence pack cannot
+    // amortize a full set of ordered planes, but can reuse them across stripes.
     int64_t const packed_phase_rows = int64_t(d256_partitions * d256_phase_heads) * seqlen_q_rounded
         + int64_t(2 * (d256_phase_heads + 1)) * seqlen_k_rounded;
     int64_t const packed_batch_rows = int64_t(num_heads) * total_q_padded_rounded
         + int64_t(2) * num_heads_k * total_k_padded_rounded;
+    bool const full_packed_phase = !is_causal || packed_phase_rows <= packed_batch_rows;
     bool const phased_packed_d256 = d256_training && deterministic && d256_shared_pack
-        && (!is_causal || packed_phase_rows <= packed_batch_rows);
+        && (full_packed_phase || (total_q >= d256_fixed_batched_phased_min_seqlen
+            && dprops->multiProcessorCount - sm_margin >= batch_size * d256_phase_heads));
     // Short sequences need only the pipelined kernel's single dQ accumulator.
     bool const phased_d256 = phased_packed_d256 || (d256_training && deterministic
         && (batch_size == 1 ? seqlen_q > d256_fixed_short_max_seqlen
@@ -2747,7 +2749,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 int const lse_rows = is_varlen_q ? total_q : seqlen_q;
                 // Limit dQ scratch when dense or when padding copies also occupy memory.
                 bool const chunked = !phased_packed_d256 && (!is_varlen_q || !d256_aligned_inputs);
-                int const chunk_rows = chunked ? round_multiple((seqlen_q + 3) / 4, kBlockN) : seqlen_q;
+                int const q_limit = phased_packed_d256 && !full_packed_phase ? std::min(total_q, seqlen_q) : seqlen_q;
+                int chunk_rows = chunked ? round_multiple((seqlen_q + 3) / 4, kBlockN) : seqlen_q;
                 TORCH_INTERNAL_ASSERT(!chunked || chunk_rows >= partitions * kBlockN);
                 int64_t const q_elements = int64_t(chunked ? chunk_rows : dq_rows) * head_size_rounded;
                 int64_t const k_elements = int64_t(k_rows) * head_size_rounded;
@@ -2769,15 +2772,36 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 int const query_heads = parallel_pack ? parallel_heads
                     : (key_blocks <= partitions ? heads_per_kv : d256_phase_heads);
                 TORCH_INTERNAL_ASSERT(heads_per_kv % query_heads == 0);
+                int workspace_tiles = 0;
                 at::Tensor plan_storage;
                 D256PackedBwdPlan* pack_plan = nullptr;
                 if (parallel_pack) {
-                    int64_t const workspace_rows = d256_packed_dq_workspace_rows(
-                        total_q, seqlen_q, batch_size, query_heads, pack_ctas, is_causal);
+                    int64_t workspace_rows = d256_packed_dq_workspace_rows(
+                        total_q, q_limit, batch_size, query_heads, pack_ctas, is_causal);
+                    if (!full_packed_phase) {
+                        // Keep dQ and both KV partials within the batched allocation. Leave
+                        // two allocator blocks for rounding and always fit one plane per head.
+                        constexpr int reserve_rows = (4 << 20) / (256 * sizeof(float));
+                        int64_t const budget = std::max<int64_t>(int64_t(query_heads) * q_rows,
+                            packed_batch_rows - 2LL * query_heads * k_rows - reserve_rows);
+                        if (workspace_rows > budget) {
+                            // Each CTA boundary can add one more suffix to the first head group.
+                            int const jobs = pack_ctas - 1 + query_heads;
+                            int const rows_per_job = std::max<int>(kBlockN, budget / jobs / kBlockN * kBlockN);
+                            int const chunks = (q_limit - 1) / rows_per_job + 1;
+                            chunk_rows = round_multiple((q_limit - 1) / chunks + 1, kBlockN);
+                            workspace_rows = std::min(budget, int64_t(pack_ctas - 1) * chunk_rows
+                                + int64_t(query_heads) * std::min<int64_t>(q_rows, int64_t(batch_size) * chunk_rows));
+                        }
+                    }
+                    workspace_tiles = workspace_rows / kBlockM;
                     dq_accum = torch::empty({workspace_rows * head_size_rounded}, fp32);
                     plan_storage = torch::empty({int64_t(sizeof(D256PackedBwdPlan))}, opts.dtype(at::kByte));
                     pack_plan = static_cast<D256PackedBwdPlan*>(plan_storage.data_ptr());
-                    prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, batch_size, query_heads, pack_ctas, is_causal, stream);
+                    if (chunk_rows >= q_limit) {
+                        prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, batch_size, query_heads,
+                            pack_ctas, is_causal, 0, m_blocks, workspace_tiles, stream);
+                    }
                 } else {
                     dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
                 }
@@ -2810,8 +2834,10 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 int const passes_per_kv = heads_per_kv / query_heads;
                 // Each phase overwrites the same valid dQ tiles through first-writes,
                 // and directly publishes its dK/dV tiles. Zero the untouched entries once.
-                dk_parts.zero_();
-                dv_parts.zero_();
+                if (!parallel_pack || chunk_rows >= q_limit) {
+                    dk_parts.zero_();
+                    dv_parts.zero_();
+                }
                 int const batch_groups = parallel_pack ? 1 : batch_size;
                 for (int batch_head = 0; batch_head < batch_groups * num_heads_k; ++batch_head) {
                     int const batch = batch_head / num_heads_k;
@@ -2849,9 +2875,18 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                     phase.dv_accum_ptr = dv_total.data_ptr();
                     phase.dq_semaphore = nullptr;
 
-                    for (int q_start = 0; q_start < seqlen_q;) {
-                        int const q_length = std::min(chunk_rows, seqlen_q - q_start);
+                    for (int q_start = 0; q_start < q_limit;) {
+                        int const q_length = std::min(chunk_rows, q_limit - q_start);
                         int const q_end = q_start + q_length;
+                        if (parallel_pack && chunk_rows < q_limit) {
+                            // Finished sequences contribute nothing to later stripes. Only the first
+                            // plane carries the cumulative KV gradient across stripes.
+                            int const first = q_start == 0 ? 0 : 1;
+                            dk_parts.slice(0, first).zero_();
+                            dv_parts.slice(0, first).zero_();
+                            prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, batch_size, query_heads,
+                                pack_ctas, true, q_start / kBlockM, (q_end + kBlockM - 1) / kBlockM, workspace_tiles, stream);
+                        }
                         if (chunked) {
                             // Bottom-right causal alignment pairs [q_start, q_end)
                             // with [0, q_end) at the original absolute positions.
@@ -2864,21 +2899,23 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                                 phase.cu_seqlens_k = phase.cu_seqlens_q + 2;
                             }
                         }
+                        // The packed plan already indexes absolute rows in every sequence.
+                        int const q_offset_rows = chunked ? q_start : 0;
                         for (int group = 0; group < passes_per_kv; ++group) {
                             int const q_head = kv_head * heads_per_kv + group * query_heads;
                             auto q_offset = [=](int64_t row_stride, int64_t head_stride, int64_t batch_stride) {
-                                return batch * batch_stride + q_start * row_stride + q_head * head_stride;
+                                return batch * batch_stride + q_offset_rows * row_stride + q_head * head_stride;
                             };
-                            workspace.accumulate_kv = chunked || group != 0;
-                            workspace.final_kv = q_end == seqlen_q && group + 1 == passes_per_kv;
+                            workspace.accumulate_kv = chunked || q_start > 0 || group != 0;
+                            workspace.final_kv = q_end == q_limit && group + 1 == passes_per_kv;
                             phase.q_ptr = offset_bf16(params.q_ptr, q_offset(params.q_row_stride, params.q_head_stride, params.q_batch_stride));
                             phase.do_ptr = offset_bf16(params.do_ptr, q_offset(params.do_row_stride, params.do_head_stride, params.do_batch_stride));
                             phase.o_ptr = offset_bf16(params.o_ptr, q_offset(params.o_row_stride, params.o_head_stride, params.o_batch_stride));
                             phase.dq_ptr = offset_bf16(params.dq_ptr, q_offset(params.dq_row_stride, params.dq_head_stride, params.dq_batch_stride));
                             int64_t const stats_head = (is_varlen_q ? 0 : int64_t(batch) * num_heads) + q_head;
-                            phase.softmax_lse_ptr = offset_float(params.softmax_lse_ptr, q_start + stats_head * lse_rows);
-                            phase.softmax_lse_log2_ptr = offset_float(params.softmax_lse_log2_ptr, q_start + stats_head * q_rows);
-                            phase.dsoftmax_sum = offset_float(params.dsoftmax_sum, q_start + stats_head * q_rows);
+                            phase.softmax_lse_ptr = offset_float(params.softmax_lse_ptr, q_offset_rows + stats_head * lse_rows);
+                            phase.softmax_lse_log2_ptr = offset_float(params.softmax_lse_log2_ptr, q_offset_rows + stats_head * q_rows);
+                            phase.dsoftmax_sum = offset_float(params.dsoftmax_sum, q_offset_rows + stats_head * q_rows);
                             run_d256_ordered_bwd(phase, workspace, stream);
                         }
                         q_start = q_end;

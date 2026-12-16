@@ -1002,6 +1002,12 @@ struct CollectiveMainloopBwdSm80 {
         auto m_block_min_max = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb,
             params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (ParallelD256 && Is_causal) {
+            get<0>(m_block_min_max) = std::max(get<0>(m_block_min_max), __ld_smem(&params.pack_plan->first_m));
+            get<1>(m_block_min_max) = std::min(get<1>(m_block_min_max), __ld_smem(&params.pack_plan->end_m));
+        }
+#endif
         int const m_block_min = get<0>(m_block_min_max);
         int const m_block_max = get<1>(m_block_min_max);
         // It's possible to have m_block_max <= m_block_min. Exit early
