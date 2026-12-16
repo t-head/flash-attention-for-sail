@@ -278,6 +278,7 @@ struct Flash_bwd_params : public Flash_fwd_params {
     int *__restrict__ dv_semaphore;
 
     bool deterministic;
+    bool d256_fused_local_kv;
     index_t dq_accum_split_stride;
     D256LocalDqWorkspace local_dq;
 };
