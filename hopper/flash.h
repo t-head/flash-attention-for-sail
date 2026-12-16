@@ -7,6 +7,7 @@
 
 #include <hggc.h>
 #include <vector>
+#include <cutlass/cutlass.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -196,6 +197,46 @@ struct Flash_fwd_params : public Qkv_params {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+struct D256LocalDqWorkspace {
+    float* partials = nullptr;
+    int stripe_shift = 0;
+    int tiles_before_boundary = 0;
+    int crossing_tiles = 0;
+    // Single-K-tile stripes pack a head's boundary fragments into one group.
+    int slots_per_boundary = 0;
+
+    static constexpr int RawContributions = -1;
+
+    // Number of live (K tile, Q tile) pairs before K tile n. The full
+    // K tile covers two Q tiles before extending the band on either side.
+    CUTLASS_HOST_DEVICE static constexpr int raw_slots_before(int n, int q, int left, int right) {
+        int const end_full = q >= left + 2 ? (q - left) / 2 : 0;
+        int const full = n < end_full ? n : end_full;
+        int const start_clipped = right / 2 + 1;
+        int const clipped = n < start_clipped ? n : start_clipped;
+        return full * (full + left + 1) + (n - full) * q
+            - (n - clipped) * (n + clipped - right - 1);
+    }
+
+    // The first two K contributions may share the zeroed accumulator.
+    static constexpr int RawPrefixTiles = 2;
+    CUTLASS_HOST_DEVICE static constexpr int raw_tail_slots_before(int n, int q, int left, int right) {
+        // A window spanning at most two Q tiles has no third K contribution.
+        if (left + right <= 2) { return 0; }
+        int const start = n > RawPrefixTiles ? n : RawPrefixTiles;
+        return raw_slots_before(start, q, left - 2 * RawPrefixTiles, right)
+             - raw_slots_before(RawPrefixTiles, q, left - 2 * RawPrefixTiles, right);
+    }
+
+    // Single-K-tile stripes store only live Q tiles at the end of the sequence.
+    CUTLASS_HOST_DEVICE static constexpr int short_slots_before(int n, int q_tiles, int crossing) {
+        int const previous = n > 0 ? n - 1 : 0;
+        int const full_boundaries = (q_tiles - crossing) / 2;
+        int const full = previous < full_boundaries ? previous : full_boundaries;
+        return full * crossing + (previous - full) * (q_tiles - full - previous - 1);
+    }
+};
+
 struct Flash_bwd_params : public Flash_fwd_params {
     using index_t = int64_t;
 
@@ -237,8 +278,52 @@ struct Flash_bwd_params : public Flash_fwd_params {
     int *__restrict__ dv_semaphore;
 
     bool deterministic;
+    bool d256_fused_local_kv;
     index_t dq_accum_split_stride;
+    D256LocalDqWorkspace local_dq;
 };
+
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+// A CTA owns a contiguous range of K tiles in one or more packed heads.
+struct D256PackedBwdPlan {
+    static constexpr int MaxCtas = 64;
+    static constexpr int MaxGroups = 8 * 4;
+
+    struct Group {
+        int first_job, parts;
+    };
+    struct Job {
+        int batch, head, begin_n, end_n, part, dq_tile_offset;
+    };
+
+    int cta_jobs[MaxCtas + 1];
+    Group groups[MaxGroups];
+    Job jobs[MaxCtas + MaxGroups];
+};
+
+struct D256OrderedBwdWorkspace {
+    float* dk_partials;
+    float* dv_partials;
+    int partitions;
+    int lse_head_stride;
+    int stats_head_stride;
+    bool accumulate_kv = false;
+    bool final_kv = true;
+    D256PackedBwdPlan const* pack_plan = nullptr;
+    int pack_ctas = 0;
+    int first_m = 0, end_m = 0;  // Zero end_m selects the unstriped kernel.
+};
+int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
+void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int, int, int, bool, int, int, int, hggcStream_t);
+void prepare_d256_thd_chunks(int* chunks, int const* cu_seqlens, int count, int chunk_rows,
+                            hggcStream_t stream);
+void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);
+void run_d256_pipelined_bwd(Flash_bwd_params&, hggcStream_t);
+void launch_d256_ordered_sum(float* destination, float const* source, int elements, int groups,
+                             int parts, hggcStream_t stream, bool accumulate, int const* cu_seqlens_q);
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
