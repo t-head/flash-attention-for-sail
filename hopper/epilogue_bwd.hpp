@@ -80,7 +80,9 @@ struct CollectiveEpilogueBwd {
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
 #if defined(USE_PPU) && USE_AIU
+#ifndef FLASHATTENTION_D256_BWD
     // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
+#endif
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
@@ -422,8 +424,17 @@ struct CollectiveEpilogueBwd {
 
 };
 
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+#endif
+
 template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
+#ifdef FLASHATTENTION_D256_BWD
+          int NumEpilogueThreads_, bool Varlen_, bool Deterministic, bool D256Cvt=false,
+          bool UniqueKVOwner=false, bool LocalKVAccum=true, bool LocalDkvOrder=false>
+#else
           int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
+#endif
 struct CollectiveEpilogueBwdGQA {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -432,6 +443,9 @@ struct CollectiveEpilogueBwdGQA {
     static constexpr int NumEpilogueThreads = NumEpilogueThreads_;
     static constexpr bool Varlen = Varlen_;
     static constexpr bool Use_TMA = ArchTag::kMinComputeCapability >= 90;
+#ifndef FLASHATTENTION_D256_BWD
+    static constexpr bool LocalDkvOrder = false;
+#endif
 
     static_assert(ArchTag::kMinComputeCapability >= 80);
 
@@ -443,8 +457,13 @@ struct CollectiveEpilogueBwdGQA {
     // (baseline layout) r2g partitioning is used to write dKaccum / dVaccum.
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
 #if defined(USE_PPU) && USE_AIU
+#ifdef FLASHATTENTION_D256_BWD
+    // The launch selects D256Cvt from the mainloop to use the matching dKV layout.
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || D256Cvt) && (kBlockN >= 128);
+#else
     // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+#endif
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
@@ -510,6 +529,10 @@ struct CollectiveEpilogueBwdGQA {
         int* dv_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+#ifdef FLASHATTENTION_D256_BWD
+        struct NoKVAccumulation {};
+        [[no_unique_address]] std::conditional_t<UniqueKVOwner && !LocalKVAccum, bool, NoKVAccumulation> accumulate_kv{};
+#endif
     };
 
     static Params
@@ -552,8 +575,13 @@ struct CollectiveEpilogueBwdGQA {
         bool const is_varlen = Varlen && params.cu_seqlens;
         Tensor mdKaccum = make_tensor(make_gmem_ptr(params.ptr_dKaccum), params.shape_dKaccum, params.stride_dKaccum)(_, bidh_kv, !is_varlen ? bidb : 0);
         Tensor mdVaccum = make_tensor(make_gmem_ptr(params.ptr_dVaccum), params.shape_dVaccum, params.stride_dVaccum)(_, bidh_kv, !is_varlen ? bidb : 0);
-        Tensor gdKaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdKaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
-        Tensor gdVaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdVaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
+        int const accum_offset =
+#ifdef FLASHATTENTION_D256_BWD
+            UniqueKVOwner && LocalKVAccum ? 0 :
+#endif
+            seqlen_info.offset_padded;
+        Tensor gdKaccum = local_tile(domain_offset(make_coord(accum_offset * kHeadDim), mdKaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
+        Tensor gdVaccum = local_tile(domain_offset(make_coord(accum_offset * kHeadDim), mdVaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
 
         R2STiledCopydKVaccum r2s_tiled_copy_dKVaccum;
         auto r2s_thr_copy_dKVaccum = r2s_tiled_copy_dKVaccum.get_thread_slice(thread_idx);
@@ -565,11 +593,35 @@ struct CollectiveEpilogueBwdGQA {
 
         // Make sure all WGs have finished reading K and V, otherwise we get racy dQ
         // because smem_q could be changed.
-        flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+        if constexpr (!LocalDkvOrder) {
+            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+        }
         if constexpr (Use_TMA) {
             Tensor taccdKVrdV = r2s_thr_copy_dKVaccum.retile_S(tdVrdV); // ((Atom,AtomNum), MMA_M, MMA_N)
             cute::copy(r2s_tiled_copy_dKVaccum, taccdKVrdV, tdKVsdKVaccum);
         }
+
+#ifdef FLASHATTENTION_D256_BWD
+        auto store_dkv = [&](auto& output, auto const& values) {
+            auto publish = [&](auto add) {
+                #pragma unroll
+                for (int i = 0; i < size(values); ++i) {
+                    int const dst = !Use_CVT_SWZL_LD ? i
+                        : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
+                                           : cvt_swzl_acc_permute_index(i);
+                    if constexpr (UniqueKVOwner && !decltype(add)::value) { output(dst) = values(i); }
+                    else { atomicAdd(&output(dst), values(i)); }
+                }
+            };
+            if constexpr (UniqueKVOwner && !LocalKVAccum) {
+                if (bidh == 0 && params.accumulate_kv) {
+                    publish(cute::true_type{});
+                    return;
+                }
+            }
+            publish(cute::false_type{});
+        };
+#endif
 
         int const num_batch = params.num_batch;
         int const num_head_kv = get<1>(params.shape_dKaccum);
@@ -578,11 +630,41 @@ struct CollectiveEpilogueBwdGQA {
         // CTA-wide thread index) has to be passed or warps 1..N run ahead of the release.
         using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
         int const lane_idx = thread_idx % cutlass::NumThreadsPerWarp;
+        int const lock_index = n_block * num_batch * num_head_kv;
+        auto wait_dkv = [&] {
+            if constexpr (LocalDkvOrder) {
+                if (bidh_idx_in_group > 0) {
+                    cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                        lock_ptr, thread_idx, lock_index, bidh_idx_in_group);
+                }
+            } else {
+                Barrier::wait_eq(lock_ptr, lane_idx, lock_index, bidh_idx_in_group);
+            }
+        };
+        auto arrive_dkv = [&] {
+            if constexpr (LocalDkvOrder) {
+                if (bidh_idx_in_group + 1 >= params.qhead_per_khead_divmod.divisor) { return; }
+            }
+            // Every warp has issued its additions before publishing the next head's turn.
+            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+            if constexpr (LocalDkvOrder) {
+                if (thread_idx == 0) {
+                    asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
+                    asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
+                                  :: "l"(lock_ptr + lock_index), "r"(bidh_idx_in_group + 1) : "memory");
+                }
+            } else
+#endif
+            if (thread_idx < cutlass::NumThreadsPerWarp) {
+                Barrier::arrive_inc(lock_ptr, lane_idx, lock_index);
+            }
+        };
 
         // if (thread_idx == 0) { printf("blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dv_semaphore = %p, num_batch = %d, num_head_kv = %d, n_block = %d, bihd_idx_in_group = %d\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dv_semaphore, num_batch, num_head_kv, n_block, bidh_idx_in_group);}
 
         if constexpr (Deterministic) {
-            Barrier::wait_eq(lock_ptr, lane_idx, n_block * num_batch * num_head_kv, bidh_idx_in_group);
+            wait_dkv();
         }
         // if (thread_idx == 0) { printf("After barrier blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dv_semaphore = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dv_semaphore);}
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -609,6 +691,9 @@ struct CollectiveEpilogueBwdGQA {
             static_assert(CUTE_STATIC_V(size(tdVrdV_atomic)) == CUTE_STATIC_V(size(tdVgdV_atomic)));
             static_assert(!Use_CVT_SWZL_LD || CUTE_STATIC_V(size(tdVrdV_atomic)) == 64,
                           "The CVT register permutation assumes 64 accumulator elements per thread");
+#ifdef FLASHATTENTION_D256_BWD
+            store_dkv(tdVgdV_atomic, tdVrdV_atomic);
+#else
             #pragma unroll
             for (int i = 0; i < size(tdVrdV_atomic); ++i) {
                 int const dst = !Use_CVT_SWZL_LD ? i
@@ -616,17 +701,12 @@ struct CollectiveEpilogueBwdGQA {
                               : cvt_swzl_acc_permute_index(i);
                 atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
             }
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
 #endif
         if constexpr (Deterministic) {
-            // The release must happen after every warp has issued its atomicAdd, so a CTA-wide
-            // barrier precedes it. arrive_inc() starts with a full-mask __syncwarp(), so the whole
-            // first warp has to enter it, and only its lane 0 bumps the counter.
-            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
-            if (thread_idx < cutlass::NumThreadsPerWarp) {
-                Barrier::arrive_inc(lock_ptr, lane_idx, n_block * num_batch * num_head_kv);
-            }
+            arrive_dkv();
         }
 
         if constexpr (Use_TMA) {
@@ -638,7 +718,7 @@ struct CollectiveEpilogueBwdGQA {
         // if (thread_idx == 0) { printf("blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dk_semaphore = %p, num_batch = %d, num_head_kv = %d, n_block = %d, bihd_idx_in_group = %d\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dk_semaphore, num_batch, num_head_kv, n_block, bidh_idx_in_group);}
 
         if constexpr (Deterministic) {
-            Barrier::wait_eq(lock_ptr, lane_idx, n_block * num_batch * num_head_kv, bidh_idx_in_group);
+            wait_dkv();
         }
         // if (thread_idx == 0) { printf("After barrier blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dk_semaphore = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dk_semaphore);}
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -657,6 +737,9 @@ struct CollectiveEpilogueBwdGQA {
             Tensor tdKrdK_atomic = r2g_thr_copy_dKVaccum.retile_S(tdKrdK);
             Tensor tdKgdK_atomic = r2g_thr_copy_dKVaccum.partition_D(gdKaccum);
             static_assert(CUTE_STATIC_V(size(tdKrdK_atomic)) == CUTE_STATIC_V(size(tdKgdK_atomic)));
+#ifdef FLASHATTENTION_D256_BWD
+            store_dkv(tdKgdK_atomic, tdKrdK_atomic);
+#else
             #pragma unroll
             for (int i = 0; i < size(tdKrdK_atomic); ++i) {
                 int const dst = !Use_CVT_SWZL_LD ? i
@@ -664,17 +747,12 @@ struct CollectiveEpilogueBwdGQA {
                               : cvt_swzl_acc_permute_index(i);
                 atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
             }
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
 #endif
         if constexpr (Deterministic) {
-            // The release must happen after every warp has issued its atomicAdd, so a CTA-wide
-            // barrier precedes it. arrive_inc() starts with a full-mask __syncwarp(), so the whole
-            // first warp has to enter it, and only its lane 0 bumps the counter.
-            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
-            if (thread_idx < cutlass::NumThreadsPerWarp) {
-                Barrier::arrive_inc(lock_ptr, lane_idx, n_block * num_batch * num_head_kv);
-            }
+            arrive_dkv();
         }
         // // Tell warp 0 that smem_k and smem_v are ready
         // flash::named_barrier_arrive(NumEpilogueThreads + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::KVEmpty) /*id*/);
@@ -695,5 +773,115 @@ struct CollectiveEpilogueBwdGQA {
     }
 
 };
+
+#ifdef FLASHATTENTION_D256_BWD
+template <class Output, int GroupSize>
+struct CollectiveEpilogueBwdGQAGroup {
+    static_assert(GroupSize == 2 || GroupSize == 4);
+    using Element = typename Output::Element;
+    using TensorStorage = typename Output::TensorStorage;
+    static constexpr int NumEpilogueThreads = Output::NumEpilogueThreads;
+    static constexpr bool Varlen = false;
+    static constexpr bool Use_CVT_SWZL_LD = Output::Use_CVT_SWZL_LD;
+    static constexpr int TileElements = Output::kBlockN * Output::kHeadDim;
+    static_assert(!Output::Varlen && !Output::Use_TMA);
+
+    struct Arguments {
+        typename Output::Arguments output;
+        float* first_dk;
+        float* first_dv;
+        int* ready;
+        int64_t elements_per_head;
+        int kv_heads;
+    };
+
+    struct Params {
+        typename Output::Params output;
+        float* first_dk;
+        float* first_dv;
+        int* ready;
+        int64_t elements_per_head;
+        int kv_heads;
+    };
+
+    static Params to_underlying_arguments(Arguments const& args) {
+        return {Output::to_underlying_arguments(args.output), args.first_dk, args.first_dv,
+                args.ready, args.elements_per_head, args.kv_heads};
+    }
+
+    CUTLASS_DEVICE static void prefetch_tma_descriptors(Params const&) {}
+
+    template <class SharedStorage, class Fragment, class TiledMma>
+    CUTLASS_DEVICE void store(Params const& params, Fragment& dk, Fragment& dv,
+                              SharedStorage& shared_storage, TiledMma tiled_mma, int thread_idx,
+                              cute::tuple<int32_t, int32_t, int32_t> const& coord) {
+        auto [n_block, q_head, batch] = coord;
+        int const kv_head = q_head / GroupSize;
+        int const rank = GroupSize == 2 ? (q_head & 1) : q_head % GroupSize;
+        int64_t const offset = kv_head * params.elements_per_head + int64_t(n_block) * TileElements;
+        auto* const first_k = reinterpret_cast<float4*>(params.first_dk + offset) + thread_idx;
+        auto* const first_v = reinterpret_cast<float4*>(params.first_dv + offset) + thread_idx;
+        int* const ready = params.ready + int64_t(n_block) * params.kv_heads + kv_head;
+        static_assert(CUTE_STATIC_V(size(dk)) * NumEpilogueThreads == TileElements);
+
+        // The first addition starts from +0, matching the zero-initialized atomics.
+        auto accumulate = [&](int previous) {
+            using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>;
+            Barrier::wait_eq(ready, thread_idx, 0, previous);
+            auto reduce = [&](float4 const* tile, Fragment& values) {
+                #pragma unroll
+                for (int group = 0; group < size(values) / 4; ++group) {
+                    auto const first = tile[group * NumEpilogueThreads];
+                    int const i = group * 4;
+                    values(i  ) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.x) : first.x), values(i  ));
+                    values(i+1) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.y) : first.y), values(i+1));
+                    values(i+2) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.z) : first.z), values(i+2));
+                    values(i+3) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.w) : first.w), values(i+3));
+                }
+            };
+            reduce(first_k, dk);
+            reduce(first_v, dv);
+        };
+        // Four-head groups republish intermediate FP32 sums in head order.
+        // A pair only needs to wait on the final store path.
+        if constexpr (GroupSize == 4) {
+            if (rank != 0) { accumulate(rank); }
+        }
+        if (rank != GroupSize - 1) {
+            auto publish = [&](float4* tile, Fragment const& values) {
+                #pragma unroll
+                for (int group = 0; group < size(values) / 4; ++group) {
+                    int const i = group * 4;
+                    tile[group * NumEpilogueThreads] = make_float4(
+                        values(i), values(i+1), values(i+2), values(i+3));
+                }
+            };
+            publish(first_k, dk);
+            publish(first_v, dv);
+            __syncthreads();
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+            if (thread_idx == 0) {
+                asm volatile ("ppu.st.release.gpu.b32 [%0], %1;\n"
+                              :: "l"(ready), "r"(GroupSize == 2 ? 1 : rank + 1) : "memory");
+            }
+#endif
+        } else {
+            if constexpr (GroupSize == 2) { accumulate(1); }
+            Output{}.store(params.output, dk, dv, shared_storage, tiled_mma, thread_idx,
+                           {n_block, kv_head, batch});
+        }
+    }
+
+    CUTLASS_DEVICE void store_zero(Params const& params, int thread_idx,
+                                   cute::tuple<int32_t, int32_t, int32_t> const& coord) {
+        auto [n_block, q_head, batch] = coord;
+        if ((q_head & (GroupSize - 1)) == GroupSize - 1) {
+            Output{}.store_zero(params.output, thread_idx, {n_block, q_head / GroupSize, batch});
+        }
+    }
+};
+
+} // namespace d256_bwd
+#endif
 
 } // namespace flash

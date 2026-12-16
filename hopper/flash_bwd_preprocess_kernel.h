@@ -18,7 +18,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false>
+template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false, bool LocalStats = false, bool FullTile = false>
 class FlashAttnBwdPreprocess {
 
 public:
@@ -141,14 +141,12 @@ public:
 
     CUTLASS_DEVICE
     void
-    operator()(Params const& params, [[maybe_unused]] char* smem_buf) {
+    operator()(Params const& params, char*) { prepare(params, blockIdx.x, blockIdx.y, blockIdx.z); }
 
+    CUTLASS_DEVICE void prepare(Params const& params, int m_block, int bidh, int bidb) {
         static constexpr int kBlockM = get<0>(TileShape_MK{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
-        int const bidb = blockIdx.z;
 
         flash::SeqlenInfo<Varlen, kBlockM> seqlen_info(bidb, size<0>(params.shape_O), params.cu_seqlens, params.seqused);
         bool const is_varlen = Varlen && params.cu_seqlens;
@@ -164,7 +162,8 @@ public:
         Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE), shape_LSE, params.stride_LSE)(_, bidh, !is_varlen ? bidb : 0);
         Tensor gLSE = local_tile(cute::domain_offset(make_coord(seqlen_info.offset), mLSE), Shape<Int<kBlockM>>{}, make_coord(m_block));
         static_assert(kBlockM <= MaxThreadsPerBlock);
-        float lse = thread_idx < seqlen_o - m_block * kBlockM && thread_idx < kBlockM ? gLSE(thread_idx) : INFINITY;
+        float lse = thread_idx < kBlockM && (FullTile || thread_idx < seqlen_o - m_block * kBlockM)
+            ? gLSE(thread_idx) : INFINITY;
 
         GmemTiledCopy gmem_tiled_copy_O;
         auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(thread_idx);
@@ -182,10 +181,10 @@ public:
         // (8, kBlockM / 32, kHeadDim / 64) or (8, kBlockM / 16, kHeadDim / 128)
         Tensor tOrO = make_fragment_like(tOgO);
         Tensor tOrdO = make_fragment_like(tOgdO);
-        flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
+        flash::copy</*Is_even_MN=*/FullTile, /*Is_even_K=*/FullTile, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
             gmem_tiled_copy_O, tOgO, tOrO, tOcO, tOpO, seqlen_o - m_block * kBlockM
         );
-        flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
+        flash::copy</*Is_even_MN=*/FullTile, /*Is_even_K=*/FullTile, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
             gmem_tiled_copy_O, tOgdO, tOrdO, tOcO, tOpO, seqlen_o - m_block * kBlockM
         );
         // if (threadIdx.x == 222) { printf("bidx = %d, bidy = %d, bidz = %d, seqlen_o = %d, m_block = %d, seqlen_o - m_block * kBlockM = %d, tOgO addr = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, seqlen_o, m_block, seqlen_o - m_block * kBlockM, &tOgO(0));}
@@ -211,19 +210,20 @@ public:
             dP_sum(mi) = flash::Allreduce<kGmemThreadsPerRow>::run(dP_sum_cur, sum_op);
         }
 
+        int const stats_offset = LocalStats ? 0 : seqlen_info.offset_padded;
         Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_dPsum, params.stride_dPsum)(_, bidh, !is_varlen ? bidb : 0);
-        Tensor gdPsum = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded), mdPsum), Shape<Int<kBlockM>>{}, make_coord(m_block));
+        Tensor gdPsum = local_tile(cute::domain_offset(make_coord(stats_offset), mdPsum), Shape<Int<kBlockM>>{}, make_coord(m_block));
         if (get<1>(tOcO(_0{}, _0{}, _0{})) == 0) {
             #pragma unroll
             for (int mi = 0; mi < size(dP_sum); ++mi) {
                 int const row = get<0>(tOcO(_0{}, mi, _0{}));
-                gdPsum(row) = row < seqlen_o - m_block * kBlockM ? dP_sum(mi) : 0;
+                gdPsum(row) = FullTile || row < seqlen_o - m_block * kBlockM ? dP_sum(mi) : 0;
             }
         }
 
         int const seqlen_rounded = cute::round_up(seqlen_o, kBlockM);
         Tensor mLSElog2 = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_dPsum, params.stride_LSE_log2)(_, bidh, !is_varlen ? bidb : 0);
-        Tensor gLSElog2 = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded), mLSElog2), Shape<Int<kBlockM>>{}, make_coord(m_block));
+        Tensor gLSElog2 = local_tile(cute::domain_offset(make_coord(stats_offset), mLSElog2), Shape<Int<kBlockM>>{}, make_coord(m_block));
         if (thread_idx < seqlen_rounded - m_block * kBlockM && thread_idx < kBlockM) {
             gLSElog2(thread_idx) = lse == -INFINITY ? 0.f : lse * float(M_LOG2E);
         }
@@ -251,5 +251,34 @@ public:
     }
 
 };
+
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+
+template <class Prepare, bool HeadFirst>
+struct FlashAttnBwdPreprocessKvGroup {
+    static constexpr int MaxThreadsPerBlock = Prepare::MaxThreadsPerBlock;
+    static constexpr int MinBlocksPerMultiprocessor = Prepare::MinBlocksPerMultiprocessor;
+    static constexpr int SharedStorageSize = Prepare::SharedStorageSize;
+
+    struct Params {
+        typename Prepare::Params prepare;
+        int* ready;
+        int k_tiles;
+        int kv_heads;
+    };
+
+    CUTLASS_DEVICE void operator()(Params const& params, char* smem) {
+        int const m_block = HeadFirst ? blockIdx.y : blockIdx.x;
+        int const head = HeadFirst ? blockIdx.x : blockIdx.y;
+        Prepare{}.prepare(params.prepare, m_block, head, blockIdx.z);
+        if (threadIdx.x == 0 && head < params.kv_heads && m_block < params.k_tiles) {
+            params.ready[int64_t(m_block) * params.kv_heads + head] = 0;
+        }
+    }
+};
+
+} // namespace d256_bwd
+#endif
 
 } // namespace flash
