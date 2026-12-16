@@ -21,7 +21,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
-#include "flash_fwd_hd128_dispatch.h"
+#include "flash_fwd_dispatch.h"
 #include "decode_scratch.h"
 #endif
 #include "static_switch.h"
@@ -658,7 +658,10 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
          (!params.is_varlen_q && params.b * params.h * ((params.seqlen_q + 127) / 128) / params.num_sm >= 8 && ((params.d_rounded <= 128 && params.seqlen_q > (params.is_causal ? 704 : 64)) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && params.seqlen_q > 704)))) /*kBlockM128*/,
         params.use_kblockm_16, params.use_kblockn_16, false /*PagedKVAiu*/, params.is_qsa);
-    int const kBlockM_wo_PackGQA = std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
+    // Match the unpacked tile selected by the forward launch.
+    int const kBlockM_wo_PackGQA =
+        std::get<2>(kBlockMN_kernel_args_sm8x_wo_PackGQA) == 2 && should_use_hd64_wide_q(params)
+        ? 128 : std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
     auto kBlockMN_kernel_args_sm8x_w_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
         params.page_table, varlen, false /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/,
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
