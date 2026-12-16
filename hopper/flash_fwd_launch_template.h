@@ -19,8 +19,8 @@
 
 #include "static_switch.h"
 #include "flash.h"
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-#include "flash_fwd_hd128_dispatch.h"
+#ifdef USE_PPU
+#include "flash_fwd_dispatch.h"
 #endif
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
@@ -130,6 +130,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , bool UseDecoupled = false
           , bool TeamPingPong = false
           , bool PreparedDecode = false
+          , bool WideQ = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
@@ -170,7 +171,9 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
     // Using PackGQA=true routine (using cp.aync) has impact on tiling (concerning vreg amount).
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
-        if constexpr (QsaConfig::M) {
+        if constexpr (WideQ) {
+            return std::tuple<int, int, int, int, bool>{128, 96, 4, 1, false};
+        } else if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
         } else if constexpr (Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
@@ -207,6 +210,21 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr int kNWarps = std::get<2>(kBlockMN_kNWarps_Stages_RS);
     static constexpr int kStages = Arch >= 90 ? 2 : std::get<3>(kBlockMN_kNWarps_Stages_RS);
     static constexpr bool Q_in_regs = Arch >= 90 ? false : std::get<4>(kBlockMN_kNWarps_Stages_RS);
+#ifdef USE_PPU
+    // The two-warp SM89 tile is the unpacked, non-causal HD64 path.
+    if constexpr (Arch == 89 && kHeadDim == 64 && kHeadDimV == 64 && kNWarps == 2
+                  && !Has_softcap && sizeof(Element) == 2) {
+        if (should_use_hd64_wide_q(params)) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, PreparedDecode, true>(params, stream);
+        }
+    }
+#endif
 
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using TileShape_MNK_PV = cute::Shape<Int<kBlockM>, Int<kHeadDimV>, Int<kBlockN>>;
