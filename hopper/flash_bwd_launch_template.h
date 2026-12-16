@@ -117,6 +117,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #endif
     int batch_q = !is_varlen_q ? params.b : 1;
     int batch_k = !is_varlen_k ? params.b : 1;
+    // The dense FP32 workspace can span more than INT_MAX elements per batch.
+    int64_t const dq_accum_batch_stride = is_varlen_q ? 0 : int64_t(seqlen_q_rounded) * params.d_rounded * params.h;
+    int64_t const dk_accum_batch_stride = is_varlen_k ? 0 : int64_t(seqlen_k_rounded) * params.d_rounded * params.h_k;
+    int64_t const dv_accum_batch_stride = is_varlen_k ? 0 : int64_t(seqlen_k_rounded) * params.dv_rounded * params.h_k;
 
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using ClusterShape = cute::Shape<_1, Int<1>, _1>;  // Currently doesn't not support cluster
@@ -179,7 +183,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             {_1{}, stats_head_stride, !is_varlen_q ? int64_t(params.h) * stats_head_stride : 0},  // stride_LSE_log2
             static_cast<ElementAccum*>(params.dq_accum_ptr),
             {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
-            {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * seqlen_q_rounded * params.h : 0},  // stride_dQaccum
+            {_1{}, seqlen_q_rounded * params.d_rounded, dq_accum_batch_stride},  // stride_dQaccum
             params.b,
             RawLocalDq ? nullptr : params.dq_semaphore,
             params.cu_seqlens_q,
@@ -241,7 +245,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         {_1{}, seqlen_q_rounded, !is_varlen_q ? params.h * params.seqlen_q_rounded : 0},  // stride_LSE_log2
         static_cast<ElementAccum*>(params.dq_accum_ptr),
         {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
-        {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * seqlen_q_rounded * params.h : 0},  // stride_dQaccum
+        {_1{}, seqlen_q_rounded * params.d_rounded, dq_accum_batch_stride},  // stride_dQaccum
         params.b,
         params.dq_semaphore,
         params.cu_seqlens_q,
@@ -362,7 +366,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0},  // stride_dO
         static_cast<ElementAccum*>(params.dq_accum_ptr),
         {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
-        {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0}, // stride_dQaccum
+        {_1{}, seqlen_q_rounded * params.d_rounded, dq_accum_batch_stride}, // stride_dQaccum
         static_cast<float*>(params.softmax_lse_log2_ptr),
         {seqlen_q_rounded, params.h, batch_q},  // shape_LSE
 #ifdef FLASHATTENTION_D256_BWD
@@ -422,7 +426,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             if constexpr (!GQA) {
                 return typename CollectiveEpilogue::StridedKV {params.dk_row_stride, _1{}, params.dk_head_stride, !is_varlen_k ? params.dk_batch_stride : 0};  // stride_dK
             } else {
-                return typename CollectiveEpilogue::StridedKV {_1{}, params.d_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.d_rounded * params.seqlen_k_rounded : 0};  // stride_dKaccum
+                return typename CollectiveEpilogue::StridedKV {_1{}, params.d_rounded * seqlen_k_rounded, dk_accum_batch_stride};  // stride_dKaccum
             }
         }(),
 #ifdef FLASHATTENTION_D256_BWD
@@ -445,7 +449,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             if constexpr (!GQA) {
                 return typename CollectiveEpilogue::StridedKV {params.dv_row_stride, _1{}, params.dv_head_stride, !is_varlen_k ? params.dv_batch_stride : 0};  // stride_dV
             } else {
-                return typename CollectiveEpilogue::StridedKV {_1{}, params.dv_rounded * seqlen_k_rounded, !is_varlen_k ? params.h_k * params.dv_rounded * params.seqlen_k_rounded : 0};  // stride_dVaccum
+                return typename CollectiveEpilogue::StridedKV {_1{}, params.dv_rounded * seqlen_k_rounded, dv_accum_batch_stride};  // stride_dVaccum
             }
         }(),
         params.h,
@@ -609,7 +613,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     typename PostprocessKernel::Arguments postprocess_args {
         static_cast<ElementAccum const*>(params.dq_accum_ptr),
         {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
-        {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0}, // stride_dQaccum
+        {_1{}, seqlen_q_rounded * params.d_rounded, dq_accum_batch_stride}, // stride_dQaccum
         static_cast<Element*>(params.dq_ptr),
         {seqlen_q, params.d, params.h, batch_q},  // shape_dQ
         {params.dq_row_stride, _1{}, params.dq_head_stride, params.dq_batch_stride},  // stride_dQ
@@ -671,7 +675,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         typename PostprocessKerneldKV::Arguments postprocess_dK_args {
             static_cast<ElementAccum const*>(params.dk_accum_ptr),
             {seqlen_k_rounded * params.d_rounded, params.h_k, batch_k},  // shape_dKaccum
-            {_1{}, seqlen_k_rounded * params.d_rounded, !is_varlen_k ? params.d_rounded * params.seqlen_k_rounded * params.h_k : 0},  // stride_dKaccum
+            {_1{}, seqlen_k_rounded * params.d_rounded, dk_accum_batch_stride},  // stride_dKaccum
             static_cast<Element*>(params.dk_ptr),
             {seqlen_k, params.d, params.h_k, batch_k},  // shape_dK
             {params.dk_row_stride, _1{}, params.dk_head_stride, params.dk_batch_stride},  // stride_dK
@@ -683,7 +687,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         typename PostprocessKerneldKV::Arguments postprocess_dV_args {
             static_cast<ElementAccum const*>(params.dv_accum_ptr),
             {seqlen_k_rounded * params.dv_rounded, params.h_k, batch_k},  // shape_dVaccum
-            {_1{}, seqlen_k_rounded * params.dv_rounded, !is_varlen_k ? params.dv_rounded * params.seqlen_k_rounded * params.h_k : 0},  // stride_dVaccum
+            {_1{}, seqlen_k_rounded * params.dv_rounded, dv_accum_batch_stride},  // stride_dVaccum
             static_cast<Element*>(params.dv_ptr),
             {seqlen_k, params.dv, params.h_k, batch_k},  // shape_dV
             {params.dv_row_stride, _1{}, params.dv_head_stride, params.dv_batch_stride},  // stride_dV
