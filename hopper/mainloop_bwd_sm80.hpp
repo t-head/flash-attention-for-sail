@@ -236,7 +236,8 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
-        bool V_in_regs=false, bool OwnsDqPartition_=false, bool PackedD256_=false, bool ParallelD256_=false, bool RawLocalDq=false>
+        bool V_in_regs=false, bool OwnsDqPartition_=false, bool PackedD256_=false, bool ParallelD256_=false,
+        bool RawLocalDq=false, bool StripedD256=false>
 #else
         bool V_in_regs=false>
 #endif
@@ -929,6 +930,9 @@ struct CollectiveMainloopBwdSm80 {
         int dq_flag_m_blocks = 0;
 #ifdef FLASHATTENTION_D256_BWD
         D256PackedBwdPlan const* pack_plan = nullptr;
+        struct Stripe { int first_m, end_m; };
+        struct NoStripe {};
+        [[no_unique_address]] std::conditional_t<StripedD256, Stripe, NoStripe> stripe{};
         D256LocalDqWorkspace local_dq;
 #endif
     };
@@ -1002,6 +1006,13 @@ struct CollectiveMainloopBwdSm80 {
         auto m_block_min_max = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb,
             params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (StripedD256) {
+            static_assert(ParallelD256 && Is_causal);
+            get<0>(m_block_min_max) = std::max(get<0>(m_block_min_max), params.stripe.first_m);
+            get<1>(m_block_min_max) = std::min(get<1>(m_block_min_max), params.stripe.end_m);
+        }
+#endif
         int const m_block_min = get<0>(m_block_min_max);
         int const m_block_max = get<1>(m_block_min_max);
         // It's possible to have m_block_max <= m_block_min. Exit early

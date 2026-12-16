@@ -67,18 +67,21 @@ void launch_d256_ordered_sum(float* destination, float const* source,
 
 // A full-window K tile visits every Q tile. A causal tile n only visits
 // m_tiles - 2 * n Q tiles. Both costs include the dK/dV epilogue.
-static __host__ __device__ int64_t d256_packed_tile_work(int m_tiles, int n_tiles, bool causal) {
-    return int64_t(n_tiles) * (int64_t(m_tiles) + (causal ? 5 - n_tiles : 4));
+static __host__ __device__ int64_t d256_packed_tile_work(int m_tiles, int n_tiles, bool causal, int first_m = 0) {
+    int64_t const work = int64_t(n_tiles) * (int64_t(m_tiles) + (causal ? 5 - n_tiles : 4));
+    // Account for Q tiles before this stripe that causal masking would otherwise visit.
+    int const prefix = std::min(n_tiles, first_m / 2);
+    return work - int64_t(prefix) * (first_m - prefix + 1);
 }
 
-static __host__ __device__ int d256_packed_cut(int m_tiles, int lo, int hi, int64_t work, bool causal) {
+static __host__ __device__ int d256_packed_cut(int m_tiles, int lo, int hi, int64_t work, bool causal, int first_m = 0) {
     if (!causal) {
         int const n = (work + m_tiles + 3) / (m_tiles + 4);
         return n < lo ? lo : (n > hi ? hi : n);
     }
     while (lo < hi) {
         int const mid = lo + (hi - lo) / 2;
-        if (d256_packed_tile_work(m_tiles, mid, true) < work) { lo = mid + 1; }
+        if (d256_packed_tile_work(m_tiles, mid, true, first_m) < work) { lo = mid + 1; }
         else { hi = mid; }
     }
     return lo;
@@ -140,15 +143,18 @@ int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int h
 }
 
 static __global__ void prepare_d256_packed_bwd_plan(
-        D256PackedBwdPlan* plan, int const* cu_seqlens, int batches, int heads, int ctas, bool causal) {
+        D256PackedBwdPlan* plan, int const* cu_seqlens, int batches, int heads, int ctas, bool causal,
+        int first_m, int end_m, int spare_tiles) {
     int m_tiles[8], n_tiles[8];
     int64_t total = 0;
     int begin = __ld_smem(cu_seqlens);
     for (int b = 0; b < batches; ++b) {
         int const end = __ld_smem(cu_seqlens + b + 1);
-        m_tiles[b] = cute::ceil_div(end - begin, 64);
-        n_tiles[b] = cute::ceil_div(end - begin, 128);
-        total += heads * d256_packed_tile_work(m_tiles[b], n_tiles[b], causal);
+        m_tiles[b] = std::min(cute::ceil_div(end - begin, 64), end_m);
+        n_tiles[b] = m_tiles[b] > first_m ? cute::ceil_div(m_tiles[b], 2) : 0;
+        // Keep one dQ plane for each nonempty group before splitting any K range.
+        spare_tiles -= heads * std::max(0, m_tiles[b] - first_m);
+        total += heads * d256_packed_tile_work(m_tiles[b], n_tiles[b], causal, first_m);
         begin = end;
     }
 
@@ -165,16 +171,26 @@ static __global__ void prepare_d256_packed_bwd_plan(
                 plan->groups[group++] = {jobs, 0};
                 continue;
             }
-            if (prefix + d256_packed_tile_work(m, n, causal) >= target) { break; }
+            if (prefix + d256_packed_tile_work(m, n, causal, first_m) >= target) { break; }
             int next = end;
-            int64_t const group_work = d256_packed_tile_work(m, end, causal);
+            int64_t const group_work = d256_packed_tile_work(m, end, causal, first_m);
             if (prefix + group_work > target) {
                 // Round to the next whole K tile, preserving a disjoint range for each CTA.
-                next = d256_packed_cut(m, n + 1, end, target - prefix, causal);
+                next = d256_packed_cut(m, n + 1, end, target - prefix, causal, first_m);
+            }
+            if (next < end) {
+                // A padded or replayed input can have fewer live rows than its
+                // capacity. Only split when the new suffix fits in scratch.
+                int const suffix = m - (causal ? std::max(first_m, 2 * next) : 0);
+                if (suffix <= spare_tiles) { spare_tiles -= suffix; }
+                else { next = end; }
             }
             if (parts == 0) { first_job = jobs; }
-            plan->jobs[jobs++] = {batch, group % heads, n, next, parts++, dq_tiles};
-            dq_tiles += causal ? m - 2 * n : m;
+            // The kernel addresses each plane relative to the causal diagonal.
+            int const diagonal = causal ? 2 * n : 0;
+            int const first = std::max(first_m, diagonal);
+            plan->jobs[jobs++] = {batch, group % heads, n, next, parts++, dq_tiles + diagonal - first};
+            dq_tiles += m - first;
             n = next;
             if (n == end) {
                 plan->groups[group++] = {first_job, parts};
@@ -187,8 +203,9 @@ static __global__ void prepare_d256_packed_bwd_plan(
 }
 
 void prepare_d256_packed_bwd(D256PackedBwdPlan* plan, int const* cu_seqlens,
-                           int batches, int heads, int ctas, bool causal, hggcStream_t stream) {
-    prepare_d256_packed_bwd_plan<<<1, 1, 0, stream>>>(plan, cu_seqlens, batches, heads, ctas, causal);
+                           int batches, int heads, int ctas, bool causal, int first_m, int end_m,
+                           int workspace_tiles, hggcStream_t stream) {
+    prepare_d256_packed_bwd_plan<<<1, 1, 0, stream>>>(plan, cu_seqlens, batches, heads, ctas, causal, first_m, end_m, workspace_tiles);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
@@ -214,15 +231,17 @@ void prepare_d256_thd_chunks(int* chunks, int const* cu_seqlens, int count, int 
 void run_d256_ordered_bwd(Flash_bwd_params& params, D256OrderedBwdWorkspace const& workspace,
                          hggcStream_t stream) {
     if (workspace.pack_plan) {
-        auto launch_packed = [&](auto causal) {
+        auto launch_packed = [&](auto causal, auto striped) {
             run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
                           decltype(causal)::value, false, false, true, true, true,
                           1, 2, false, false, false, 4, 4, 2, 2, false, true,
                           false /*D256Batched*/, false /*CompactPack*/, false /*PackedD256*/,
-                          true /*ParallelD256*/>(params, stream, &workspace);
+                          true /*ParallelD256*/, 0, false, decltype(striped)::value>(params, stream, &workspace);
         };
-        if (params.is_causal) { launch_packed(std::true_type{}); }
-        else { launch_packed(std::false_type{}); }
+        // Keep stripe bounds out of the full-range K tile loop.
+        if (workspace.end_m > 0) { launch_packed(std::true_type{}, std::true_type{}); }
+        else if (params.is_causal) { launch_packed(std::true_type{}, std::false_type{}); }
+        else { launch_packed(std::false_type{}, std::false_type{}); }
         return;
     }
     run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,

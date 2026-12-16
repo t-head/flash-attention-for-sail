@@ -1756,5 +1756,43 @@ def _check_qsa_grouped_query_membership(monkeypatch, queries, kv_heads, determin
             _assert_bitwise_equal(actual, repeated)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("group,kv_heads,pool", [
+    (16, 2, 8192), (16, 1, 8208), (12, 2, 16400), (8, 1, 65536), (6, 1, 16384), (3, 1, 4096),
+])
+def test_qsa_backward_windowed_groups(monkeypatch, group, kv_heads, pool):
+    monkeypatch.delenv("FA3_QSA_BWD_QUERY_GROUP", raising=False)
+    monkeypatch.delenv("FA3_QSA_BWD_2Q", raising=False)
+    total_q, topk, heads = 2049, 2051, group * kv_heads
+    device, dtype = "cuda", torch.bfloat16
+    gen = torch.Generator(device=device).manual_seed(927)
+    q, dout = [torch.randn(total_q, heads, 256, device=device, dtype=dtype, generator=gen) for _ in range(2)]
+    k, v = [torch.randn(pool // 16, 16, kv_heads, 256, device=device, dtype=dtype, generator=gen) for _ in range(2)]
+    # Limit the FP32 oracle to live rows. Include an incomplete group, repeated
+    # physical indices, and a separate group with unique overlapping prefixes.
+    rows = torch.tensor([0, 1, 3, 32, 33, 37, 39, 41, 47, total_q - 1], device=device)
+    cu = torch.arange(total_q + 1, device=device, dtype=torch.int32)
+    cache = torch.zeros(total_q, device=device, dtype=torch.int32)
+    cache[rows] = torch.tensor([1, 130, 65, topk, 129, 63, topk, 128, 257, 257], device=device, dtype=torch.int32)
+    ids = torch.zeros(total_q, 1, topk, device=device, dtype=torch.int32)
+    order = torch.randperm(pool, device=device, dtype=torch.int32, generator=gen)
+    for i, row in enumerate(rows.tolist()):
+        ids[row, 0] = order[i * 31:i * 31 + topk]
+    ids[1, 0, :3] = pool - 1
+    with _qsa_full_precision_matmul():
+        refs = [x.float().requires_grad_() for x in (q[rows], k, v)]
+        ref_out, ref_lse, _ = _qsa_differentiable_sparse_ref(
+            *refs, ids[rows], cu[:len(rows) + 1], cache[rows], causal=True)
+        expected = torch.autograd.grad(ref_out, refs, dout[rows].float())
+    out = torch.zeros_like(q)
+    out[rows] = ref_out.detach().to(dtype)
+    lse = torch.full((heads, total_q), -torch.inf, device=device)
+    lse[:, rows] = ref_lse.detach()
+    dq, dk, dv = _qsa_native_backward(dout, q, k, v, out, lse, ids, cu, 1, cache=cache, causal=True)
+    assert torch.count_nonzero(dq[cache <= 1]).item() == 0
+    for actual, ref in zip((dq[rows], dk, dv), expected):
+        assert (actual.float() - ref).norm() < 0.02 * ref.norm()
+
+
 if __name__ == "__main__":
     sys.exit(main())

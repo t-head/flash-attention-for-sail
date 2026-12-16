@@ -168,6 +168,7 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
         D256PackedBwdPlan const* pack_plan = nullptr;
         int causal_offset = 0;
+        int first_m = 0;
         struct NoLocalDq {};
         [[no_unique_address]] std::conditional_t<FoldLocalDq, D256LocalDqWorkspace, NoLocalDq> local_dq{};
 #endif
@@ -208,7 +209,10 @@ public:
         Tensor sdQt = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQt{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
+        int m_block = blockIdx.x;
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (ParallelDq) { m_block += params.first_m; }
+#endif
         int const bidh = blockIdx.y;
 
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);

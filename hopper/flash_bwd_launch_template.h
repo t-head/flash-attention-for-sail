@@ -50,7 +50,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
           bool V_in_regs=false, bool OrderedD256=false, bool D256Batched=false, bool CompactPack=false,
-          bool PackedD256=false, bool ParallelD256=false, int LocalKvGroup=0, bool RawLocalDq=false>
+          bool PackedD256=false, bool ParallelD256=false, int LocalKvGroup=0, bool RawLocalDq=false, bool StripedD256=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
@@ -127,7 +127,8 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #ifdef FLASHATTENTION_D256_BWD
     using MainloopSm80 = CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
         Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, OrderedD256, PackedD256, ParallelD256, RawLocalDq>;
+        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ,
+        V_in_regs, OrderedD256, PackedD256, ParallelD256, RawLocalDq, StripedD256>;
 #else
     using MainloopSm80 = flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
         Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
@@ -217,6 +218,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             : params.seqlen_q <= params.seqlen_k;
         if (first_tile_covers_rows) { launch_preprocess(std::false_type{}); }
         else { launch_preprocess(std::true_type{}); }
+    } else if constexpr (StripedD256) {
+        // The first stripe computes dot(O, dO) and base-2 LSE for every row in this head group.
+        if (ordered->first_m == 0) { launch_preprocess(std::false_type{}); }
     } else {
         launch_preprocess(std::bool_constant<!OrderedD256>{});
     }
@@ -529,6 +533,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     }
     if constexpr (ParallelD256) {
         kernel_params.mainloop.pack_plan = ordered->pack_plan;
+        if constexpr (StripedD256) {
+            kernel_params.mainloop.stripe = {ordered->first_m, ordered->end_m};
+        }
         kernel_params.epilogue.accumulate_kv = ordered->accumulate_kv;
         kernel_params.scheduler = {ordered->pack_plan, ordered->pack_ctas};
     }
@@ -616,6 +623,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #ifdef FLASHATTENTION_D256_BWD
     if constexpr (ParallelD256) {
         postprocess_params.pack_plan = ordered->pack_plan;
+        if constexpr (StripedD256) {
+            postprocess_params.first_m = ordered->first_m;
+            num_m_block_postprocess = ordered->end_m - ordered->first_m;
+        }
     } else if constexpr (OrderedD256) {
         postprocess_params.causal_offset = params.seqlen_k - params.seqlen_q;
     }
