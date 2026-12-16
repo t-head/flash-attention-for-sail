@@ -447,7 +447,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
                               ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B, Hook fn) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     static_assert(PrefetchB == 1 || PrefetchB == 2);
-    static_assert(PrefetchB == 1 || (A_in_regs && !B_in_regs && !SwapAB));
+    static_assert(PrefetchB == 1 || (!B_in_regs && !SwapAB));
 #endif
     if constexpr (SwapAB) {
         gemm_sm80<B_in_regs, A_in_regs>(acc, tCrB, tCrA, tCsB, tCsA, tiled_mma, smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
@@ -659,6 +659,51 @@ CUTLASS_DEVICE void gemm_sm80_d256_qk_prefetch4(
     }
 }
 
+template <typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+          typename TiledMma, typename TiledCopyB, typename ThrCopyB, typename TensorQ0,
+          typename LoadQ>
+CUTLASS_DEVICE void gemm_sm80_d256_qk_masked(
+        Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const &tCsB,
+        TiledMma tiled_mma, TiledCopyB smem_tiled_copy_B, ThrCopyB smem_thr_copy_B,
+        TensorQ0 const& q0_prefetched, LoadQ load_q) {
+    Tensor b_copy = smem_thr_copy_B.retile_D(tCrB);
+    static_assert(decltype(size<1>(tCrA))::value == 1);
+    static_assert(decltype(size<1>(tCrB))::value == 4);
+    static_assert(decltype(size<2>(tCrA))::value == 16);
+    auto load = [&](auto ij) {
+        constexpr int j = decltype(ij)::value;
+        cute::copy(smem_tiled_copy_B, tCsB(_, Int<j % 4>{}, Int<j / 4>{}),
+                   b_copy(_, Int<j % 4>{}, Int<j / 4>{}));
+    };
+    Tensor q_buf0 = make_tensor_like(tCrA(_, _0{}, _0{}));
+    Tensor q_buf1 = make_tensor_like(tCrA(_, _0{}, _0{}));
+    cute::copy(q0_prefetched, q_buf0);
+    #pragma hggc mmatiestrictly
+    {
+        for_each(make_int_sequence<4>{}, [&](auto ij) { load(ij); });
+        load_q(Int<1>{}, q_buf1);
+        __ppu_sched_bound();
+        for_each(make_int_sequence<16>{}, [&](auto k) {
+            constexpr int ik = decltype(k)::value;
+            if constexpr (ik == 1) { load_q(Int<2>{}, q_buf0); }
+            else if constexpr (ik == 2) { load_q(Int<3>{}, q_buf1); }
+            else if constexpr (ik == 3) { load_q(Int<4>{}, q_buf0); }
+            for_each(make_int_sequence<4>{}, [&](auto n) {
+                constexpr int in = decltype(n)::value;
+                if constexpr (ik == 0 || ik == 2 || ik == 4) {
+                    cute::gemm(tiled_mma, q_buf0, tCrB(_, n, k), acc(_, _0{}, n));
+                } else if constexpr (ik == 1 || ik == 3) {
+                    cute::gemm(tiled_mma, q_buf1, tCrB(_, n, k), acc(_, _0{}, n));
+                } else {
+                    cute::gemm(tiled_mma, tCrA(_, _0{}, k), tCrB(_, n, k), acc(_, _0{}, n));
+                }
+                constexpr int next = ik * 4 + in + 4;
+                if constexpr (next < 64) { load(Int<next>{}); __ppu_sched_bound(); }
+            });
+        });
+    }
+}
+
 namespace decoupled_d256_detail {
 
 enum class PvOp { Scale, Exp, Sum, Pack, Load, Mma };
@@ -854,7 +899,7 @@ static_assert(pv_mmas_are_linear<true>() && pv_mmas_are_linear<false>(),
               "D256 V ring requires PV MMA ordinals 0..63 in order");
 
 // Preserve the tuned D256/V256 steady-state softmax and PV order with the shared V prefetch loop.
-template <bool Check_inf, typename TensorS, typename SoftmaxT, typename TensorP,
+template <bool Check_inf, bool DenseSchedule, typename TensorS, typename SoftmaxT, typename TensorP,
           typename PrefillV, typename MmaStep>
 CUTLASS_DEVICE void run_pv_schedule(
         TensorS &acc_s, SoftmaxT &softmax, TensorP &P,
@@ -870,12 +915,12 @@ CUTLASS_DEVICE void run_pv_schedule(
         Check_inf && softmax.row_max(0) == -INFINITY ? 0.f : softmax.row_max(0) * softmax.softmax_scale_log2,
         Check_inf && softmax.row_max(1) == -INFINITY ? 0.f : softmax.row_max(1) * softmax.softmax_scale_log2};
     float sum0 = softmax.row_sum(0), sum1 = softmax.row_sum(1);
-    constexpr int Count = sizeof(PvSchedule<Check_inf>::events) / sizeof(PvEvent);
+    constexpr int Count = sizeof(PvSchedule<Check_inf && !DenseSchedule>::events) / sizeof(PvEvent);
     static_assert(Count == 240, "D256/V256 PV schedule must be complete");
     #pragma hggc mmatiestrictly
     {
         for_each(make_int_sequence<Count>{}, [&](auto index) {
-            constexpr PvEvent e = PvSchedule<Check_inf>::events[decltype(index)::value];
+            constexpr PvEvent e = PvSchedule<Check_inf && !DenseSchedule>::events[decltype(index)::value];
             if constexpr (e.op == PvOp::Scale) {
                 rc(Int<e.a>{}, Int<e.b>{}) = fmaf(rc(Int<e.a>{}, Int<e.b>{}),
                     softmax.softmax_scale_log2, -max_scaled[e.a]);
@@ -927,7 +972,7 @@ CUTLASS_DEVICE void run_pv_schedule(
 // VSourceN is the AIU page height for paged V and the tile height otherwise.
 // A zero window uses one K16 slice at a time. A positive window reuses V atoms.
 template <int BlockN, int VSourceN, int BlockKSmem, int HeadDimV, int VWindow,
-          bool Scheduled, bool Check_inf, bool TrimVTail = false, typename TensorS, typename SoftmaxT,
+          bool Scheduled, bool Check_inf, bool TrimVTail = false, bool DenseSchedule = false, typename TensorS, typename SoftmaxT,
           typename TensorP, typename TensorV, typename TensorCsV, typename TensorO,
           typename TiledMma, typename TiledCopy, typename ThrCopy>
 CUTLASS_DEVICE void gemm_rs_sm80_decoupled(
@@ -1029,7 +1074,7 @@ CUTLASS_DEVICE void gemm_rs_sm80_decoupled(
                 }
             };
             if constexpr (Scheduled) {
-                decoupled_d256_detail::run_pv_schedule<Check_inf>(acc_s, softmax, P, prefill_v, mma_step);
+                decoupled_d256_detail::run_pv_schedule<Check_inf, DenseSchedule>(acc_s, softmax, P, prefill_v, mma_step);
             } else {
                 prefill_v();
                 if constexpr (TrimVTail) {

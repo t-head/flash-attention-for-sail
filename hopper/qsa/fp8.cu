@@ -1,4 +1,5 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
+#define FLASHATTENTION_QSA_GROUP4_FAST
 #include "flash_fwd_launch_template.h"
 
 #ifdef FLASHATTENTION_QSA_FP8
@@ -67,3 +68,20 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
 }
 
 #endif  // FLASHATTENTION_QSA_FP8
+
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FA3_HLLM_BUILD)
+namespace qsa_pipeline {
+struct Group4Prefix : flash::QsaConfig {
+    static constexpr int M = 64, N = 32, Warps = 4, Stages = 1, RowBytes = 64, PrefetchB = 2;
+    static constexpr bool CacheKVInL1 = true;
+    static constexpr bool DirectIndex = true, SingleTile = true, GroupPrefix = true;
+    static constexpr bool QRegs = false, TsmQ = true, TsmKV = true;
+    static constexpr bool AdaptiveVWait = true, ReuseTokenIndices = true;
+};
+void launch_micro(Flash_fwd_params& p, hggcStream_t stream) {
+    run_flash_fwd<89, 256, 256, 1, cutlass::bfloat16_t, cutlass::bfloat16_t,
+        false, false, false, true, true, false, 16, false, false,
+        true, false, false, false, false, false, true, Group4Prefix>(p, stream);
+}
+}
+#endif

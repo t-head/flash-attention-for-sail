@@ -179,6 +179,11 @@ struct Flash_fwd_params : public Qkv_params {
     bool qsa_allow_aiu;
     // Decode prepare publishes explicit (M tile, KV head, request, split) tasks.
     bool prepared_decode_tiles;
+    int32_t const* qsa_any_fallback_ptr = nullptr;
+    void const* qsa_combine_priv_ptr = nullptr;
+    float const* qsa_combine_priv_lse_ptr = nullptr;
+    int32_t const* qsa_combine_routes_ptr = nullptr;
+    int32_t const* qsa_any_private_ptr = nullptr;
     // The S extra matrix, (num_heads)
     void *__restrict__ s_aux_ptr;
 
