@@ -252,6 +252,10 @@ struct CollectiveMainloopBwdSm80 {
 #else
     static constexpr bool AliasPdS = false;
 #endif
+    // Interface constants shared with CollectiveMainloopBwdH192: this mainloop keeps the head-dim
+    // columns in gmem order (kL4 = false) and uses the scheduler smem slot unless AliasPdS.
+    static constexpr bool kL4 = false;
+    static constexpr bool kNoSchedulerSmem = false;
     static_assert(!AliasPdS || (!SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
                                && (!Use_CVT_SWZL_LD || AtomLayoutMdQ == 2)));
     static constexpr bool CombineQdOCopy = AliasPdS && !Has_softcap && (!Varlen || !Use_CVT_SWZL_LD) && kStages == 2 && kStages_dO == 1;
