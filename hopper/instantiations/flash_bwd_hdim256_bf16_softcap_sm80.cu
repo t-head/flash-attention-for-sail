@@ -6,10 +6,6 @@
 #define FLASHATTENTION_BWD_HDIM256
 #include "flash_bwd_launch_template.h"
 
-#ifdef FLASHATTENTION_D256_BWD
-using flash::d256_bwd::run_mha_bwd_hdim256;
-#endif
-
 #ifndef FLASHATTENTION_DISABLE_SM8x
 #ifndef FLASHATTENTION_DISABLE_HDIM256
 template<>

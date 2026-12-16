@@ -19,8 +19,8 @@
 
 #include "static_switch.h"
 #include "flash.h"
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-#include "flash_fwd_hd128_dispatch.h"
+#ifdef USE_PPU
+#include "flash_fwd_dispatch.h"
 #endif
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
@@ -130,6 +130,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , bool UseDecoupled = false
           , bool TeamPingPong = false
           , bool PreparedDecode = false
+          , bool WideQ = false
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
           , bool D256Team = false
           , bool D256Packed = false
@@ -189,7 +190,9 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
         } else
 #endif
-        if constexpr (QsaConfig::M) {
+        if constexpr (WideQ) {
+            return std::tuple<int, int, int, int, bool>{128, 96, 4, 1, false};
+        } else if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
         } else if constexpr (Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
@@ -226,6 +229,21 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr int kNWarps = std::get<2>(kBlockMN_kNWarps_Stages_RS);
     static constexpr int kStages = Arch >= 90 ? 2 : std::get<3>(kBlockMN_kNWarps_Stages_RS);
     static constexpr bool Q_in_regs = Arch >= 90 ? false : std::get<4>(kBlockMN_kNWarps_Stages_RS);
+#ifdef USE_PPU
+    // The two-warp SM89 tile is the unpacked, non-causal HD64 path.
+    if constexpr (Arch == 89 && kHeadDim == 64 && kHeadDimV == 64 && kNWarps == 2
+                  && !Has_softcap && sizeof(Element) == 2) {
+        if (should_use_hd64_wide_q(params)) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, PreparedDecode, true>(params, stream);
+        }
+    }
+#endif
 
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using TileShape_MNK_PV = cute::Shape<Int<kBlockM>, Int<kHeadDimV>, Int<kBlockN>>;
@@ -755,7 +773,8 @@ bool launch_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     auto launch = [&](auto varlen, auto packed, auto late_qk_release, auto causal, auto head_pairs) {
         return run_flash_fwd<89, 256, 256, 1, Element, Element,
             decltype(causal)::value, false, false, decltype(varlen)::value, false, false, 1, false, false,
-            false, false, false, false, false, false, false, flash::QsaConfig, false /*UseDecoupled*/, false /*TeamPingPong*/, false /*PreparedDecode*/, true /*D256Team*/,
+            false, false, false, false, false, false, false, flash::QsaConfig, false /*UseDecoupled*/, false /*TeamPingPong*/, false /*PreparedDecode*/,
+            false /*WideQ*/, true /*D256Team*/,
             decltype(packed)::value, decltype(late_qk_release)::value, decltype(head_pairs)::value>(p, stream);
     };
     constexpr int kMinSeqLenForLateQkRelease = 8192;

@@ -18,7 +18,12 @@ namespace flash {
 
 using namespace cute;
 
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false, bool LocalStats = false, bool FullTile = false>
+#else
+template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false>
+#endif
 class FlashAttnBwdPreprocess {
 
 public:
@@ -141,12 +146,24 @@ public:
 
     CUTLASS_DEVICE
     void
+#ifdef FLASHATTENTION_D256_BWD
     operator()(Params const& params, char*) { prepare(params, blockIdx.x, blockIdx.y, blockIdx.z); }
 
     CUTLASS_DEVICE void prepare(Params const& params, int m_block, int bidh, int bidb) {
         static constexpr int kBlockM = get<0>(TileShape_MK{});
 
         int const thread_idx = threadIdx.x;
+#else
+    operator()(Params const& params, [[maybe_unused]] char* smem_buf) {
+
+        static constexpr int kBlockM = get<0>(TileShape_MK{});
+
+        int const thread_idx = threadIdx.x;
+        int const m_block = blockIdx.x;
+        int const bidh = blockIdx.y;
+        int const bidb = blockIdx.z;
+        constexpr bool LocalStats = false, FullTile = false;
+#endif
 
         flash::SeqlenInfo<Varlen, kBlockM> seqlen_info(bidb, size<0>(params.shape_O), params.cu_seqlens, params.seqused);
         bool const is_varlen = Varlen && params.cu_seqlens;
@@ -162,7 +179,7 @@ public:
         Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE), shape_LSE, params.stride_LSE)(_, bidh, !is_varlen ? bidb : 0);
         Tensor gLSE = local_tile(cute::domain_offset(make_coord(seqlen_info.offset), mLSE), Shape<Int<kBlockM>>{}, make_coord(m_block));
         static_assert(kBlockM <= MaxThreadsPerBlock);
-        float lse = thread_idx < kBlockM && (FullTile || thread_idx < seqlen_o - m_block * kBlockM)
+        float lse = (FullTile || thread_idx < seqlen_o - m_block * kBlockM) && thread_idx < kBlockM
             ? gLSE(thread_idx) : INFINITY;
 
         GmemTiledCopy gmem_tiled_copy_O;
@@ -253,8 +270,6 @@ public:
 };
 
 #ifdef FLASHATTENTION_D256_BWD
-namespace d256_bwd {
-
 template <class Prepare, bool HeadFirst>
 struct FlashAttnBwdPreprocessKvGroup {
     static constexpr int MaxThreadsPerBlock = Prepare::MaxThreadsPerBlock;

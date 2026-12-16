@@ -103,7 +103,7 @@ jobs:
                 inputs.source_mode == 'flash-attention' &&
                 contains(fromJSON(inputs.matrix || '["ZW-810E","ZW-M890P"]'), 'ZW-M890P') &&
                 contains(fromJSON(inputs.variants || '["fa3"]'), 'fa3') &&
-                '[{"runner":"ZW-M890P","variant":"fa3-d256-fwd"}]' || '[]') }}
+                '[{"runner":"ZW-M890P","variant":"fa3-d256-fwd"},{"runner":"ZW-M890P","variant":"fa3-d256-bwd"}]' || '[]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -212,8 +212,16 @@ jobs:
             else
               BUILD_DIR="/workspace/source"
             fi
-            if [[ "$VARIANT" == "fa3-d256-fwd" ]]; then
+            if [[ "$VARIANT" == fa3-d256-* ]]; then
               export FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD="TRUE"
+            fi
+            if [[ "$VARIANT" == "fa3-d256-bwd" ]]; then
+              export FLASH_ATTENTION_ENABLE_D256_TRAINING_BWD="TRUE"
+              generated=$(mktemp -d)
+              python3 "$BUILD_DIR/generate_kernels.py" -o "$generated"
+              for src in "$BUILD_DIR"/instantiations/flash_bwd_hdim256_*sm80.cu; do
+                cmp "$src" "$generated/$(basename "$src")"
+              done
             fi
             LOG_FILE="$BUILD_DIR/build_${VARIANT}.log"
             ERROR_LOG="$BUILD_DIR/error_${VARIANT}.log"
@@ -262,6 +270,9 @@ jobs:
             else
               pip show -f flash-attn || true
             fi
+            if [[ "$VARIANT" == "fa3-d256-bwd" ]]; then
+              python3 -c 'import torch, flash_attn_3._C; assert hasattr(torch.ops.flash_attn_3, "_bwd_autograd")'
+            fi
             echo "START TO INSTALL TEST DEPS"
             pip install numpy==1.26.4 junit-xml einops
             pip install --upgrade pytest
@@ -274,14 +285,18 @@ jobs:
             python .github/workflows/scripts/pr-run-fa-ut.py \
               --caselist "$CASELIST" --suite "$VARIANT" --output "$RESULT_FILE"
             TEST_EXIT_CODE=$?
-            if [[ "$VARIANT" == "fa3-d256-fwd" && "$TEST_EXIT_CODE" -eq 0 ]]; then
-              python3 - "$RESULT_FILE" <<'PY' || TEST_EXIT_CODE=$?
+            if [[ "$VARIANT" == fa3-d256-* && "$TEST_EXIT_CODE" -eq 0 ]]; then
+              python3 - "$RESULT_FILE" "$CASELIST" "$VARIANT" <<'PY' || TEST_EXIT_CODE=$?
+            import json
             import sys
             import xml.etree.ElementTree as ET
 
             cases = list(ET.parse(sys.argv[1]).iter("testcase"))
-            if not cases or any(case.find("skipped") is not None for case in cases):
-                sys.exit("The HD256 forward opt-in suite must run without skips.")
+            with open(sys.argv[2]) as f:
+                expected = {node.split("::")[-1] for node in json.load(f)[sys.argv[3]]}
+            ran = {case.get("name", "").split("[")[0] for case in cases}
+            if not cases or expected - ran or any(case.find("skipped") is not None for case in cases):
+                sys.exit(f"HD256 opt-in tests skipped or missing: {sorted(expected - ran)}")
             PY
             fi
             # Record the runtime environment alongside the JUnit report.

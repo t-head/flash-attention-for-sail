@@ -1164,6 +1164,40 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+@pytest.mark.skipif(DISABLE_HDIM64, reason="requires HD64")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("sq,kv_heads", [(4096, 16), (4095, 4), (1153, 16)])
+def test_flash_attn_hd64_strided_kv(sq, kv_heads, dtype):
+    torch.manual_seed(42)
+    heads, d, sk = 16, 64, 8192
+    # Exercise a large row stride without a quadratic reference tensor.
+    q = torch.randn(3, sq, heads, d, device="cuda", dtype=dtype)
+    k, v = (
+        torch.empty(3, sk, 512, d, device="cuda", dtype=dtype)
+        .narrow(2, 0, kv_heads)
+        .normal_()
+        for _ in range(2)
+    )
+    rows = [0, 63, 64, 127, 128, sq - 1]
+    head_ids = torch.arange(heads, device=q.device) // (heads // kv_heads)
+    scores = torch.einsum(
+        "bqhd,bkhd->bhqk", q[:, rows].float(), k[:, :, head_ids].float()
+    ) / math.sqrt(d)
+    ref = torch.einsum(
+        "bhqk,bkhd->bqhd", scores.softmax(dim=-1), v[:, :, head_ids].float()
+    )
+    for key, value in [(k, v), (k.contiguous(), v.contiguous())]:
+        out, lse, *_ = flash_attn_func(q, key, value, return_attn_probs=True)
+        torch.testing.assert_close(
+            out[:, rows].float(), ref, rtol=1e-2, atol=5e-4
+        )
+        torch.testing.assert_close(
+            lse[:, :, rows], scores.logsumexp(dim=-1), rtol=1e-5, atol=2e-4
+        )
+
+
 @pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
@@ -1537,6 +1571,54 @@ requires_sm89_d256_varlen_backward = pytest.mark.skipif(
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
     reason="requires the opt-in PPU SM89 D256 backward path",
 )
+
+
+@requires_sm89_d256_varlen_backward
+def test_d256_private_bwd_requires_gradients():
+    qkv = tuple(torch.randn(1, 128, h, 256, device="cuda", dtype=torch.bfloat16) for h in (2, 1, 1))
+    out, lse = flash_attn_func(*qkv, return_attn_probs=True)
+    dout = torch.randn_like(out)
+    for missing in range(3):
+        buffers = [torch.empty_like(x) for x in qkv]
+        buffers[missing] = None
+        with pytest.raises((TypeError, RuntimeError), match="Tensor|requires dq"):
+            torch.ops.flash_attn_3._bwd_autograd(
+                dout, *qkv, out, lse, *buffers, None, None, None, None, None, None,
+                None, False, -1, -1, 0.0, True, 0,
+            )
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("lengths,capacity", [
+    ((127, 129), 8192),
+    ((127, 129), 65536),
+    ((0, 127, 0, 129), 8192),
+    ((4096, 8193), 8193),
+])
+def test_d256_bidirectional_packed_workspace(lengths, capacity):
+    torch.manual_seed(0)
+    cu = torch.tensor(list(itertools.accumulate(lengths, initial=0)), device="cuda", dtype=torch.int32)
+    qkv = tuple(torch.randn(sum(lengths), h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+                for h in (16, 2, 2))
+    dout = torch.randn_like(qkv[0])
+
+    def step(cu_k):
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        out, lse = flash_attn_varlen_func(
+            *qkv, cu, cu_k, capacity, capacity, causal=False, deterministic=True,
+            num_splits=1, return_attn_probs=True,
+        )
+        result = (out.detach(), lse, *torch.autograd.grad(out, qkv, dout))
+        return result, torch.cuda.max_memory_allocated() - start
+
+    # Equal values in distinct buffers select the generic backward path.
+    reference, baseline = step(cu.clone())
+    actual, peak = step(cu)
+    assert peak <= baseline + 8 * 1024**2  # Allow allocator rounding.
+    _assert_d256_bitwise(actual, step(cu)[0])
+    for name, got, ref in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
+        _assert_d256_close(got, ref, name)
 
 
 @requires_sm89_d256_varlen_backward
@@ -1917,8 +1999,16 @@ def test_d256_fixed_sliding_window_ordered_stripes(seqlen, heads, kv_heads, wind
     reference = torch.ops.flash_attn_3.bwd(
         dout.clone(), *qkv, actual[0], actual[1], window_size_left=window[0],
         window_size_right=window[1], deterministic=True,
-    )[:3]
-    _assert_d256_bitwise(actual, (*actual[:2], *reference))
+    )
+    assert len(reference) == 8
+    if heads != kv_heads:
+        for acc, grad in zip(reference[6:], reference[1:3]):
+            assert acc.dtype == torch.float32
+            assert acc.shape == (1, kv_heads, ((seqlen + 127) // 128) * 128 * 256)
+            if seqlen % 128 == 0:
+                # The accumulator uses a permuted layout. Its norm must include the final head.
+                torch.testing.assert_close(acc.norm(), grad.float().norm(), rtol=0.005, atol=1e-5)
+    _assert_d256_bitwise(actual, (*actual[:2], *reference[:3]))
     _assert_d256_bitwise(actual, step())
 
     ref_qkv = tuple(t.detach().to(device="cpu", dtype=torch.float32).requires_grad_() for t in qkv)

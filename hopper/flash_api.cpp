@@ -21,7 +21,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
-#include "flash_fwd_hd128_dispatch.h"
+#include "flash_fwd_dispatch.h"
 #include "decode_scratch.h"
 #endif
 #include "static_switch.h"
@@ -658,7 +658,10 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
          (!params.is_varlen_q && params.b * params.h * ((params.seqlen_q + 127) / 128) / params.num_sm >= 8 && ((params.d_rounded <= 128 && params.seqlen_q > (params.is_causal ? 704 : 64)) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && params.seqlen_q > 704)))) /*kBlockM128*/,
         params.use_kblockm_16, params.use_kblockn_16, false /*PagedKVAiu*/, params.is_qsa);
-    int const kBlockM_wo_PackGQA = std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
+    // Match the unpacked tile selected by the forward launch.
+    int const kBlockM_wo_PackGQA =
+        std::get<2>(kBlockMN_kernel_args_sm8x_wo_PackGQA) == 2 && should_use_hd64_wide_q(params)
+        ? 128 : std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
     auto kBlockMN_kernel_args_sm8x_w_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
         params.page_table, varlen, false /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/,
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
@@ -2200,6 +2203,10 @@ void run_mha_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 using MhaBwdResult = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
                                 at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
 
+// Only the public operator can return a gradient allocated by the callee.
+template <bool Autograd>
+using BwdGrad = std::conditional_t<Autograd, at::Tensor, std::optional<at::Tensor>>;
+
 template <bool Autograd>
 std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     at::Tensor dout,  // (b, s_q, h, dv) or (total_q, h, dv) if there is cu_seqlens_q
@@ -2208,9 +2215,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     at::Tensor v,     // (b, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k
     at::Tensor out,   // (b, s_q, h, dv) or (total_q, h, dv) if there is cu_seqlens_q
     at::Tensor softmax_lse,    // (b, h, s_q) or (h, total_q) if there is cu_seqlens_q
-    std::optional<at::Tensor> dq_,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
-    std::optional<at::Tensor> dk_,   // (b, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k
-    std::optional<at::Tensor> dv_,   // (b, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k
+    BwdGrad<Autograd> dq_,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
+    BwdGrad<Autograd> dk_,   // (b, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k
+    BwdGrad<Autograd> dv_,   // (b, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k
     std::optional<at::Tensor> cu_seqlens_q_,   // b+1
     std::optional<at::Tensor> cu_seqlens_k_,   // b+1
     std::optional<at::Tensor> seqused_q_, // b. If given, only this many elements of each batch element's queries and outputs are used.
@@ -2402,9 +2409,16 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         CHECK_SHAPE(seqused_k, batch_size);
     }
 
-    at::Tensor dq, dk, dv;
-    if (dq_.has_value()) {
-        dq = dq_.value();
+    auto gradient = [](BwdGrad<Autograd> const& buffer) {
+        if constexpr (Autograd) {
+            TORCH_CHECK(buffer.defined(), "_bwd_autograd requires dq, dk and dv");
+            return buffer;
+        } else {
+            return buffer.value_or(at::Tensor{});
+        }
+    };
+    at::Tensor dq = gradient(dq_), dk = gradient(dk_), dv = gradient(dv_);
+    if (dq.defined()) {
         TORCH_CHECK(dq.dtype() == q_type, "dq must have the same dtype as q");
         CHECK_DEVICE(dq);
         TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
@@ -2416,8 +2430,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     } else {
         dq = torch::empty_like(q);
     }
-    if (dk_.has_value()) {
-        dk = dk_.value();
+    if (dk.defined()) {
         TORCH_CHECK(dk.dtype() == q_type, "dk must have the same dtype as q");
         CHECK_DEVICE(dk);
         TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
@@ -2429,8 +2442,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     } else {
         dk = torch::empty_like(k);
     }
-    if (dv_.has_value()) {
-        dv = dv_.value();
+    if (dv.defined()) {
         TORCH_CHECK(dv.dtype() == q_type, "dv must have the same dtype as q");
         CHECK_DEVICE(dv);
         TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
@@ -2470,7 +2482,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
             : sm_margin == 0);
     bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0)
         && (!deterministic || int64_t(batch_size) * num_heads * (seqlen_k_rounded / kBlockN) <= INT_MAX);
+    // Check the two-stage tile budget before choosing its workspace layout.
     bool const d256_training_shape = Autograd && arch == 89 && q_type == torch::kBFloat16
+        && std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024
         && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
         && (d256_single_sequence || d256_batch)
@@ -2585,7 +2599,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
-    bool const fused_local_kv = arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+    // The fused epilogue retains only intermediate KV sums. Public bwd
+    // exposes the completed FP32 accumulators, so it needs the normal epilogue.
+    bool const fused_local_kv = Autograd && arch == 89 && q_type == torch::kBFloat16 && !is_varlen
         && deterministic && softcap == 0.0 && batch_size == 1
         && (num_heads == 2 * num_heads_k || num_heads == 4 * num_heads_k)
         && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
@@ -2729,6 +2745,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     }
 #endif
     at::Tensor dk_semaphore, dv_semaphore;
+    params.d256_fused_local_kv = fused_local_kv;
     if (joined_kv) {
         if (!raw_local_dq) { params.dk_semaphore = reinterpret_cast<int*>(joined_kv + 2 * kv_plane_bytes); }
     } else if (num_heads_k != num_heads && params.deterministic && !phased_d256) {
@@ -2770,7 +2787,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 int const lse_rows = is_varlen_q ? total_q : seqlen_q;
                 // Limit dQ scratch when dense or when padding copies also occupy memory.
                 bool const chunked = !phased_packed_d256 && (!is_varlen_q || !d256_aligned_inputs);
-                int const q_limit = phased_packed_d256 && !full_packed_phase ? std::min(total_q, seqlen_q) : seqlen_q;
+                // A graph may declare a much larger maximum than the entire THD
+                // buffer. Bound scratch without synchronizing on device offsets.
+                int const q_limit = phased_packed_d256 ? std::min(total_q, seqlen_q) : seqlen_q;
                 int chunk_rows = chunked ? round_multiple((seqlen_q + 3) / 4, kBlockN) : seqlen_q;
                 TORCH_INTERNAL_ASSERT(!chunked || chunk_rows >= partitions * kBlockN);
                 int64_t const q_elements = int64_t(chunked ? chunk_rows : dq_rows) * head_size_rounded;
@@ -3455,7 +3474,7 @@ TORCH_LIBRARY(flash_attn_3, m) {
     // The autograd wrapper supplies gradient buffers and consumes only softmax_d.
     m.def("_bwd_autograd("
         "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
-        "Tensor(dq!)? dq, Tensor(dk!)? dk, Tensor(dv!)? dv,"
+        "Tensor(dq!) dq, Tensor(dk!) dk, Tensor(dv!) dv,"
         "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? seqused_q, Tensor? seqused_k,"
         "int? max_seqlen_q, int? max_seqlen_k, float? softmax_scale, bool is_causal,"
         "int window_size_left, int window_size_right, float softcap, bool deterministic,"

@@ -606,9 +606,10 @@ public:
     static Params
     to_underlying_arguments(TileSchedulerArguments const& args) {
         // Since it's the bwd pass, seqlen_k get passed to args.seqlen and seqlen_q is passed to args.seqlen_k
-        int const size_one_qdo_head = args.seqlen_k * (args.headdim + args.headdim_v) * args.element_size;
-        int const size_one_dqaccum_head = args.seqlen_k * args.headdim * sizeof(float);
-        int const size_one_head = size_one_qdo_head + size_one_dqaccum_head;
+        // At HD256 a single Q head reaches 2 GiB of traffic at 2^20 rows.
+        int64_t const size_one_qdo_head = int64_t(args.seqlen_k) * (args.headdim + args.headdim_v) * args.element_size;
+        int64_t const size_one_dqaccum_head = int64_t(args.seqlen_k) * args.headdim * sizeof(float);
+        int64_t const size_one_head = size_one_qdo_head + size_one_dqaccum_head;
         int const size_l2 = 40 * 1024 * 1024;  // 40 MB for Q, dO, and dQaccum
         // Swizzle is the size of each "section". Round swizzle to a power of 2
         // Need to be careful about the case where only one head will fit
