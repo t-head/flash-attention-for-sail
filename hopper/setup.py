@@ -188,6 +188,8 @@ if not SKIP_CUDA_BUILD:
         + (sources_fwd_sm80 if not DISABLE_SM8x else [])
         + (sources_bwd_sm80 if not DISABLE_SM8x else [])
     )
+    if not DISABLE_SM8x and DISABLE_SM90 and not DISABLE_LOCAL and not FA3_HLLM_BUILD:
+        sources += ["flash_fwd_d512_swa.cu"]
     if not DISABLE_SPLIT:
         sources += ["flash_fwd_combine.cu"]
     sources += ["flash_prepare_scheduler.cu"]
@@ -230,14 +232,18 @@ if not SKIP_CUDA_BUILD:
     ]
 
     cc_flag = []
-    cc_flag.append("-arch=ppu_10")
-    cc_flag.append("-arch=ppu_15")
+    for ppu_arch in os.environ.get("FLASH_ATTN_PPU_ARCHS", "ppu_10;ppu_15").split(";"):
+        if ppu_arch not in ("ppu_10", "ppu_15", "sm_80", "sm_89"):
+            raise ValueError(f"Unsupported PPU architecture: {ppu_arch}")
+        cc_flag.append(f"-arch={ppu_arch}")
 
     ext_modules.append(
         CUDAExtension(
             name=f"{PACKAGE_NAME}._C",
             sources=sources,
             include_dirs=include_dirs,
+            libraries=["hggcrt1"] if USE_PPU else [],
+            library_dirs=[str(Path(os.environ["PPU_SDK"]) / "lib")] if USE_PPU else [],
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
                 "cxx": ["-O3", "-std=c++17", "-DPy_LIMITED_API=0x03090000"] + feature_args,
