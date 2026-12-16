@@ -297,7 +297,6 @@ struct D256PackedBwdPlan {
         int batch, head, begin_n, end_n, part, dq_tile_offset;
     };
 
-    int first_m, end_m;
     int cta_jobs[MaxCtas + 1];
     Group groups[MaxGroups];
     Job jobs[MaxCtas + MaxGroups];
@@ -313,6 +312,7 @@ struct D256OrderedBwdWorkspace {
     bool final_kv = true;
     D256PackedBwdPlan const* pack_plan = nullptr;
     int pack_ctas = 0;
+    int first_m = 0, end_m = 0;  // Zero end_m selects the unstriped kernel.
 };
 int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
 void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int, int, int, bool, int, int, int, hggcStream_t);

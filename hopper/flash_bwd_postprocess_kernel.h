@@ -168,6 +168,7 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
         D256PackedBwdPlan const* pack_plan = nullptr;
         int causal_offset = 0;
+        int first_m = 0;
         struct NoLocalDq {};
         [[no_unique_address]] std::conditional_t<FoldLocalDq, D256LocalDqWorkspace, NoLocalDq> local_dq{};
 #endif
@@ -208,18 +209,15 @@ public:
         Tensor sdQt = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQt{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
+        int m_block = blockIdx.x;
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (ParallelDq) { m_block += params.first_m; }
+#endif
         int const bidh = blockIdx.y;
 
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
         bool const is_varlen = params.cu_seqlens;
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
-#ifdef FLASHATTENTION_D256_BWD
-        if constexpr (ParallelDq && CausalDq) {
-            if (m_block < __ld_smem(&params.pack_plan->first_m)
-                || m_block >= __ld_smem(&params.pack_plan->end_m)) { return; }
-        }
-#endif
 
         R2STiledCopydQaccum s2r_tiled_copy_dQaccum;
         auto s2r_thr_copy_dQaccum = s2r_tiled_copy_dQaccum.get_thread_slice(thread_idx);

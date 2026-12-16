@@ -2884,8 +2884,10 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                             int const first = q_start == 0 ? 0 : 1;
                             dk_parts.slice(0, first).zero_();
                             dv_parts.slice(0, first).zero_();
+                            workspace.first_m = q_start / kBlockM;
+                            workspace.end_m = (q_end + kBlockM - 1) / kBlockM;
                             prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, batch_size, query_heads,
-                                pack_ctas, true, q_start / kBlockM, (q_end + kBlockM - 1) / kBlockM, workspace_tiles, stream);
+                                pack_ctas, true, workspace.first_m, workspace.end_m, workspace_tiles, stream);
                         }
                         if (chunked) {
                             // Bottom-right causal alignment pairs [q_start, q_end)

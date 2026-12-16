@@ -145,8 +145,6 @@ int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int h
 static __global__ void prepare_d256_packed_bwd_plan(
         D256PackedBwdPlan* plan, int const* cu_seqlens, int batches, int heads, int ctas, bool causal,
         int first_m, int end_m, int spare_tiles) {
-    plan->first_m = first_m;
-    plan->end_m = end_m;
     int m_tiles[8], n_tiles[8];
     int64_t total = 0;
     int begin = __ld_smem(cu_seqlens);
@@ -233,15 +231,17 @@ void prepare_d256_thd_chunks(int* chunks, int const* cu_seqlens, int count, int 
 void run_d256_ordered_bwd(Flash_bwd_params& params, D256OrderedBwdWorkspace const& workspace,
                          hggcStream_t stream) {
     if (workspace.pack_plan) {
-        auto launch_packed = [&](auto causal) {
+        auto launch_packed = [&](auto causal, auto striped) {
             run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
                           decltype(causal)::value, false, false, true, true, true,
                           1, 2, false, false, false, 4, 4, 2, 2, false, true,
                           false /*D256Batched*/, false /*CompactPack*/, false /*PackedD256*/,
-                          true /*ParallelD256*/>(params, stream, &workspace);
+                          true /*ParallelD256*/, 0, false, decltype(striped)::value>(params, stream, &workspace);
         };
-        if (params.is_causal) { launch_packed(std::true_type{}); }
-        else { launch_packed(std::false_type{}); }
+        // Keep stripe bounds out of the full-range K tile loop.
+        if (workspace.end_m > 0) { launch_packed(std::true_type{}, std::true_type{}); }
+        else if (params.is_causal) { launch_packed(std::true_type{}, std::false_type{}); }
+        else { launch_packed(std::false_type{}, std::false_type{}); }
         return;
     }
     run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
