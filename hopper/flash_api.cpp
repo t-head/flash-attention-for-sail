@@ -2461,7 +2461,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
             : sm_margin == 0);
     bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0)
         && (!deterministic || int64_t(batch_size) * num_heads * (seqlen_k_rounded / kBlockN) <= INT_MAX);
+    // Check the two-stage tile budget before choosing its workspace layout.
     bool const d256_training_shape = Autograd && arch == 89 && q_type == torch::kBFloat16
+        && std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024
         && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
         && (d256_single_sequence || d256_batch)
