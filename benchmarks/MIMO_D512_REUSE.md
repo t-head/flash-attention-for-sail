@@ -8,7 +8,7 @@ A 32-key block spans at most two pages for the supported 64/128-token page sizes
 
 AIU loads the contiguous prefix. For the remaining keys, **eight copy threads cooperate per key**. Each thread reuses its source/shared-memory address calculation across eight 16-byte copies along the D512 head dimension. Eight threads × eight copies × 16 bytes = 1024 bytes, covering one 512-element BF16 key or value vector. The existing shared-memory XOR swizzle and invalid-key zero fill are retained.
 
-The translated page IDs are shared by K and V, including the initial K/V loads and each subsequent paired prefetch. No temporary global buffer, additional kernel, dedicated producer warpgroup, or deeper staging buffer is introduced. The kernel still has 256 threads, 112 KiB dynamic shared memory, and one CTA per query position covering all 64 Q heads. QK/PV MMA instructions, key traversal, online-softmax updates, BF16 rounding and output layout are unchanged. There is no split-KV.
+The translated page IDs are shared by K and V, including the initial K/V loads and each subsequent paired prefetch. No temporary global buffer, additional kernel, dedicated producer warpgroup, or deeper staging buffer is introduced. The kernel still has 256 threads, 112 KiB dynamic shared memory, and one CTA per query position covering all 64 Q heads. QK/PV MMA instructions, key traversal, online-softmax updates, BF16 rounding and output layout are unchanged. These loader measurements use one KV partition. See [split-KV decode](MIMO_D512_SPLIT_KV.md) for the multi-partition results.
 
 Packed prefill and longer paged queries retain their existing AIU/gather paths. The final implementation is an ordinary compiled loader, with no environment-based experimental selection.
 

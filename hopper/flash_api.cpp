@@ -1254,8 +1254,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                     && num_heads == 64 && num_heads_k == 1 && !is_qsa,
                     "D512 SWA requires PPU890, BF16, D512/V512, and 64 Q heads per KV head");
         TORCH_CHECK((window_size_left == 511 || window_size_left == 512) && (is_causal || window_size_right == 0)
-                    && attention_chunk == 0 && softcap == 0.0 && num_splits <= 1,
-                    "D512 SWA requires a left window of 511 or 512, right window of 0, and a single KV split");
+                    && attention_chunk == 0 && softcap == 0.0,
+                    "D512 SWA requires a left window of 511 or 512 and right window of 0");
+        TORCH_CHECK(num_splits <= 1 || (paged_KV && seqlen_q <= kD512DirectPagedMaxQueries
+                    && d512_valid_split_count(num_splits)),
+                    "D512 split-KV requires paged decode with at most four query positions and 2, 4 or 8 splits");
         TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value() && !q_v_.has_value()
                     && !rotary_cos_.has_value() && !rotary_sin_.has_value()
                     && !leftpad_k_.has_value() && !kv_batch_idx_.has_value(),
@@ -1597,7 +1600,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     params.num_splits_dynamic_ptr = !use_dynamic_split ? nullptr : reinterpret_cast<int*>(1);
 
     params.pagedkv_tma = get_pagedkv_tma(params);
-    params.num_splits = d512_swa ? 1 : (num_splits <= 0 ? get_num_splits(params) : num_splits);
+    params.num_splits = num_splits > 0 ? num_splits : (d512_swa ? 1 : get_num_splits(params));
 
 #ifdef USE_PPU
     params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
@@ -2081,7 +2084,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(params.softcap == 0.0, "This flash attention build does not support tanh softcapping.");
     #endif
     #ifdef FLASHATTENTION_DISABLE_SPLIT
-    TORCH_CHECK(params.num_splits == 1, "This flash attention build does not support splits.");
+    TORCH_CHECK(d512_swa || params.num_splits == 1, "This flash attention build does not support splits.");
     #endif
     #ifdef FLASHATTENTION_DISABLE_PACKGQA
     TORCH_CHECK(!params.pack_gqa || params.arch < 90 || (params.page_table && !params.pagedkv_tma) || params.num_splits > 1, "This flash attention build does not support pack_gqa.");
@@ -2127,8 +2130,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             at::Tensor kv_workspace;
             // Short decode and Verify4 queries read paged K/V in the attention
             // kernel. Longer queries amortize gathering the suffix across rows.
-            constexpr int kDirectPagedMaxQueries = 4;
-            if (params.page_table && params.seqlen_q > kDirectPagedMaxQueries) {
+            if (params.page_table && params.seqlen_q > kD512DirectPagedMaxQueries) {
                 auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
                 kv_workspace = at::empty({2, tokens, 512}, q.options());
             }
@@ -2143,7 +2145,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
             { run_mha_fwd(params, stream); }
         }
-        if (params.num_splits > 1) {
+        if (params.num_splits > 1 && !d512_swa) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
                 params.is_bf16 = true;

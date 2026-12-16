@@ -1,7 +1,7 @@
 # MiMo D512 sliding-window attention on M890P
 
 The implementation uses the existing FA3 Python API for BF16, 64 Q heads,
-one KV head, D512/V512, left window511/512, and page sizes64/128.
+one KV head, D512/V512, left window 511 or 512, and page sizes 64 or 128.
 
 | Input | KV access |
 | --- | --- |
@@ -16,6 +16,34 @@ addresses. Page IDs are shared between K and V. Invalid keys are zero-filled,
 and unused page-table entries are not read. The loader preserves the attention
 math, traversal, rounding and synchronization of baseline `6475ff7`.
 
+## Split-KV for short paged decode
+
+Pass `num_splits=2`, `4`, or `8` to `flash_attn_with_kvcache` when the
+maximum query length per request is 1–4. Both `0` (default) and `1` use
+one partition. Packed K/V and longer queries require a single partition.
+
+```python
+out = flash_attn_with_kvcache(
+    q, k_cache, v_cache, cache_seqlens=lengths, page_table=page_table,
+    causal=True, window_size=(512, 0), s_aux=sink, num_splits=4,
+)
+```
+
+The kernel partitions each query's visible keys at 32-key boundaries.
+For a 513-key window and four partitions, the counts are 128, 128, 128
+and 129. Each CTA reads one partition from the paged cache and computes
+all 64 heads. It writes normalized FP32 output and log-sum-exp (LSE)
+for that partition. `d512_swa_merge` combines them in FP32, accounts for
+the optional sink once, and writes the final BF16 output and FP32 LSE.
+Empty partitions contribute zero. A query with no visible keys has
+zero output and LSE of negative infinity.
+
+Partial buffers cost `num_splits × total_queries × 64 × (512 + 1) × 4`
+bytes. Splitting changes the online softmax reduction order and can
+change BF16 rounding. Keep one partition for bitwise reproducibility
+with unsplit decode. The best count depends on the number of queries
+and visible keys. See the [split-KV measurements](../benchmarks/MIMO_D512_SPLIT_KV.md).
+
 ## Build and verify
 
 Use an isolated PPU Torch environment and initialize the recorded Actlize
@@ -29,8 +57,8 @@ python -m pytest -q hopper/test_mimo_d512_swa.py hopper/test_flash_attn.py::test
 ```
 
 Restart workers and recapture CUDA Graphs when changing the compiled extension.
-Short direct decode contains `d512_swa_fwd`; longer paged queries also contain
-`gather_active_suffix`.
+Short direct decode launches `d512_swa_fwd` and, when split, `d512_swa_merge`.
+Longer paged queries also launch `gather_active_suffix`.
 
 For B32 × Q4, KV16384/page64, native attention timing is **100.75 µs / 20.58% MFU**
 using 415 TF/s, versus 154.84 µs for the original hybrid. See the

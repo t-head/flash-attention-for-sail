@@ -6,6 +6,10 @@
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_LOCAL) \
     && !defined(FA3_HLLM_BUILD)
 #define FLASHATTENTION_PPU_D512_SWA
+constexpr int kD512DirectPagedMaxQueries = 4;
+constexpr bool d512_valid_split_count(int count) {
+    return count == 2 || count == 4 || count == 8;
+}
 // Reserve up to a 512-token prefix plus enough padding to align every request
 // start to the 16-row gather grid, including empty requests.
 constexpr int kD512GatherRows = 16;
