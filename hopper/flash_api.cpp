@@ -333,11 +333,14 @@ void set_params_dgrad(Flash_bwd_params &params,
     params.dk_head_stride = dk.stride(-2);
     params.dv_head_stride = dv.stride(-2);
 
-    // Q and K/V can have different layouts in the same call.
-    params.do_batch_stride = cu_seqlens_q_d == nullptr ? dout.stride(0) : 0;
-    params.dq_batch_stride = cu_seqlens_q_d == nullptr ? dq.stride(0) : 0;
-    params.dk_batch_stride = cu_seqlens_k_d == nullptr ? dk.stride(0) : 0;
-    params.dv_batch_stride = cu_seqlens_k_d == nullptr ? dv.stride(0) : 0;
+    if (cu_seqlens_q_d == nullptr) {
+        params.do_batch_stride = dout.stride(0);
+        params.dq_batch_stride = dq.stride(0);
+    }
+    if (cu_seqlens_k_d == nullptr) {
+        params.dk_batch_stride = dk.stride(0);
+        params.dv_batch_stride = dv.stride(0);
+    }
 
     params.dq_accum_ptr = dq_accum_d;
     params.dk_accum_ptr = dk_accum_d;
@@ -2206,13 +2209,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         TORCH_CHECK(false, "This flash attention build does not support backward.");
     #endif
 
-#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
-    std::optional<at::cuda::CUDAGuard> device_guard;
-    if constexpr (Autograd) {
-        CHECK_DEVICE(q);
-        device_guard.emplace(q.device());
-    }
-#endif
+    CHECK_DEVICE(q);
+    // Select Q's device before reading its properties and launching the kernel.
+    at::cuda::CUDAGuard device_guard{q.device()};
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
@@ -2225,7 +2224,6 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     TORCH_CHECK(out.dtype() == q_type, "query and out must have the same dtype");
     TORCH_CHECK(dout.dtype() == q_type, "query and dout must have the same dtype");
 
-    if constexpr (!Autograd) { CHECK_DEVICE(q); }
     CHECK_DEVICE(k); CHECK_DEVICE(v);
     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
 
@@ -2301,7 +2299,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
     //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
-    //      128       64,  96            48, 128
+    //      128       64,  96            64, 128
     //      192       64,  64           128, 128
     //      256       64,  64            64, 128
     // The Arch >= 89 hdim128 / hdim256 tiles (kBlockN == 128) turn on the CVT + swizzled smem load
@@ -2313,9 +2311,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
     bool const hdim64_softcap = softcap > 0.0;
     int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
-        : (head_size_rounded <= 96 ? 64
-           : (head_size_rounded <= 128 ? (use_cvt_tiles ? 48 : 64)
-              : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
+        : (head_size_rounded <= 128 ? 64
+           : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64));
     int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128
            : (head_size_rounded <= 128 ? (use_cvt_tiles ? 128 : 96)
@@ -2425,12 +2422,6 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         dv = torch::empty_like(v);
     }
 
-#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
-    if constexpr (!Autograd) { device_guard.emplace((char)q.get_device()); }
-#else
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
-#endif
-
     auto opts = q.options();
     // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
     // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
@@ -2478,8 +2469,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     constexpr bool unpadded_d256 = false;
 #endif
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = !unpadded_d256 && arch == 89 && use_cvt_tiles
-        && (head_size_rounded == 128 || head_size_rounded == 256);
+    bool const enable_bwd_seqlen_padding = !unpadded_d256 && arch == 89 && use_cvt_tiles && head_size_rounded == 256;
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2532,6 +2522,13 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         }
     }
 #endif
+    // The kernels only write the used prefixes.
+    if (seqused_q_.has_value()) { dq.zero_(); }
+    if (seqused_k_.has_value()) {
+        dk.zero_();
+        dv.zero_();
+    }
+
     // Need softmax_d to have total_q_padded_rounded since we want its address to be aligned by 16/8 bytes for TMA / LDG.64
     at::Tensor softmax_d, softmax_lse_log2;
     if (!is_varlen) {
