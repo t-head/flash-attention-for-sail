@@ -99,38 +99,54 @@ __device__ __forceinline__ int operand_offset(int dim_atom, int key_atom) {
     return dim_atom / 4 * 256 + dim_atom % 4 * 2 + key_atom * 128;
 }
 
-__device__ __forceinline__ void load_paged_tile(
-        uint16_t* dst, uint16_t const* src, int64_t token_stride, int64_t page_stride,
-        int const* table, int page_size, int start, int valid_rows, int warp) {
+struct PagedTile {
+    int first_page;
+    int second_page;
+    int in_page;
+    int prefix;
+    int tail;
+};
+
+__device__ __forceinline__ PagedTile translate_paged_tile(
+        int const* table, int page_size, int start, int valid_rows) {
     static_assert(kTileN <= 64);
     int const shift = page_size == 64 ? 6 : 7;
     int const in_page = start & (page_size - 1);
     int const prefix = min(valid_rows, page_size - in_page);
-    int const first_page = __ldg(table + (start >> shift));
-    auto const* page = src + int64_t(first_page) * page_stride;
+    int const first = __ldg(table + (start >> shift));
+    int const second = valid_rows > prefix ? __ldg(table + (start >> shift) + 1) : 0;
+    return {first, second, in_page, prefix, valid_rows - prefix};
+}
+
+__device__ __forceinline__ void load_paged_tile(
+        uint16_t* dst, uint16_t const* src, int64_t token_stride, int64_t page_stride,
+        int page_size, int warp, PagedTile const& mapped) {
+    static_assert(kThreads == kTileN * 8);
+    auto const* page = src + int64_t(mapped.first_page) * page_stride;
     auto* destination = dst + warp * kTileN * kCubeW;
     uint32_t const address = static_cast<uint32_t>(__cvta_generic_to_shared(destination));
     uint64_t const stride_w = token_stride * 2;
     uint64_t const stride_n = stride_w * page_size;
-    // Each 32-row tile spans at most two pages. AIU copies the first
-    // contiguous run. The tail uses the same swizzle and zero-fills padding.
     asm volatile(
         "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.LLC::128B.padz.swzl.b16 "
         "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
         :: "r"(address), "l"(page), "r"(kDim), "r"(page_size), "r"(1),
-           "r"(kCubeW), "r"(prefix), "r"(1), "l"(stride_w), "l"(stride_n),
-           "r"(warp * kCubeW), "r"(in_page), "r"(0), "r"(0));
-    for (int i = prefix * (kDim / 8) + threadIdx.x; i < kTileN * kDim / 8; i += kThreads) {
-        int const row = i / (kDim / 8);
-        int const col = (i % (kDim / 8)) * 8;
-        bool const valid = row < valid_rows;
-        int const token = start + row;
-        int const mapped = valid ? __ldg(table + (token >> shift)) : 0;
+           "r"(kCubeW), "r"(mapped.prefix), "r"(1), "l"(stride_w), "l"(stride_n),
+           "r"(warp * kCubeW), "r"(mapped.in_page), "r"(0), "r"(0));
+    int const key = threadIdx.x / 8;
+    int const row = mapped.prefix + key;
+    int const lane = threadIdx.x % 8;
+    if (row < kTileN) {
+        bool const valid = key < mapped.tail;
         int64_t const input = valid
-            ? int64_t(mapped) * page_stride + int64_t(token & (page_size - 1)) * token_stride + col : 0;
-        int const output = col / kCubeW * kTileN * kCubeW +
-            ((row * kCubeW + col % kCubeW) ^ ((row & 7) << 3));
-        __ppu_pipeline_memcpy_async_zfill(dst + output, src + input, 16, valid ? 0 : 16, 1);
+            ? int64_t(mapped.second_page) * page_stride + int64_t(key) * token_stride : 0;
+        int const shared_offset = (row * kCubeW + lane * 8) ^ ((row & 7) << 3);
+        #pragma unroll
+        for (int cube = 0; cube < kDim / kCubeW; ++cube) {
+            __ppu_pipeline_memcpy_async_zfill(
+                dst + cube * kTileN * kCubeW + shared_offset,
+                src + input + cube * kCubeW + lane * 8, 16, valid ? 0 : 16, 1);
+        }
     }
     cute::cp_async_fence();
 }
@@ -182,14 +198,21 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     auto* k_smem = shared + kQvElements;
     auto* score_smem = reinterpret_cast<float4*>(shared + kVElements);
     auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(q_start + query) * p.q_token_stride;
+    auto mapped_for_tile = [&](int tile) {
+        if constexpr (DirectPaged) {
+            int const row = left + tile * kTileN;
+            return translate_paged_tile(p.page_table + int64_t(batch) * p.page_table_stride,
+                p.page_size, k_start + row, min(kTileN, right + 1 - row));
+        } else {
+            return PagedTile{};
+        }
+    };
     auto copy_kv = [&](uint16_t* dst, uint16_t const* src, int64_t token_stride,
-                       int tile, int64_t page_stride) {
+                       int tile, int64_t page_stride, PagedTile const& mapped) {
         int const row = left + tile * kTileN;
         int const valid_end = right + 1;
         if constexpr (DirectPaged) {
-            load_paged_tile(dst, src, token_stride, page_stride,
-                p.page_table + int64_t(batch) * p.page_table_stride, p.page_size,
-                k_start + row, min(kTileN, valid_end - row), warp);
+            load_paged_tile(dst, src, token_stride, page_stride, p.page_size, warp, mapped);
         } else {
             src += int64_t(k_start + row) * token_stride;
             load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);
@@ -198,7 +221,8 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
 
     int const last_tile = (right - left) / kTileN;
     load_tile<kHeads>(qv_smem, q_src, kHeads, p.q_head_stride, warp);
-    copy_kv(k_smem, p.k, p.k_token_stride, 0, p.k_page_stride);
+    auto const first = mapped_for_tile(0);
+    copy_kv(k_smem, p.k, p.k_token_stride, 0, p.k_page_stride, first);
     flash::cp_async_wait<0>();
     __syncthreads();
 
@@ -212,7 +236,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         read_matrix<false, true>(q_reg[d], q_base + d / 4 * 512 + d % 4 * 2);
     }
     __syncthreads();
-    copy_kv(qv_smem, p.v, p.v_token_stride, 0, p.v_page_stride);
+    copy_kv(qv_smem, p.v, p.v_token_stride, 0, p.v_page_stride, first);
     flash::cp_async_wait<0>();
     __syncthreads();
 
@@ -261,8 +285,9 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         // V slot is free and the current V slot was filled one tile ahead.
         __syncthreads();
         if (tile < last_tile) {
-            copy_kv(k_smem, p.k, p.k_token_stride, tile + 1, p.k_page_stride);
-            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride);
+            auto const next = mapped_for_tile(tile + 1);
+            copy_kv(k_smem, p.k, p.k_token_stride, tile + 1, p.k_page_stride, next);
+            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride, next);
         }
 
         int const peer = tid ^ kHalfWarpGroup;
