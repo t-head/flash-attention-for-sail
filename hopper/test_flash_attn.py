@@ -1335,7 +1335,7 @@ def _d256_forward_with_dispatch_check(run, expected_team):
         assert not teams
     else:
         packed, late_release = (str(flag).lower() for flag in expected_team)
-        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release}>"
+        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release},\s*(?:true|false)>"
         assert any(re.search(specialization, name) for name in teams), kernels
     return result
 
@@ -1362,7 +1362,13 @@ def _d256_forward_with_dispatch_check(run, expected_team):
     ("varlen", (64,) * 63 + (2048,), (64,) * 63 + (2048,), None, True),
     ("varlen", (32,) * 255 + (4096,), (32,) * 255 + (4096,), None, True),
     ("varlen", (64,) * 255 + (4096,), (64,) * 255 + (4096,), None, True),
-    ("varlen", (31,) * 63 + (2048,), (31,) * 63 + (2048,), None, False),
+    ("varlen", (23,) * 63 + (2048,), (23,) * 63 + (2048,), None, False),
+    ("varlen", (24,) * 63 + (2048,), (24,) * 63 + (2048,), None, True),
+    ("varlen", (31,) * 63 + (2048,), (31,) * 63 + (2048,), None, True),
+    ("varlen", (0, 64) * 31 + (32, 2048), (0, 64) * 31 + (32, 2048), None, True),
+    ("varlen", (24, 72) * 95 + (48, 3072), (24, 72) * 95 + (48, 3072), None, False),
+    ("varlen", (32,) * 191 + (3072,), (32,) * 191 + (3072,), None, True),
+    ("varlen", (0, 1, 63, 65, 128, 0), (0, 1, 63, 65, 128, 0), False, True),
     ("varlen", (65,) * 63 + (2048,), (65,) * 63 + (2048,), None, False),
     ("varlen", (64,) * 63 + (1025,), (64,) * 63 + (1025,), None, False),
     ("varlen", (3,) * 255 + (4096,), (3,) * 255 + (4096,), None, False),
@@ -1409,6 +1415,46 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
             masked_out, masked_lse = output[rows], lse[:, rows]
         assert torch.count_nonzero(masked_out).item() == 0
         assert torch.isneginf(masked_lse).all().item()
+
+
+@requires_sm89_d256_forward
+@pytest.mark.parametrize("heads,kv_heads,causal,length,expected", [
+    (4, 2, True, 2047, None),
+    (4, 2, True, 4096, (False, False)),
+    (4, 2, False, 4096, (False, True)),
+    (4, 1, True, 2048, (False, False)),
+    (6, 2, True, 4097, (False, False)),
+    (3, 1, True, 4096, None),
+    (4, 4, False, 4096, None),
+    (2, 1, True, 2049, None),
+    (2, 1, False, 2049, (False, True)),
+    (8, 4, False, 2049, (False, True)),
+    (12, 4, True, 4097, (False, False)),
+    (16, 2, False, 2048, (False, True)),
+    (16, 8, True, 8192, (False, True)),
+    (32, 2, True, 2048, (False, False)),
+    (32, 2, False, 2049, (False, True)),
+    (32, 16, False, 2049, (False, True)),
+    (64, 4, True, 2048, (False, False)),
+    (2, 1, True, 8193, (False, True)),
+    (2, 1, False, 8193, (False, True)),
+    (1, 1, False, 4096, None),
+])
+def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length, expected):
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(1, length, h, 256, dtype=torch.bfloat16, device="cuda")
+               for h in (heads, kv_heads, kv_heads))
+
+    def run(margin=0):
+        return flash_attn_func(q, k, v, causal=causal, num_splits=1, return_attn_probs=True, sm_margin=margin)
+
+    out, lse = _d256_forward_with_dispatch_check(run, expected)
+    again, again_lse = run()
+    assert torch.equal(out.view(torch.int16), again.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), again_lse.view(torch.int32))
+    ref, ref_lse = run(margin=1)
+    assert (out.float() - ref.float()).norm() <= 0.004 * ref.float().norm()
+    torch.testing.assert_close(lse, ref_lse, rtol=0.0005, atol=0.002)
 
 
 @requires_sm89_d256_forward

@@ -383,7 +383,7 @@ CUTLASS_DEVICE void d256_team_wait_fragment(Fragment&& fragment) {
 }
 
 // Prefetch the next group of B fragments while the current group issues its MMAs.
-template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false, int EarlyLoads = 0,
+template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false, int EarlyLoads = 0, int Advance = 0,
           class Acc, class A, class B, class Mma, class Load, class Hook>
 CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hook hook) {
     using namespace cute;
@@ -414,9 +414,12 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
                 d256_team_wait_fragment(b(_, i % n_tiles, i / n_tiles));
             });
             load_group(Int<g + 1>{}, Int<EarlyLoads>{}, Int<Group - EarlyLoads>{});
-            if constexpr (HookBeforeLastMma && g + 1 == total / Group) { hook(); }
+            // Issue the last V reads before the penultimate MMA group. Its
+            // independent work hides the drain before the tile is reused.
+            if constexpr (HookBeforeLastMma && g + 2 == total / Group) { __ppu_sched_bound(); }
             for_each(make_int_sequence<Group>{}, [&](auto offset) {
                 constexpr int i = g * Group + decltype(offset)::value;
+                if constexpr (HookBeforeLastMma && i + Group + Advance == total) { hook(); }
                 #pragma unroll
                 for (int m = 0; m < size<1>(a); ++m) {
                     cute::gemm(mma, a(_, m, i / n_tiles), b(_, i % n_tiles, i / n_tiles),
@@ -429,9 +432,10 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
     }
 }
 
-// Four 128-thread teams handle four Q heads of the same query tile. Teams 0/2
+// Four 128-thread teams handle one Q head per team. Teams 0/2
 // and 1/3 share tensor units, alternating GEMMs while their partner runs softmax.
-template <class Mainloop, class Epilogue, class Scheduler, bool Packed = false, bool LateQkRelease = false>
+template <class Mainloop, class Epilogue, class Scheduler, bool Packed = false, bool LateQkRelease = false,
+          bool HeadPairs = false>
 struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     using Base = FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler>;
     using Params = typename Base::Params;
@@ -447,7 +451,21 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     static constexpr int kHeadDim = 256;
     static constexpr int kTeams = 4;
     static constexpr int kTeamThreads = 128;
-    static constexpr int kTeamBytes = (sizeof(SharedStorage) + 1023) / 1024 * 1024;
+    // A 128-column half of V occupies 12 KiB. On long causal tiles,
+    // alternate just the second half, keeping a single copy of K and the
+    // first half. Q and the epilogue use the same region outside the loop.
+    static constexpr bool SplitV = LateQkRelease && Mainloop::Is_causal && !HeadPairs;
+    static constexpr int kHalfV = kKeyRows * kHeadDim / 2;
+    struct KVStorage {
+        Element v[SplitV ? 3 * kHalfV : kQueryRows * kHeadDim];
+        Element k[kKeyRows * kHeadDim];
+    };
+    union TeamStorage {
+        SharedStorage io;
+        KVStorage kv;
+    };
+    static constexpr int kTeamBytes = (sizeof(TeamStorage) + 1023) / 1024 * 1024;
+    static_assert(sizeof(Element) == 2 && kHeadDim == 4 * Mainloop::kBlockKGmem);
     static constexpr int NumThreads = kTeamThreads * kTeams;
     static constexpr int MaxThreadsPerBlock = NumThreads;
     static constexpr int MinBlocksPerMultiprocessor = 1;
@@ -456,16 +474,19 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     static_assert(cute::size<0>(TileShape{}) == kQueryRows && cute::size<1>(TileShape{}) == kKeyRows);
     static_assert(cute::size<2>(TileShape{}) == kHeadDim && SharedStorageSize <= 256 * 1024);
     static_assert(Mainloop::NumMmaThreads == kTeamThreads && Mainloop::Share_QV_Smem);
-    static_assert(Mainloop::Is_causal && (!Packed || Mainloop::Varlen) && !Mainloop::PackGQA && !Mainloop::PagedKV);
+    static_assert(!Mainloop::Is_local && (Mainloop::Is_causal || !Mainloop::Varlen));
+    static_assert((!Packed || Mainloop::Varlen) && !Mainloop::PackGQA && !Mainloop::PagedKV);
 
     static dim3 get_block_shape() { return dim3(NumThreads, 1, 1); }
 
     static dim3 get_grid_shape(Params const& params, int /*blocks_per_sm*/ = 1) {
         dim3 grid = Base::get_grid_shape(params);
+        static_assert(!HeadPairs || !Packed);
+        if constexpr (HeadPairs) { grid.x = cute::ceil_div(grid.x, 2u); }
         if constexpr (Packed) {
             int const total_rows = cute::get<0>(params.mainloop.shape_Q);
-            // Each sequence starts at floor(offset / kQueryRows) + sequence.
-            // The extra slot keeps successive tails disjoint without a scan.
+            // One direct slot per sequence plus one slot per interior 64-row
+            // boundary in the concatenated tensor. No prefix-sum workspace.
             int const tiles = cute::ceil_div(total_rows, kQueryRows) + params.scheduler.num_batch - 1;
             if (3 * int64_t(tiles) < 2 * int64_t(grid.x) * grid.z) {
                 grid.x = tiles;
@@ -480,25 +501,42 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         int const team = __ppu_read_firstlane(threadIdx.x / kTeamThreads);
         int const tid = threadIdx.x % kTeamThreads;
         int const flat_tile = int(blockIdx.x) + int(gridDim.x) * int(blockIdx.y);
-        int m_block = params.scheduler.num_blocks - 1 - flat_tile / int(gridDim.y);
-        int const bidh = flat_tile % int(gridDim.y) * kTeams + team;
+        int const slot = flat_tile / int(gridDim.y);
+        int const group = flat_tile % int(gridDim.y);
+        // For two heads per tile, teams 0/2 and 1/3 own adjacent Q tiles.
+        // Both partners in a barrier pair retire together on an odd tail.
+        int m_block = params.scheduler.num_blocks - 1 - (HeadPairs ? 2 * slot + (team & 1) : slot);
+        if constexpr (HeadPairs) { if (m_block < 0) { return; } }
+        int const bidh = HeadPairs ? 2 * group + team / 2 : kTeams * group + team;
         int bidb = blockIdx.z;
         if constexpr (Packed) {
             if (gridDim.z == 1) {
-                int const slot = flat_tile / int(gridDim.y);
                 int const* cu = params.scheduler.cu_seqlens;
-                auto tile_start = [&](int sequence) {
-                    return __ldg(cu + sequence) / kQueryRows + sequence;
-                };
-                int end = params.scheduler.num_batch;
-                while (bidb + 1 < end) {
-                    int const mid = bidb + (end - bidb) / 2;
-                    if (tile_start(mid) <= slot) { bidb = mid; }
-                    else { end = mid; }
+                int const batches = params.scheduler.num_batch;
+                int const extra = int(gridDim.x) - batches;
+                // Queue longer causal scans before the cheap first tile of each sequence.
+                if (slot >= extra) {
+                    bidb = slot - extra;
+                    m_block = 0;
+                } else {
+                    // Search floor(cu / 64) cooperatively. Equal offsets, including
+                    // empty sequences, belong to the last matching start.
+                    int end = batches;
+                    while (bidb + 1 < end) {
+                        int const stride = 1 + (end - bidb - 1) / 32;
+                        int const mid = bidb + min(unsigned(end - bidb), (threadIdx.x % 32 + 1) * stride);
+                        unsigned const mask = __ballot_sync(0xffffffff,
+                            mid < end && __ldg(cu + mid) / kQueryRows <= slot);
+                        bidb += __popc(mask) * stride;
+                        end = bidb + min(end - bidb, stride);
+                    }
+                    int const start = __ldg(cu + bidb);
+                    int const rows = __ldg(cu + bidb + 1) - start;
+                    // The interval covers at least ceil(rows / 64) - 1 additional
+                    // tiles. Discard any surplus slot instead of repeating tile zero.
+                    m_block = cute::ceil_div(rows, kQueryRows) - 1 - (slot - start / kQueryRows);
+                    if (m_block <= 0) { return; }
                 }
-                int const rows = __ldg(cu + bidb + 1) - __ldg(cu + bidb);
-                m_block = cute::ceil_div(rows, kQueryRows) - 1 - (slot - tile_start(bidb));
-                if (m_block < 0) { return; }
             }
         }
         SeqlenInfo seqlen_info{
@@ -512,7 +550,7 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         };
         if (m_block * kQueryRows >= seqlen_info.seqlen_q) { return; }
 
-        auto& storage = *reinterpret_cast<SharedStorage*>(smem_buf + team * kTeamBytes);
+        auto& storage = *reinterpret_cast<TeamStorage*>(smem_buf + team * kTeamBytes);
         TiledMma mma;
         auto output = partition_fragment_C(mma, select<0, 1>(TileShapePV{}));
         Softmax<2> softmax(params.mainloop.softmax_scale_log2);
@@ -520,7 +558,7 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         Epilogue epilogue;
         if (compute(params.mainloop, output, softmax, tid, seqlen_info, coord, storage, team)) {
             auto const barrier = static_cast<cutlass::arch::ReservedNamedBarriers>(4 + team);
-            epilogue.store(params.epilogue, output, softmax.row_sum, storage, mma, tid, coord, mma,
+            epilogue.store(params.epilogue, output, softmax.row_sum, storage.io, mma, tid, coord, mma,
                            0 /*team_barrier*/, barrier);
         } else {
             epilogue.store_zero(params.epilogue, tid, coord);
@@ -533,7 +571,7 @@ private:
             typename Mainloop::Params const& params, Output& output, Softmax<2>& softmax,
             int thread_idx, SeqlenInfo const& seqlen,
             cute::tuple<int32_t, int32_t, int32_t, int32_t> const& coord,
-            SharedStorage& storage, int team) {
+            TeamStorage& storage, int team) {
         using namespace cute;
         using Blocks = typename Mainloop::BlockMN_t;
         int const m_block = get<0>(coord);
@@ -545,12 +583,11 @@ private:
             params.attention_chunk_divmod, params.qhead_per_khead_divmod);
         if (n_min >= n_max) { return false; }
 
-        auto* shared_q = storage.tensors.mainloop.smem_q.data();
-        auto* shared_k = storage.tensors.mainloop.smem_k.data();
-        auto* shared_v = storage.tensors.mainloop.smem_v.data();
+        auto* shared_q = storage.io.tensors.mainloop.smem_q.data();
+        auto* shared_k = storage.kv.k;
+        auto* shared_v = storage.kv.v;
         auto sQ = make_tensor(make_smem_ptr(shared_q), typename Mainloop::SmemLayoutQ{});
         auto sK = make_tensor(make_smem_ptr(shared_k), typename Mainloop::SmemLayoutK{});
-        auto sV = make_tensor(make_smem_ptr(shared_v), typename Mainloop::SmemLayoutV{});
         auto sVt = make_tensor(make_smem_ptr(shared_v), typename Mainloop::SmemLayoutVt{});
 
         int const batch = Mainloop::Varlen ? 0 : bidb;
@@ -577,13 +614,16 @@ private:
         auto src_k = k_thread.partition_S(gK);
         auto dst_k = k_thread.partition_D(sK)(_, _, _, _0{});
         auto src_v = v_thread.partition_S(gV);
-        auto dst_v = v_thread.partition_D(sV)(_, _, _, _0{});
         int const warp = __ppu_read_firstlane((threadIdx.x / 32) & 3);
 
         auto load_k = [&](int block) CUTLASS_LAMBDA_FUNC_INLINE {
             cute::copy(copy_k, src_k(_, _, warp, block), dst_k(_, _, warp));
         };
         auto load_v = [&](int block) CUTLASS_LAMBDA_FUNC_INLINE {
+            // Warps 0/1 fill the common half, warps 2/3 select the tail by tile parity.
+            int const shift = SplitV ? (warp >> 1) * (block & 1) * kHalfV : 0;
+            auto sV = make_tensor(make_smem_ptr(shared_v + shift), typename Mainloop::SmemLayoutV{});
+            auto dst_v = v_thread.partition_D(sV)(_, _, _, _0{});
             cute::copy(copy_v, src_v(_, _, warp, block), dst_v(_, _, warp));
         };
 
@@ -666,9 +706,9 @@ private:
         Mask<kQueryRows, kKeyRows, false, TiledMma> mask(
             thread_idx, seqlen.seqlen_q, seqlen.seqlen_k, params.window_size_left,
             params.window_size_right, 0, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
-        int const n_mask = Blocks::get_n_block_min_causal_local_mask(
+        int const n_mask = Mainloop::Is_causal ? Blocks::get_n_block_min_causal_local_mask(
             seqlen, m_block, n_min, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod) : n_max;
 
         auto load_k_fragment = [&](auto n, auto a) CUTLASS_LAMBDA_FUNC_INLINE {
             constexpr int col = decltype(n)::value, k = decltype(a)::value;
@@ -677,28 +717,29 @@ private:
                 reinterpret_cast<int*>(raw_pointer_cast(r.data())),
                 k16 + (k / 8) * 2 * (kKeyRows * 8) + col * 128 + k % 8, 64, kKeyRows * 8, 0);
         };
-        auto load_v_fragment = [&](auto t, auto i) CUTLASS_LAMBDA_FUNC_INLINE {
-            constexpr int col = decltype(t)::value, k = decltype(i)::value;
-            auto r = recast<uint32_t>(rV(_, t, i));
-            PPU0015_TSM_LD_SWZL_IMPL<Element, true, false>()(
-                reinterpret_cast<int*>(raw_pointer_cast(r.data())),
-                v16 + (col / 8) * 2 * (kKeyRows * 8) + k * 128 + col % 8, kKeyRows * 8, 64, 0);
-        };
         auto qk = [&](auto release) CUTLASS_LAMBDA_FUNC_INLINE {
             clear(rS);
             // On long sequences, hand off the tensor unit one fragment group later
             // to reduce contention from the two teams' overlapped QK work.
             d256_team_gemm<6, true, LateQkRelease ? 5 : 4>(rS, rQ, rK, mma, load_k_fragment, release);
         };
-        auto pv = [&](auto before_last_mma) CUTLASS_LAMBDA_FUNC_INLINE {
-            d256_team_gemm<8, false, -1, true, LateQkRelease ? 2 : 0>(output, rP, rV, mma, load_v_fragment, before_last_mma);
+        auto pv = [&](int block_v, auto before_last_mma) CUTLASS_LAMBDA_FUNC_INLINE {
+            int const tail = SplitV ? (block_v & 1) * (kHalfV * sizeof(Element) / 16) : 0;
+            auto load_v_fragment = [&](auto t, auto i) CUTLASS_LAMBDA_FUNC_INLINE {
+                constexpr int col = decltype(t)::value, k = decltype(i)::value;
+                auto r = recast<uint32_t>(rV(_, t, i));
+                PPU0015_TSM_LD_SWZL_IMPL<Element, true, false>()(
+                    reinterpret_cast<int*>(raw_pointer_cast(r.data())),
+                    v16 + (col / 8) * (2 * kKeyRows * 8 + tail) + k * 128 + col % 8, kKeyRows * 8, 64, 0);
+            };
+            d256_team_gemm<6, false, -1, true, LateQkRelease ? 2 : 0, SplitV && !Mainloop::Varlen ? 1 : 0>(output, rP, rV, mma, load_v_fragment, before_last_mma);
         };
 
         auto softmax_step = [&](auto first, auto mask_mode, auto check_inf, int key_block) CUTLASS_LAMBDA_FUNC_INLINE {
             constexpr bool First = decltype(first)::value;
             constexpr int Mode = decltype(mask_mode)::value;
             constexpr bool CheckInf = decltype(check_inf)::value;
-            if constexpr (Mode == 1) { mask.template apply<true, true>(rS, m_block, key_block); }
+            if constexpr (Mode == 1) { mask.template apply<true, Mainloop::Is_causal>(rS, m_block, key_block); }
             if constexpr (Mode == 2) { mask.template apply<false, true>(rS, m_block, key_block); }
             auto scale = softmax.template max_get_scale_skip<First, CheckInf>(rS);
             if constexpr (!First) { if (softmax.need_rescale) { softmax.rescale_o(output, scale); } }
@@ -773,11 +814,12 @@ private:
         auto step = [&](int key_block, int phase) CUTLASS_LAMBDA_FUNC_INLINE {
             flash::cp_async_wait<1>();
             begin_gemm(phase, cute::false_type{});
-            pv([&] {
-                // The final PV group has its V fragments in registers. Wait
-                // for the other warps before reusing the shared-memory tile.
+            pv(key_block + 1, [&] {
+                // At most seven fragments of the previous tile's tail are
+                // still live. The common half was consumed before this
+                // barrier. A single V buffer needs a full drain.
                 flash::cp_async_wait<0>();
-                team_sync(_0{});
+                team_sync(Int<SplitV ? 0 : 1>{});
                 load_v(key_block);
                 cute::cp_async_fence();
             });
@@ -803,7 +845,7 @@ private:
         begin_gemm(phase, cute::false_type{});
         flash::cp_async_wait<1>();
         team_sync(_0{});
-        pv([] {});
+        pv(n_min, [] {});
         end_gemm(phase, cute::true_type{});
         auto scale = softmax.finalize(1.f);
         softmax.rescale_o(output, scale);
