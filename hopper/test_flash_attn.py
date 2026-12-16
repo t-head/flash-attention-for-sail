@@ -1234,6 +1234,84 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
+@pytest.mark.skipif(DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE" or 128 not in COMPILED_HDIMS, reason="requires backward and varlen")
+@pytest.mark.parametrize("packed", [(False, False, False), (True, False, False), (False, True, True)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_flash_attn_bwd_seqused(packed, causal):
+    # Backward with seqused_q/seqused_k, both padded and mixed with cu_seqlens.
+    torch.manual_seed(0)
+    q_lengths = [64, 17, 131]
+    k_lengths = [70, 33, 195]
+    batch_size, max_q, max_k, heads, kv_heads, d = len(q_lengths), 192, 256, 4, 2, 128
+    padded = [torch.randn(batch_size, s, h, d, device="cuda", dtype=torch.bfloat16)
+              for s, h in ((max_q, heads), (max_k, kv_heads), (max_k, kv_heads))]
+    dout = torch.randn_like(padded[0])
+    cu_q = torch.tensor([0, *itertools.accumulate(q_lengths)], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, *itertools.accumulate(k_lengths)], device="cuda", dtype=torch.int32)
+    seq_q = torch.tensor(q_lengths, device="cuda", dtype=torch.int32)
+    seq_k = torch.tensor(k_lengths, device="cuda", dtype=torch.int32)
+
+    def pack(tensor, lengths, is_packed):
+        if not is_packed:
+            return tensor.detach().clone()
+        return torch.cat([tensor[i, :n] for i, n in enumerate(lengths)], dim=0).detach().clone()
+
+    def valid(tensor, batch, lengths, is_packed):
+        if not is_packed:
+            return tensor[batch : batch + 1, : lengths[batch]]
+        start = sum(lengths[:batch])
+        return tensor[start : start + lengths[batch]].unsqueeze(0)
+
+    inputs = [pack(x, ls, p).requires_grad_() for x, ls, p in zip(padded, (q_lengths, k_lengths, k_lengths), packed)]
+    dout_in = pack(dout, q_lengths, packed[0])
+    if any(packed):
+        out = flash_attn_varlen_func(
+            *inputs,
+            cu_q if packed[0] else None,
+            cu_k if packed[1] else None,
+            max(q_lengths),
+            max(k_lengths),
+            seqused_q=None if packed[0] else seq_q,
+            seqused_k=None if packed[1] else seq_k,
+            causal=causal,
+        )
+        grads = torch.autograd.grad(out, inputs, dout_in)
+    else:
+        out, lse = torch.ops.flash_attn_3.fwd(
+            *inputs,
+            seqused_q=seq_q,
+            seqused_k=seq_k,
+            softmax_scale=d ** -0.5,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=0 if causal else -1,
+            num_splits=1,
+        )[:2]
+        dq, dk, dv = [torch.empty_like(x) for x in inputs]
+        torch.ops.flash_attn_3.bwd(
+            dout_in, *inputs, out, lse, dq, dk, dv,
+            seqused_q=seq_q,
+            seqused_k=seq_k,
+            softmax_scale=d ** -0.5,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=0 if causal else -1,
+        )
+        grads = (dq, dk, dv)
+
+    lengths = (q_lengths, k_lengths, k_lengths)
+    for batch in range(batch_size):
+        refs = [valid(x, batch, ls, False).float().requires_grad_() for x, ls in zip(padded, lengths)]
+        out_ref, _ = attention_ref(*refs, causal=causal)
+        grads_ref = torch.autograd.grad(out_ref, refs, valid(dout, batch, q_lengths, False))
+        for got, want, ls, p in zip(grads, grads_ref, lengths, packed):
+            actual = valid(got, batch, ls, p).float()
+            assert (actual - want).norm() < 0.015 * want.norm()
+        for grad, ls, p in zip(grads, lengths, packed):
+            if not p:
+                assert grad[batch, ls[batch]:].count_nonzero() == 0
+
+
 requires_sm89_d256_forward = pytest.mark.skipif(
     cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
     or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
@@ -1257,25 +1335,50 @@ def _d256_forward_with_dispatch_check(run, expected_team):
         assert not teams
     else:
         packed, late_release = (str(flag).lower() for flag in expected_team)
-        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release}>"
+        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release},\s*(?:true|false)>"
         assert any(re.search(specialization, name) for name in teams), kernels
     return result
 
 
 @requires_sm89_d256_forward
-@pytest.mark.parametrize("layout,q_lengths,k_lengths", [
-    ("fixed", (2049, 2049), (2049, 2049)),
-    ("fixed", (129, 129), (65, 65)),
-    ("varlen", (1,), (1,)),
-    ("varlen", (8193,), (8193,)),
-    ("varlen", (129, 513, 2048), (129, 513, 2048)),
-    ("varlen", (129, 257, 1025), (0, 129, 1025)),
-    ("varlen", (8193, 8193), (8193, 8193)),
+@pytest.mark.parametrize("layout,q_lengths,k_lengths,pack_gqa,expect_team", [
+    ("fixed", (2049, 2049), (2049, 2049), False, True),
+    ("fixed", (129, 129), (65, 65), False, True),
+    ("varlen", (1,), (1,), False, True),
+    ("varlen", (8193,), (8193,), False, True),
+    ("varlen", (129, 513, 2048), (129, 513, 2048), False, True),
+    ("varlen", (129, 257, 1025), (0, 129, 1025), False, True),
+    ("varlen", (8193, 8193), (8193, 8193), False, True),
+    ("fixed", (8,) * 8, (2048,) * 8, None, True),
+    ("fixed", (8,) * 64, (2048,) * 64, None, False),
+    ("fixed", (8,) * 64, (2048,) * 64, False, True),
+    ("fixed", (129,) * 32, (65,) * 32, None, False),
+    ("varlen", (16,) * 16, (8192,) * 16, None, False),
+    ("varlen", (64,) * 32, (2048,) * 32, None, True),
+    ("varlen", (65,) * 32, (2048,) * 32, None, False),
+    ("varlen", (3,) * 255 + (1025,), (3,) * 255 + (1025,), None, False),
+    ("varlen", (64,) * 63 + (1536,), (64,) * 63 + (1536,), None, True),
+    ("varlen", (2048,) + (32,) * 63, (2048,) + (32,) * 63, None, True),
+    ("varlen", (64,) * 63 + (2048,), (64,) * 63 + (2048,), None, True),
+    ("varlen", (32,) * 255 + (4096,), (32,) * 255 + (4096,), None, True),
+    ("varlen", (64,) * 255 + (4096,), (64,) * 255 + (4096,), None, True),
+    ("varlen", (23,) * 63 + (2048,), (23,) * 63 + (2048,), None, False),
+    ("varlen", (24,) * 63 + (2048,), (24,) * 63 + (2048,), None, True),
+    ("varlen", (31,) * 63 + (2048,), (31,) * 63 + (2048,), None, True),
+    ("varlen", (0, 64) * 31 + (32, 2048), (0, 64) * 31 + (32, 2048), None, True),
+    ("varlen", (24, 72) * 95 + (48, 3072), (24, 72) * 95 + (48, 3072), None, False),
+    ("varlen", (32,) * 191 + (3072,), (32,) * 191 + (3072,), None, True),
+    ("varlen", (0, 1, 63, 65, 128, 0), (0, 1, 63, 65, 128, 0), False, True),
+    ("varlen", (65,) * 63 + (2048,), (65,) * 63 + (2048,), None, False),
+    ("varlen", (64,) * 63 + (1025,), (64,) * 63 + (1025,), None, False),
+    ("varlen", (3,) * 255 + (4096,), (3,) * 255 + (4096,), None, False),
+    ("varlen", (64,) * 63 + (2048,), (32,) * 63 + (2048,), None, False),
+    ("varlen", (8193,) + (3,) * 255, (8193,) + (3,) * 255, None, True),
 ])
-def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
+def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, expect_team):
     torch.manual_seed(0)
     options = {"device": "cuda", "dtype": torch.bfloat16}
-    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": False, "return_attn_probs": True}
+    kwargs = {"causal": True, "num_splits": 1, "pack_gqa": pack_gqa, "return_attn_probs": True}
     offsets_q = list(itertools.accumulate(q_lengths, initial=0))
     if layout == "fixed":
         q = torch.randn(len(q_lengths), q_lengths[0], 16, 256, **options)
@@ -1291,7 +1394,7 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
 
     packed = layout == "varlen" and len(q_lengths) > 1
     output, lse = _d256_forward_with_dispatch_check(
-        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192),
+        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192) if expect_team or DISABLE_PACKGQA else None,
     )
     again, lse_again = op(*args, **kwargs)
     reference, reference_lse = op(*args, **kwargs, sm_margin=1)
@@ -1312,6 +1415,46 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths):
             masked_out, masked_lse = output[rows], lse[:, rows]
         assert torch.count_nonzero(masked_out).item() == 0
         assert torch.isneginf(masked_lse).all().item()
+
+
+@requires_sm89_d256_forward
+@pytest.mark.parametrize("heads,kv_heads,causal,length,expected", [
+    (4, 2, True, 2047, None),
+    (4, 2, True, 4096, (False, False)),
+    (4, 2, False, 4096, (False, True)),
+    (4, 1, True, 2048, (False, False)),
+    (6, 2, True, 4097, (False, False)),
+    (3, 1, True, 4096, None),
+    (4, 4, False, 4096, None),
+    (2, 1, True, 2049, None),
+    (2, 1, False, 2049, (False, True)),
+    (8, 4, False, 2049, (False, True)),
+    (12, 4, True, 4097, (False, False)),
+    (16, 2, False, 2048, (False, True)),
+    (16, 8, True, 8192, (False, True)),
+    (32, 2, True, 2048, (False, False)),
+    (32, 2, False, 2049, (False, True)),
+    (32, 16, False, 2049, (False, True)),
+    (64, 4, True, 2048, (False, False)),
+    (2, 1, True, 8193, (False, True)),
+    (2, 1, False, 8193, (False, True)),
+    (1, 1, False, 4096, None),
+])
+def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length, expected):
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(1, length, h, 256, dtype=torch.bfloat16, device="cuda")
+               for h in (heads, kv_heads, kv_heads))
+
+    def run(margin=0):
+        return flash_attn_func(q, k, v, causal=causal, num_splits=1, return_attn_probs=True, sm_margin=margin)
+
+    out, lse = _d256_forward_with_dispatch_check(run, expected)
+    again, again_lse = run()
+    assert torch.equal(out.view(torch.int16), again.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), again_lse.view(torch.int32))
+    ref, ref_lse = run(margin=1)
+    assert (out.float() - ref.float()).norm() <= 0.004 * ref.float().norm()
+    torch.testing.assert_close(lse, ref_lse, rtol=0.0005, atol=0.002)
 
 
 @requires_sm89_d256_forward
@@ -1390,7 +1533,7 @@ def test_flash3_bwd_public_schema():
 requires_sm89_d256_varlen_backward = pytest.mark.skipif(
     cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
     or DISABLE_BACKWARD or DISABLE_HDIM256
-    or os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_BWD", "FALSE") != "TRUE"
+    or not hasattr(torch.ops.flash_attn_3, "_bwd_autograd")
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
     reason="requires the opt-in PPU SM89 D256 backward path",
 )
@@ -1530,6 +1673,8 @@ def test_d256_varlen_bwd_packed_q_fixed_kv(q_lengths, seqlen_k, causal, determin
     (2, 129, 129),
     (4, 2048, 2048),
     (2, 4097, 4097),
+    (2, 8192, 8192),
+    (2, 8193, 8193),
     (3, 129, 257),
     (2, 257, 129),
 ])
@@ -1701,6 +1846,81 @@ def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype,
     expected = step()
     for _ in range(4):
         _assert_d256_bitwise(step(), expected)
+
+    for b, (nq, nk) in enumerate(zip(q_lengths, k_lengths)):
+        q_slice = slice(q_offsets[b], q_offsets[b + 1])
+        k_slice = slice(k_offsets[b], k_offsets[b + 1])
+        indices = (q_slice, q_slice, k_slice, k_slice)
+        actual = [t[s] for t, s in zip((expected[0], *expected[2:]), indices)]
+        if not nq or not nk:
+            for tensor in actual:
+                assert torch.count_nonzero(tensor).item() == 0
+            continue
+
+        # For the long, square case, check the middle 128 rows. Each sampled
+        # key needs all contributing queries and the full window of each query.
+        check = slice(None)
+        if nq > 2048:
+            assert nq == nk and min(window) >= 0
+            halo = sum(window)
+            start = nq // 2 - 64
+            region = slice(start - halo, start + 128 + halo)
+            q_slice = slice(q_slice.start + region.start, q_slice.start + region.stop)
+            k_slice = slice(k_slice.start + region.start, k_slice.start + region.stop)
+            actual = [t[region] for t in actual]
+            check = slice(halo, halo + 128)
+
+        ref_qkv = tuple(
+            t[s].detach().cpu().float().unsqueeze(0).requires_grad_()
+            for t, s in zip(qkv, (q_slice, k_slice, k_slice))
+        )
+        ref_out = attention_ref(*ref_qkv, window_size=window)[0]
+        ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout[q_slice].cpu().float().unsqueeze(0))
+        for name, result, ref in zip(("out", "dQ", "dK", "dV"), actual, (ref_out, *ref_grads)):
+            _assert_d256_close(result[check].cpu(), ref[0, check], name)
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.skipif(DISABLE_LOCAL, reason="local attention is disabled")
+@pytest.mark.parametrize("seqlen,heads,kv_heads,window,dout_offset", [
+    pytest.param(2177, 1, 1, (512, 0), 0, id="one-sided-final-stripe-tail"),
+    pytest.param(3200, 4, 2, (129, 255), 0, id="two-sided-gqa"),
+    pytest.param(2048, 2, 1, (1024, 0), 0, id="short-gqa-wide-window"),
+    pytest.param(2048, 2, 1, (512, 0), 0, id="short-gqa-narrow-window"),
+    pytest.param(1024, 2, 1, (512, 0), 0, id="short-gqa-replay"),
+    pytest.param(1024, 2, 1, (64, 1), 1, id="offset-dout"),
+    pytest.param(2048, 4, 1, (512, 0), 0, id="four-head-mqa"),
+])
+def test_d256_fixed_sliding_window_ordered_stripes(seqlen, heads, kv_heads, window, dout_offset):
+    torch.random.manual_seed(0)
+    qkv = tuple(
+        torch.randn(1, seqlen, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for h in (heads, kv_heads, kv_heads)
+    )
+    dout = torch.randn(qkv[0].numel() + dout_offset, device="cuda", dtype=qkv[0].dtype)
+    dout = dout[dout_offset:].view_as(qkv[0])
+
+    def step():
+        out, lse = flash_attn_func(
+            *qkv, window_size=window, deterministic=True, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    actual = step()
+    # The public backward does not use the autograd stripe workspace.
+    reference = torch.ops.flash_attn_3.bwd(
+        dout.clone(), *qkv, actual[0], actual[1], window_size_left=window[0],
+        window_size_right=window[1], deterministic=True,
+    )[:3]
+    _assert_d256_bitwise(actual, (*actual[:2], *reference))
+    _assert_d256_bitwise(actual, step())
+
+    ref_qkv = tuple(t.detach().to(device="cpu", dtype=torch.float32).requires_grad_() for t in qkv)
+    ref_out = attention_ref(*ref_qkv, window_size=window)[0]
+    ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout.cpu().float())
+    for name, result, expected in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                      (ref_out, *ref_grads)):
+        _assert_d256_close(result.cpu(), expected, name)
 
 
 @requires_sm89_d256_varlen_backward

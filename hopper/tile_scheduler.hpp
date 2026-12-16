@@ -324,6 +324,35 @@ public:
     }
 
 };
+// Keep the persistent CTA ticket allocator. Prepare resolves each ticket directly
+// to a valid block, so short requests never consume tickets for padding splits.
+template<bool Split, int BlockM>
+class PreparedDecodeScheduler : public DynamicPersistentTileSchedulerSM80<true, Split, true, BlockM> {
+    using Base = DynamicPersistentTileSchedulerSM80<true, Split, true, BlockM>;
+public:
+    using Base::Base;
+    using Params = typename Base::Params;
+    struct WorkTileInfo : Base::WorkTileInfo {
+        CUTLASS_DEVICE bool is_valid(Params const& p) const {
+            return this->tile_idx_next < __ld_smem(&p.num_splits_dynamic_ptr[p.num_batch + 1]);
+        }
+        CUTLASS_DEVICE cute::tuple<int32_t, int32_t, int32_t, int32_t> get_block_coord(Params const& p) const {
+            int const offset = ((p.num_batch + 5) / 4) * 4;
+            auto tasks = reinterpret_cast<int4 const*>(p.num_splits_dynamic_ptr + offset);
+            int4 const task = tasks[this->tile_idx_next];
+            return {task.x, task.y, task.z, Split ? task.w : 0};
+        }
+    };
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {Base::template get_initial_work<Producer>(p)};
+    }
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& current) const {
+        return {Base::template get_next_work<Producer>(p, current)};
+    }
+};
+
 template<typename T>
 struct is_instantiation_of_DynamicPersistentTileSchedulerSM80 : std::false_type {};
 template<bool Varlen, bool Split, bool PackGQA, int kBlock, bool Is_QSA>
@@ -912,19 +941,61 @@ template<bool Varlen, int kBlock>
 class HeadFirstBwdTileScheduler : public SingleTileScheduler<Varlen, false, false, kBlock> {
     using Base = SingleTileScheduler<Varlen, false, false, kBlock>;
     static constexpr int MaxGridY = 65535;
+    static constexpr int HeadsPerGroup = 8;
+    static constexpr int KeysPerGroup = 4;
+    static constexpr int HeadGroups = 4;
 
 public:
-    using Params = typename Base::Params;
+    static constexpr int GroupedHeadCount = HeadsPerGroup * HeadGroups;
+    static constexpr int MaxGroupedKeyTiles = (MaxGridY / HeadGroups) * KeysPerGroup;
+
+    struct Params : Base::Params {
+        int stripe_tiles = 0;
+        bool group_k_tiles = false;
+    };
     using WorkTileInfo = typename Base::WorkTileInfo;
     using Base::Base;
 
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        return {Base::to_underlying_arguments(args)};
+    }
+
     static dim3 get_grid_shape(Params const& params, int num_sm) {
+        if constexpr (!Varlen) {
+            if (params.stripe_tiles > 1) {
+                int const stripes = cute::ceil_div(params.num_blocks, params.stripe_tiles);
+                return {uint32_t(params.num_head * stripes), uint32_t(params.stripe_tiles), uint32_t(params.num_batch)};
+            }
+            if (params.group_k_tiles) {
+                int const key_groups = cute::ceil_div(params.num_blocks, KeysPerGroup);
+                return {HeadsPerGroup * KeysPerGroup,
+                        uint32_t(key_groups * HeadGroups), uint32_t(params.num_batch)};
+            }
+        }
         if (params.num_blocks > MaxGridY) { return Base::get_grid_shape(params, num_sm); }
         return {uint32_t(params.num_head), uint32_t(params.num_blocks), uint32_t(params.num_batch)};
     }
 
     template<bool IsProducerWarp=false>
     CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& params) const {
+        if constexpr (!Varlen) {
+            if (params.stripe_tiles > 1) {
+                // Visit independent stripes of one head before moving to the
+                // next head in the KV group. Keep K order within each stripe.
+                int const linear = int(blockIdx.x);
+                int const stripes = gridDim.x / params.num_head;
+                int const tile = linear % stripes * params.stripe_tiles + int(blockIdx.y);
+                int const batch = tile < params.num_blocks ? int(blockIdx.z) : -1;
+                return {tile, linear / stripes, batch, 0};
+            }
+            if (params.group_k_tiles) {
+                // Reuse Q and dO in adjacent K tiles. For a given head, each
+                // earlier K tile still precedes its successors in the grid.
+                int const tile = (int(blockIdx.y) / HeadGroups) * KeysPerGroup + int(blockIdx.x) / HeadsPerGroup;
+                int const head = (int(blockIdx.y) % HeadGroups) * HeadsPerGroup + int(blockIdx.x) % HeadsPerGroup;
+                return {tile, head, tile < params.num_blocks ? int(blockIdx.z) : -1, 0};
+            }
+        }
         if (params.num_blocks > MaxGridY) { return Base::template get_initial_work<IsProducerWarp>(params); }
         WorkTileInfo work{int(blockIdx.y), int(blockIdx.x), int(blockIdx.z), 0};
         if constexpr (Varlen) {

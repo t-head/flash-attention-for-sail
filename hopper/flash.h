@@ -7,6 +7,7 @@
 
 #include <hggc.h>
 #include <vector>
+#include <cutlass/cutlass.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -177,6 +178,8 @@ struct Flash_fwd_params : public Qkv_params {
     // table entry individually. Dense attention never reads this: a dense page table is
     // per-page by construction, so the AIU bulk load is exact for it.
     bool qsa_allow_aiu;
+    // Decode prepare publishes explicit (M tile, KV head, request, split) tasks.
+    bool prepared_decode_tiles;
     // The S extra matrix, (num_heads)
     void *__restrict__ s_aux_ptr;
 
@@ -198,8 +201,15 @@ struct Flash_fwd_params : public Qkv_params {
 namespace flash {
 
 inline bool is_d256_training_fwd_shape(Flash_fwd_params const& params) {
-    return params.arch == 89 && params.is_bf16 && params.d == 256 && params.dv == 256
-        && params.h == 16 && params.h_k == 2;
+    if (params.arch != 89 || !params.is_bf16 || params.d != 256 || params.dv != 256) {
+        return false;
+    }
+    if (params.h == 16 && params.h_k == 2) { return true; }
+    // Limit the additional head counts to dense self-attention with enough Q tiles.
+    return params.b == 1 && !params.cu_seqlens_q && !params.cu_seqlens_k && !params.is_local
+        && params.seqlen_q == params.seqlen_k && params.seqlen_q >= 2048
+        && params.h % 2 == 0 && params.h > params.h_k
+        && (params.h > 2 || !params.is_causal || params.seqlen_q >= 4096);
 }
 
 } // namespace flash
@@ -208,6 +218,46 @@ bool try_d256_training_fwd(Flash_fwd_params& params, hggcStream_t stream);
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+struct D256LocalDqWorkspace {
+    float* partials = nullptr;
+    int stripe_shift = 0;
+    int tiles_before_boundary = 0;
+    int crossing_tiles = 0;
+    // Single-K-tile stripes pack a head's boundary fragments into one group.
+    int slots_per_boundary = 0;
+
+    static constexpr int RawContributions = -1;
+
+    // Number of live (K tile, Q tile) pairs before K tile n. The full
+    // K tile covers two Q tiles before extending the band on either side.
+    CUTLASS_HOST_DEVICE static constexpr int raw_slots_before(int n, int q, int left, int right) {
+        int const end_full = q >= left + 2 ? (q - left) / 2 : 0;
+        int const full = n < end_full ? n : end_full;
+        int const start_clipped = right / 2 + 1;
+        int const clipped = n < start_clipped ? n : start_clipped;
+        return full * (full + left + 1) + (n - full) * q
+            - (n - clipped) * (n + clipped - right - 1);
+    }
+
+    // The first two K contributions may share the zeroed accumulator.
+    static constexpr int RawPrefixTiles = 2;
+    CUTLASS_HOST_DEVICE static constexpr int raw_tail_slots_before(int n, int q, int left, int right) {
+        // A window spanning at most two Q tiles has no third K contribution.
+        if (left + right <= 2) { return 0; }
+        int const start = n > RawPrefixTiles ? n : RawPrefixTiles;
+        return raw_slots_before(start, q, left - 2 * RawPrefixTiles, right)
+             - raw_slots_before(RawPrefixTiles, q, left - 2 * RawPrefixTiles, right);
+    }
+
+    // Single-K-tile stripes store only live Q tiles at the end of the sequence.
+    CUTLASS_HOST_DEVICE static constexpr int short_slots_before(int n, int q_tiles, int crossing) {
+        int const previous = n > 0 ? n - 1 : 0;
+        int const full_boundaries = (q_tiles - crossing) / 2;
+        int const full = previous < full_boundaries ? previous : full_boundaries;
+        return full * crossing + (previous - full) * (q_tiles - full - previous - 1);
+    }
+};
 
 struct Flash_bwd_params : public Flash_fwd_params {
     using index_t = int64_t;
@@ -251,6 +301,7 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
     bool deterministic;
     index_t dq_accum_split_stride;
+    D256LocalDqWorkspace local_dq;
 };
 
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
@@ -298,8 +349,17 @@ void launch_d256_ordered_sum(float* destination, float const* source, int elemen
 
 template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA=false>
 void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream);
+#ifdef USE_PPU
+// Resident blocks per CU for the hd256 decode instances (1, 4 and 8 warps).
+// For base <= slots, reserving eleven waves lets integer rounding lose
+// less than one tenth of the available positions at the end of the search.
+constexpr int kDecodeSearchWaves = 11;
+inline int decode_blocks_per_cu(int block_m) { return block_m == 16 ? 16 : block_m == 64 ? 4 : 2; }
+void prepare_decode_dynamic_split(Flash_fwd_params const& params, hggcStream_t stream,
+                                  int block_m, bool upstream_nosplit, int* splits);
+#endif
 void prepare_varlen_num_blocks(Flash_fwd_params &params, hggcStream_t stream, bool packgqa, int blockM, int blockN, bool enable_pdl);
 template <int Arch, typename T, int kHeadDim, bool Has_softcap>
 void run_mha_bwd_(Flash_bwd_params &params, hggcStream_t stream);
 template <typename T, typename Tpartial, int kBlockK>
-void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl);
+void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl, int combine_q);

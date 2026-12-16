@@ -43,6 +43,8 @@ using namespace cute;
 namespace flash {
 
 inline bool should_use_decoupled_pipeline(Flash_fwd_params const& p) {
+    // The decode worklist was built for the selected M16/M64/M128 tile.
+    if (p.prepared_decode_tiles) { return false; }
     bool const paged = p.page_table != nullptr;
     bool const has_cu_q = p.cu_seqlens_q != nullptr;
     bool const has_cu_k = p.cu_seqlens_k != nullptr;
@@ -127,10 +129,12 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , class QsaConfig = flash::QsaConfig
           , bool UseDecoupled = false
           , bool TeamPingPong = false
+          , bool PreparedDecode = false
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
           , bool D256Team = false
           , bool D256Packed = false
           , bool D256LateQkRelease = false
+          , bool D256HeadPairs = false
 #endif
           >
 #else
@@ -143,6 +147,21 @@ void
 #endif
 run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
+    // Only the opted-in BF16 hd256 decode call carries a compact worklist.
+    // Other phases instantiate their existing scheduler.
+    if constexpr (!PreparedDecode && Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+                  && cute::is_same_v<Element, cutlass::bfloat16_t> && Varlen && PackGQA
+                  && PagedKVNonTMA && !Is_QSA && !AppendKV && !Has_softcap && !Is_local && !UseDecoupled) {
+        if (params.prepared_decode_tiles) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, true>(params, stream);
+        }
+    }
     static_assert(!QsaConfig::M || (Is_QSA && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
                   "QSA configurations require packed hdim256 QSA");
@@ -165,7 +184,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
         if constexpr (D256Team) {
             static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256 && ClusterM == 1
-                && Is_causal && (!D256Packed || Varlen)
+                && (Is_causal || !Varlen) && (!D256Packed || Varlen)
                 && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
             return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
         } else
@@ -173,6 +192,13 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
+        } else if constexpr (Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+                             && cute::is_same_v<Element, cutlass::bfloat16_t>
+                             && kBlockM128 && PagedKVNonTMA && Varlen && PackGQA
+                             && !Is_QSA && !AppendKV && !Has_softcap && !Is_local && !UseDecoupled) {
+            // The same eight-warp tile accepts both Split and NoSplit.
+            // Keeping N=48 preserves the paged hd256 KV load layout.
+            return std::tuple<int, int, int, int, bool>{128, 48, 8, 1, true};
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
         } else if constexpr (UseDecoupled) {
             return tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV);
@@ -243,7 +269,8 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
         // on PPU, we implement DynamicPersistentTileSchedulerSM80 for Varlen situation, with much simpler logic and less vreg usage,
         // which solved the vreg spill problem caused by FA3 original VarlenDynamicPersistentTileScheduler.
-        flash::DynamicPersistentTileSchedulerSM80<Varlen, Split, PackGQA, kBlockM, Is_QSA>,
+        std::conditional_t<PreparedDecode, flash::PreparedDecodeScheduler<Split, kBlockM>,
+            flash::DynamicPersistentTileSchedulerSM80<Varlen, Split, PackGQA, kBlockM, Is_QSA>>,
 #else
         flash::VarlenDynamicPersistentTileScheduler<kBlockM, CollectiveMainloop::NumMmaThreads, NumProducerThreads, Split, PackGQA, Arch >= 90 /*WarpSpecialized*/>,
 #endif
@@ -285,7 +312,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
     using AttnKernel = std::conditional_t<D256Team,
-        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256Packed, D256LateQkRelease>>,
+        flash::enable_sm89<flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256Packed, D256LateQkRelease, D256HeadPairs>>,
         RegularAttnKernel>;
 #else
     using AttnKernel = RegularAttnKernel;
@@ -388,7 +415,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         params.is_varlen_q /* varlen_q */, params.total_q / params.b < 0.5 * params.seqlen_q /* extreme_varlen_q */,
 #endif
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
-        num_blocks_m, D256Team ? params.h / 4 : (!PackGQA ? params.h : params.h_k), params.b, params.num_splits,
+        num_blocks_m, D256Team ? params.h / (D256HeadPairs ? 2 : 4) : (!PackGQA ? params.h : params.h_k), params.b, params.num_splits,
 #else
         num_blocks_m, !PackGQA ? params.h : params.h_k, params.b, params.num_splits,
 #endif
@@ -419,7 +446,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
     if constexpr (D256Team) {
         // Packed grids can compact to z=1. Larger non-compacted grids need the general scheduler.
-        if (grid_dims.z > 65535) { return false; }
+        if (grid_dims.y > 65535 || grid_dims.z > 65535) { return false; }
     }
 #endif
     dim3 block_dims = AttnKernel::get_block_shape();
@@ -650,12 +677,60 @@ bool launch_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     // work for the smaller persistent CTA to hide its setup cost.
     bool const prefer_persistent = packed_sequences && p.seqlen_q <= 1024
         && p.seqlen_k <= 1024 && (p.b >= 32 || p.cu_seqlens_q != p.cu_seqlens_k);
+    // Prefer automatic PackGQA when a mostly empty 64-row tile would
+    // reload the same K/V for each Q head. Respect explicit unpacked calls.
+    if (p.pack_gqa && p.b > 1) {
+        // Four packed CTAs fit per SM. Below two full 64-row tiles
+        // per KV head, a long scan needs more parallel Q heads.
+        int const waves = p.seqlen_q < 16 && p.seqlen_k > 1024 ? 2 : 1;
+        if (p.seqlen_q <= 32 && int64_t(p.b) * p.h >= 4 * waves * p.num_sm) {
+            return false;
+        }
+        // With two Q tiles and four heads per CTA, a nearly empty
+        // second tile is expensive if at least 1/8 of the grid is idle.
+        if (fixed_batch && p.seqlen_q > 64 && p.seqlen_q <= 72) {
+            int64_t const blocks = int64_t(p.b) * (p.h / 4) * 2;
+            if (p.num_sm > 0 && blocks > 3LL * p.num_sm) {
+                int64_t const capacity = (blocks + p.num_sm - 1) / p.num_sm * p.num_sm;
+                if (8 * blocks <= 7 * capacity) { return false; }
+            }
+        }
+        if (fixed_batch && p.b >= 8 && p.seqlen_q > p.seqlen_k && p.seqlen_k <= 128) {
+            return false;
+        }
+        // For short THD batches, pack a sparse second or third tile.
+        // Small batches still benefit from parallel Q heads.
+        if (packed_sequences && p.b >= 8 && p.seqlen_q > 64 && p.seqlen_q <= 2 * 64 + 16
+            && (p.seqlen_q - 1) % 64 < (p.b >= 16 ? 32 : 8)) {
+            return false;
+        }
+        // Estimate boundary waste without reading cu_seqlens back from the device.
+        constexpr int64_t kShortRows = 256;
+        if (packed_sequences && p.seqlen_q > 1024
+            && p.total_q - p.seqlen_q <= kShortRows * (p.b - 1)
+            && int64_t(p.seqlen_q) * p.seqlen_k <= kShortRows * kShortRows * p.b) {
+            // The compact grid maps each first tile directly. In large batches,
+            // a mean above half a Q tile can hide many partial second tiles.
+            // Require more full 64x48 tiles to cover the additional work.
+            int64_t const rows = p.total_q - p.seqlen_q;
+            int64_t const count = p.b - 1;
+            int64_t const tiles = int64_t(p.seqlen_q / 64) * (p.seqlen_k / 48);
+            bool const small_batch = p.b <= 2 * p.num_sm;
+            int64_t const min_tiles = small_batch && rows > 48 * count ? 12
+                : !small_batch && rows > 32 * count ? 17 : 14;
+            bool const keep_teams = p.seqlen_q == p.seqlen_k && p.total_q == p.total_k
+                && rows >= 24 * count && rows <= 64 * count && tiles >= min_tiles * p.b;
+            if (!keep_teams) { return false; }
+        }
+    }
+    bool const bidirectional = single_sequence && !p.cu_seqlens_q && !p.is_causal
+        && p.seqlen_q >= 2048 && p.window_size_right == p.seqlen_q - 1;
     if (!(p.v_dim_stride == 1
-            && (p.is_causal || singleton) && !p.is_local
+            && (p.is_causal || singleton || bidirectional) && !p.is_local
             && (single_sequence || packed_sequences || fixed_batch)
             && !prefer_persistent
             && p.seqlen_q > 0 && p.seqlen_k > 0
-            && p.window_size_left == p.seqlen_k - 1 && p.window_size_right == 0
+            && p.window_size_left == p.seqlen_k - 1 && (p.window_size_right == 0 || bidirectional)
             && p.p_dropout == 1.f && p.softcap == 0.f && p.num_splits == 1
             && !p.page_table && !p.seqused_q && !p.seqused_k && !p.is_qsa
             && !p.leftpad_k && !p.kv_batch_idx && !p.attention_chunk
@@ -677,18 +752,29 @@ bool launch_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
         return false;
     }
 
-    auto launch = [&](auto varlen, auto packed, auto late_qk_release) {
+    auto launch = [&](auto varlen, auto packed, auto late_qk_release, auto causal, auto head_pairs) {
         return run_flash_fwd<89, 256, 256, 1, Element, Element,
-            true, false, false, decltype(varlen)::value, false, false, 1, false, false,
-            false, false, false, false, false, false, false, flash::QsaConfig, false /*UseDecoupled*/, false /*TeamPingPong*/, true /*D256Team*/,
-            decltype(packed)::value, decltype(late_qk_release)::value>(p, stream);
-    };
-    auto launch_layout = [&](auto late_qk_release) {
-        if (fixed_batch) { return launch(std::false_type{}, std::false_type{}, late_qk_release); }
-        return packed_sequences ? launch(std::true_type{}, std::true_type{}, late_qk_release)
-                                : launch(std::true_type{}, std::false_type{}, late_qk_release);
+            decltype(causal)::value, false, false, decltype(varlen)::value, false, false, 1, false, false,
+            false, false, false, false, false, false, false, flash::QsaConfig, false /*UseDecoupled*/, false /*TeamPingPong*/, false /*PreparedDecode*/, true /*D256Team*/,
+            decltype(packed)::value, decltype(late_qk_release)::value, decltype(head_pairs)::value>(p, stream);
     };
     constexpr int kMinSeqLenForLateQkRelease = 8192;
+    if (p.h % 4 != 0) {
+        if (bidirectional) {
+            return launch(std::false_type{}, std::false_type{}, std::true_type{}, std::false_type{}, std::true_type{});
+        }
+        return p.seqlen_k >= kMinSeqLenForLateQkRelease
+            ? launch(std::false_type{}, std::false_type{}, std::true_type{}, std::true_type{}, std::true_type{})
+            : launch(std::false_type{}, std::false_type{}, std::false_type{}, std::true_type{}, std::true_type{});
+    }
+    if (bidirectional) {
+        return launch(std::false_type{}, std::false_type{}, std::true_type{}, std::false_type{}, std::false_type{});
+    }
+    auto launch_layout = [&](auto late_qk_release) {
+        if (fixed_batch) { return launch(std::false_type{}, std::false_type{}, late_qk_release, std::true_type{}, std::false_type{}); }
+        return packed_sequences ? launch(std::true_type{}, std::true_type{}, late_qk_release, std::true_type{}, std::false_type{})
+                                : launch(std::true_type{}, std::false_type{}, late_qk_release, std::true_type{}, std::false_type{});
+    };
     return p.seqlen_k >= kMinSeqLenForLateQkRelease ? launch_layout(std::true_type{})
                                                     : launch_layout(std::false_type{});
 }

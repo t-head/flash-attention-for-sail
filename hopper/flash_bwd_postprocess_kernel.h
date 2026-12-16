@@ -32,7 +32,8 @@ namespace d256_bwd {
 
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
 #ifdef FLASHATTENTION_D256_BWD
-          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false, bool LocalAccum = false, bool ParallelDq = false, bool CausalDq = true>
+          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false, bool LocalAccum = false, bool ParallelDq = false, bool CausalDq = true,
+          bool FoldLocalDq = false, bool RawLocalDq = false>
 #else
           bool Defer_CVT_HeaddimSwap = false>
 #endif
@@ -122,7 +123,11 @@ public:
                   "Defer_CVT_HeaddimSwap assumes 8 elements per thread and 32 threads per row");
 
     struct CUTE_ALIGNAS(128) SharedStorage {
+#ifdef FLASHATTENTION_D256_BWD
+        cute::array_aligned<ElementAccum, FoldLocalDq ? 0 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+#else
         cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+#endif
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
 #ifndef FLASHATTENTION_DISABLE_SM90
         alignas(16) cutlass::arch::ClusterTransactionBarrier barrier_dQaccum;
@@ -163,6 +168,8 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
         D256PackedBwdPlan const* pack_plan = nullptr;
         int causal_offset = 0;
+        struct NoLocalDq {};
+        [[no_unique_address]] std::conditional_t<FoldLocalDq, D256LocalDqWorkspace, NoLocalDq> local_dq{};
 #endif
     };
 
@@ -186,7 +193,12 @@ public:
     CUTLASS_DEVICE
     void
     operator()(Params const& params, char* smem_buf) {
+        convert(params, smem_buf, blockIdx.z);
+    }
 
+    CUTLASS_DEVICE
+    void
+    convert(Params const& params, char* smem_buf, int bidb) {
         static constexpr int kBlockM = get<0>(TileShape_MK{});
         SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
 
@@ -198,14 +210,86 @@ public:
         int const thread_idx = threadIdx.x;
         int const m_block = blockIdx.x;
         int const bidh = blockIdx.y;
-        int const bidb = blockIdx.z;
 
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
         bool const is_varlen = params.cu_seqlens;
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
 
-        // Step 1: load dQaccum from gmem to smem
+        R2STiledCopydQaccum s2r_tiled_copy_dQaccum;
+        auto s2r_thr_copy_dQaccum = s2r_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+        TiledMma tiled_mma_dQ;
+        Tensor taccdQrdQaccum = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 1, !dQ_swapAB ? 1 : 0>(TileShape_MK{}));
+        Tensor tdQrdQaccum = s2r_thr_copy_dQaccum.retile_D(taccdQrdQaccum);
+
+        // Step 1: load dQaccum, folding local contributions directly in registers.
 #ifdef FLASHATTENTION_D256_BWD
+        auto load_local_dq = [&] {
+            if constexpr (FoldLocalDq) {
+                // The SM80 accumulator layout has one FP32 element per
+                // thread per round. Keep the original K order for each lane.
+                constexpr int elements = kBlockM * kHeadDim;
+                static_assert(!IsSm90 && kBlockM == 64 && kHeadDim == 256);
+                static_assert(elements == kNThreads * CUTE_STATIC_V(size(tdQrdQaccum)));
+                auto const* initial = params.ptr_dQaccum + bidb * get<2>(params.stride_dQaccum)
+                    + int64_t(bidh) * get<1>(params.stride_dQaccum) + int64_t(m_block) * elements;
+                #pragma unroll
+                for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                    tdQrdQaccum(i) = initial[thread_idx + i * kNThreads];
+                }
+                auto const& workspace = params.local_dq;
+                if (workspace.partials) {
+                    int const q_tiles = get<0>(params.shape_dQaccum) / (kBlockM * kHeadDim);
+                    auto const* partials = workspace.partials;
+                    int first_n, end_n, slot;
+                    if constexpr (RawLocalDq) {
+                        int const k_tiles = cute::ceil_div(get<0>(params.shape_dQ), 128);
+                        int const right = workspace.tiles_before_boundary;
+                        int const left = workspace.crossing_tiles;
+                        first_n = max(0, (m_block - left) / 2) + D256LocalDqWorkspace::RawPrefixTiles;
+                        end_n = min(k_tiles, (m_block + right) / 2 + 1);
+                        partials += int64_t(bidh) * workspace.slots_per_boundary * elements;
+                        slot = D256LocalDqWorkspace::raw_tail_slots_before(first_n, q_tiles, left, right)
+                            + m_block - max(0, 2 * first_n - right);
+                    } else if (workspace.stripe_shift > 0) {
+                        constexpr int kBlockN = 128;
+                        int const k_tiles = cute::ceil_div(get<0>(params.shape_dQ), kBlockN);
+                        int const boundary_m = m_block + workspace.tiles_before_boundary;
+                        int const stripe = boundary_m >> (workspace.stripe_shift + 1);
+                        first_n = stripe << workspace.stripe_shift;
+                        int const row = boundary_m - first_n * (kBlockN / kBlockM);
+                        // Each Q tile overlaps at most one stripe boundary.
+                        if (stripe == 0 || first_n >= k_tiles || row >= workspace.crossing_tiles) {
+                            return;
+                        }
+                        end_n = min(k_tiles, first_n + row / 2 + 1);
+                        int const boundaries = (k_tiles - 1) >> workspace.stripe_shift;
+                        partials += (int64_t(bidh) * boundaries + stripe - 1) * workspace.slots_per_boundary * elements;
+                        slot = ((row + 1) / 2) * (row / 2 + 1);
+                    } else {
+                        first_n = max(0, (m_block - workspace.crossing_tiles) / 2) + 1;
+                        end_n = m_block / 2 + 1;
+                        partials += int64_t(bidh) * workspace.slots_per_boundary * elements;
+                        slot = D256LocalDqWorkspace::short_slots_before(
+                            first_n, q_tiles, workspace.crossing_tiles) + m_block - 2 * first_n;
+                    }
+                    for (int n = first_n; n < end_n; ++n) {
+                        auto const* plane = partials + int64_t(slot) * elements;
+                        #pragma unroll
+                        for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                            tdQrdQaccum(i) = __fadd_rn(tdQrdQaccum(i), plane[thread_idx + i * kNThreads]);
+                        }
+                        if constexpr (RawLocalDq) {
+                            slot += min(q_tiles, 2 * (n + 1 - D256LocalDqWorkspace::RawPrefixTiles) + workspace.crossing_tiles)
+                                - max(0, 2 * (n + 1) - workspace.tiles_before_boundary);
+                        } else if (workspace.stripe_shift > 0) {
+                            ++slot;
+                        } else {
+                            slot += min(workspace.crossing_tiles, q_tiles - 2 * n) - 2;
+                        }
+                    }
+                }
+            }
+        };
         if constexpr (OrderedDq) {
             constexpr int parts = 9;
             constexpr int key_tile = 128;
@@ -268,6 +352,8 @@ public:
                 }
             }
             __syncthreads();
+        } else if constexpr (FoldLocalDq) {
+            load_local_dq();
         } else {
             Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                           params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
@@ -338,18 +424,15 @@ public:
 
         // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
 
-        // Step 2: Load dQaccum from smem to register, then convert fp32 -> fp16/bf16
-        R2STiledCopydQaccum s2r_tiled_copy_dQaccum;
-        auto s2r_thr_copy_dQaccum = s2r_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-        Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(sdQaccum);
-        TiledMma tiled_mma_dQ;
-        Tensor taccdQrdQaccum = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 1, !dQ_swapAB ? 1 : 0>(TileShape_MK{}));
-        // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(tiled_mma_dQ); printf("\n"); }
-        // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(tdQsdQaccum); }
-        // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(taccdQrdQaccum); }
-        CUTE_STATIC_ASSERT_V(size(taccdQrdQaccum) == size(tdQsdQaccum));
-        Tensor tdQrdQaccum = s2r_thr_copy_dQaccum.retile_D(taccdQrdQaccum);
-        cute::copy(s2r_tiled_copy_dQaccum, tdQsdQaccum, tdQrdQaccum);
+        // Step 2: convert the FP32 fragment to fp16/bf16.
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (!FoldLocalDq)
+#endif
+        {
+            Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(sdQaccum);
+            CUTE_STATIC_ASSERT_V(size(taccdQrdQaccum) == size(tdQsdQaccum));
+            cute::copy(s2r_tiled_copy_dQaccum, tdQsdQaccum, tdQrdQaccum);
+        }
         #pragma unroll
         for (int i = 0; i < size(taccdQrdQaccum); ++i) { taccdQrdQaccum(i) *= params.softmax_scale; }
         // Convert tdQrdQ from fp32 to fp16
@@ -406,6 +489,22 @@ public:
 };
 
 #ifdef FLASHATTENTION_D256_BWD
+template <class Convert>
+struct FlashAttnBwdPostprocessKvPair {
+    static constexpr int MaxThreadsPerBlock = Convert::MaxThreadsPerBlock;
+    static constexpr int MinBlocksPerMultiprocessor = Convert::MinBlocksPerMultiprocessor;
+    static constexpr int SharedStorageSize = Convert::SharedStorageSize;
+
+    struct Params {
+        typename Convert::Params dk;
+        typename Convert::Params dv;
+    };
+
+    CUTLASS_DEVICE void operator()(Params const& params, char* smem_buf) {
+        Convert{}.convert((blockIdx.z & 1) ? params.dv : params.dk, smem_buf, blockIdx.z >> 1);
+    }
+};
+
 } // namespace d256_bwd
 #endif
 

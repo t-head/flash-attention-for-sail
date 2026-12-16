@@ -47,8 +47,8 @@ struct BwdSmemBudget<89> {
 
 #ifdef FLASHATTENTION_D256_BWD
 namespace d256_bwd {
-#endif
 
+#endif
 template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
 class FlashAttnBwdSm80 {
 
@@ -104,17 +104,22 @@ public:
     using SharedStorage = std::conditional_t<CollectiveMainloop::DirectRowStats,
         SharedStorageWithoutScheduler, SharedStorageWithScheduler>;
 #else
-    struct SharedStorage {
+    struct SharedStorageNoScheduler {
         struct CUTE_ALIGNAS(128) TensorStorage {
             union {
                 typename CollectiveMainloop::TensorStorage mainloop;
                 typename CollectiveEpilogue::TensorStorage epilogue;
             };
         } tensors;
-
-        alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
-
     };
+    struct SharedStorageWithScheduler : SharedStorageNoScheduler {
+        alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
+    };
+    // The single-tile schedulers do not use the smem slot. The 64x128 HD128
+    // tile drops it to keep the complete allocation at 128 KB.
+    using SharedStorage = std::conditional_t<CollectiveMainloop::AliasPdS,
+        SharedStorageNoScheduler, SharedStorageWithScheduler>;
+    static_assert(!CollectiveMainloop::AliasPdS || sizeof(SharedStorage) == 128 * 1024);
 #endif
 
     // Pad the per-block dynamic smem request up to the arch's budget; never shrink below
@@ -210,7 +215,13 @@ public:
         }();
         TileScheduler scheduler(scheduler_storage);
 #else
-        TileScheduler scheduler(reinterpret_cast<typename TileScheduler::SharedStorage*>(&shared_storage.smem_scheduler));
+        TileScheduler scheduler([&] {
+            if constexpr (CollectiveMainloop::AliasPdS) {
+                return static_cast<typename TileScheduler::SharedStorage*>(nullptr);
+            } else {
+                return &shared_storage.smem_scheduler;
+            }
+        }());
 #endif
         // Initialize matmul objects.
         TiledMmadKV tiled_mma_dKV;
@@ -260,6 +271,6 @@ public:
 
 #ifdef FLASHATTENTION_D256_BWD
 } // namespace d256_bwd
-#endif
 
+#endif
 } // namespace flash

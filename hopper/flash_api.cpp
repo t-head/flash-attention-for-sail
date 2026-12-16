@@ -22,6 +22,7 @@
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
 #include "flash_fwd_hd128_dispatch.h"
+#include "decode_scratch.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
@@ -332,11 +333,14 @@ void set_params_dgrad(Flash_bwd_params &params,
     params.dk_head_stride = dk.stride(-2);
     params.dv_head_stride = dv.stride(-2);
 
-    // Q and K/V can have different layouts in the same call.
-    params.do_batch_stride = cu_seqlens_q_d == nullptr ? dout.stride(0) : 0;
-    params.dq_batch_stride = cu_seqlens_q_d == nullptr ? dq.stride(0) : 0;
-    params.dk_batch_stride = cu_seqlens_k_d == nullptr ? dk.stride(0) : 0;
-    params.dv_batch_stride = cu_seqlens_k_d == nullptr ? dv.stride(0) : 0;
+    if (cu_seqlens_q_d == nullptr) {
+        params.do_batch_stride = dout.stride(0);
+        params.dq_batch_stride = dq.stride(0);
+    }
+    if (cu_seqlens_k_d == nullptr) {
+        params.dk_batch_stride = dk.stride(0);
+        params.dv_batch_stride = dv.stride(0);
+    }
 
     params.dq_accum_ptr = dq_accum_d;
     params.dk_accum_ptr = dk_accum_d;
@@ -531,30 +535,37 @@ void run_mha_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     });
 }
 
-void run_mha_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl=false) {
+void run_mha_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl=false,
+                         bool dynamic_decode=false) {
     #ifndef FLASHATTENTION_DISABLE_SPLIT
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     if (params.is_qsa && run_qsa_decode_combine(params, stream)) { return; }
+#endif
+    // Upstream prepare only splits requests whose Q length is at most 16.
+    // Decode prepare can split any request, so its merge must cover the full Q bound.
+    int combine_q = params.seqlen_q;
+#ifdef USE_PPU
+    if (!dynamic_decode && params.num_splits_dynamic_ptr) { combine_q = std::min(combine_q, 16); }
 #endif
     // If hdim is 96 or 192, it's faster to round them to 128 or 256 respectively
     // so that kBlockM is smaller and we have more parallelism.
     if (params.is_fp32) {
         if (params.dv <= 64) {
-            run_mha_fwd_combine_<float, float, 64>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<float, float, 64>(params, stream, enable_pdl, combine_q);
         } else {
-            run_mha_fwd_combine_<float, float, 128>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<float, float, 128>(params, stream, enable_pdl, combine_q);
         }
     } else if (params.is_bf16) {
         if (params.dv <= 64) {
-            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 64>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 64>(params, stream, enable_pdl, combine_q);
         } else {
-            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 128>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::bfloat16_t, float, 128>(params, stream, enable_pdl, combine_q);
         }
     } else {
         if (params.dv <= 64) {
-            run_mha_fwd_combine_<cutlass::half_t, float, 64>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::half_t, float, 64>(params, stream, enable_pdl, combine_q);
         } else {
-            run_mha_fwd_combine_<cutlass::half_t, float, 128>(params, stream, enable_pdl);
+            run_mha_fwd_combine_<cutlass::half_t, float, 128>(params, stream, enable_pdl, combine_q);
         }
     }
     #else
@@ -1054,6 +1065,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         , std::optional<at::Tensor> s_aux_ = {} // (h)
         , bool qsa_allow_aiu = false
         , bool deterministic = false
+        , bool prepare_only = false
+        , std::optional<at::Tensor> scheduler_workspace_ = {}
+        , bool decode = false
         ) {
     CHECK_DEVICE(q);
     // Select Q's device before reading its properties and launching the kernel.
@@ -1505,7 +1519,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 
 #ifdef USE_PPU
     // Keep QSA's host-selected split count instead of recomputing it with the dense heuristic.
-    bool const use_dynamic_split = is_varlen && params.b <= 992 && params.b > 1 && num_splits <= 0
+    bool use_dynamic_split = is_varlen && params.b <= 992 && params.b > 1 && num_splits <= 0
         && !params.is_qsa;
     int const ttl_m = params.seqlen_q * params.h / params.h_k;
     int const m64_cnt = std::max(1, ttl_m / 64);
@@ -1664,6 +1678,156 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
         && !q_v_.has_value() && !s_aux_.has_value();
 #endif
+    // A prepared plan contains immutable per-request splits and their maximum.
+    // Keep the persistent scheduler's 32 atomic counters private to each launch.
+    bool using_prepared_plan = false;
+    bool dynamic_decode = false;
+#ifdef USE_PPU
+    bool const supports_plan = params.arch == 89 && paged_KV && is_varlen
+        && params.is_bf16 && params.d == 256 && params.dv == 256 && !params.is_qsa
+        && !params.knew_ptr && !params.is_local && !params.softcap;
+    TORCH_CHECK(!(prepare_only || scheduler_workspace_.has_value()) || supports_plan,
+                "prepared scheduler requires BF16 paged hd256 attention on SM89");
+    // The caller knows the phase. A short query in a mixed PnD workload is
+    // insufficient to opt in. Respect explicit split/packing and used-Q overrides.
+    dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
+        && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
+    params.prepared_decode_tiles = dynamic_decode;
+    int64_t plan_words = use_dynamic_split ? int64_t(params.b) + 1 : 0;
+    // Preserve the upstream preference for prepare, before replacing it with buffer capacity.
+    bool const upstream_nosplit = params.num_splits == 1;
+    int decode_m = 0;
+    if (dynamic_decode) {
+        // A uniform query contributes exactly Q*G rows. With ragged Q, long
+        // requests may repeat a KV scan even when the ordinary mean fits M.
+        // Estimate the request size seen by an output row (sum(R^2)/sum(R)):
+        // use the longest request once and distribute the remaining rows evenly.
+        // With a tight max_seqlen_q this is a lower bound; a padded bound is a hint.
+        int const group = params.h / params.h_k;
+        double const mean_rows = double(params.total_q) * group / params.b;
+        double const max_rows = double(std::min(params.seqlen_q, params.total_q)) * group;
+        double const tail = max_rows - mean_rows;
+        double const row_weighted_mean = params.b > 1 && mean_rows > 0
+            ? mean_rows + tail * tail / ((params.b - 1) * mean_rows) : mean_rows;
+        // M16 -> M64 also widens the KV tile from 16 to 48, so account for
+        // long requests that would repeat those narrow scans. M64 and M128
+        // share N=48; use the ordinary mean there to avoid padding the MMA rows.
+        decode_m = mean_rows > 64 ? 128 : row_weighted_mean > 16 ? 64 : 16;
+        // Even without device lengths, max Q bounds how many unsplit M128 tasks
+        // can exist. Consider paying for extra M64 KV scans only when even this
+        // upper bound cannot fill one wave of resident M128 blocks.
+        double const requests = double(params.b) * params.h_k;
+        double const max_m128_tasks = requests * std::ceil(max_rows / 128.0);
+        if (decode_m == 128 && upstream_nosplit
+            && max_m128_tasks < params.num_sm * decode_blocks_per_cu(128)) {
+            auto tile_cost = [&](int m) {
+                double const scans = std::ceil(mean_rows / m);
+                double const tasks = requests * scans;
+                double const slots = double(params.num_sm) * decode_blocks_per_cu(m);
+                // A partially filled wave still issues a full M tile. Separately
+                // charge every repeated N48 KV scan at a common reference rate.
+                double const issue = std::ceil(tasks / slots) * (m / 64.0);
+                double const reads = tasks / (double(params.num_sm) * decode_blocks_per_cu(128));
+                return issue + reads;
+            };
+            if (tile_cost(64) < tile_cost(128)) { decode_m = 64; }
+        }
+        params.pack_gqa = true;
+        params.use_kblockm_16 = decode_m == 16;
+        params.use_kblockm_128 = decode_m == 128;
+        params.use_kblockn_16 = decode_m == 16;
+#ifndef FLASHATTENTION_DISABLE_SPLIT
+        // Reserve the same bounded partial storage for every automatic decode plan.
+        // Only prepare sees the active KV lengths and knows which slots it will use.
+        int const slots = params.num_sm * decode_blocks_per_cu(decode_m);
+        int const block_n = decode_m == 16 ? 16 : 48;
+        // Charge for both the KV scan and the serial partial reduction.
+        // For S splits, scan time scales as N/S and combine time as S.
+        // On 890P one dependent N tile costs about eight partial reads, so
+        // their sum is minimized near sqrt(8*N). Retain the hardware limit.
+        // Also bound allocation by expected traffic. For ragged Q a packed
+        // tile averages at least min(G, ceil(M/2)) rows per nonempty request.
+        int64_t const fixed_rows = int64_t(params.seqlen_q) * group;
+        int64_t const m_tiles = std::max<int64_t>(1, (fixed_rows + decode_m - 1) / decode_m);
+        int const min_rows = params.is_varlen_q ? std::min(group, (decode_m + 1) / 2)
+            : std::max(1, int((fixed_rows + m_tiles - 1) / m_tiles));
+        int const traffic_limit = int(int64_t(params.seqlen_k) / (4LL * min_rows));
+        int const k_tiles = int((int64_t(params.seqlen_k) + block_n - 1) / block_n);
+        int const merge_limit = int(std::ceil(std::sqrt(8.0 * k_tiles)));
+        params.num_splits = std::max(1, std::min({256, merge_limit, traffic_limit, k_tiles,
+            (2 * slots + params.h_k - 1) / params.h_k}));
+        // Bound dense FP32 O/LSE scratch before constructing the reusable plan.
+        params.num_splits = flash::bound_decode_scratch_splits(
+            params.num_splits, params.total_q, params.h, params.dv);
+#endif
+        use_dynamic_split = true;
+        // Each request contributes at most one unfinished partition per M tile.
+        // The proportional plan adds at most one resident wave; the alternative
+        // uniform plan has its own wave bound shared with the host allocator.
+        // This bounds the compact task list without inspecting device lengths.
+        int64_t const max_m_tiles = (int64_t(params.total_q) * group
+            + int64_t(params.b) * (decode_m - 1)) / decode_m;
+        int64_t const max_tasks = max_m_tiles * params.h_k
+            + (params.num_splits > 1 ? int64_t(kDecodeSearchWaves) * params.num_sm * decode_blocks_per_cu(decode_m) : 0);
+        TORCH_CHECK(max_tasks <= std::numeric_limits<int>::max(), "decode worklist exceeds scheduler index range");
+        plan_words = ((int64_t(params.b) + 5) / 4) * 4 + max_tasks * 4;
+    }
+    if (supports_plan && (prepare_only || (dynamic_decode && !scheduler_metadata_.has_value()))) {
+        // Returned plans must not expose unwritten padding or spare task capacity.
+        auto plan = prepare_only ? torch::zeros({plan_words}, opts.dtype(torch::kInt32))
+                                 : torch::empty({plan_words}, opts.dtype(torch::kInt32));
+        if (dynamic_decode) {
+            // This also initializes a capacity-one plan. No device-to-host read
+            // is required to select the NoSplit kernel or suppress its combine.
+            prepare_decode_dynamic_split(params, at::cuda::getCurrentCUDAStream().stream(),
+                                         decode_m, upstream_nosplit, plan.data_ptr<int>());
+            CHECK_CUDA_KERNEL_LAUNCH();
+        } else if (use_dynamic_split && params.total_q == 0) {
+            // No Q tiles exist: one split per request and a batch maximum of one.
+            // Do not launch the legacy prepare kernel with zero total work.
+            plan.fill_(1);
+        } else if (use_dynamic_split) {
+            // Use the same tile table and split capacity as the forward dispatch.
+            // At capacity one every request has one split, including decoupled prefill.
+            auto tile = tile_size_fwd_ppu(params.arch, params.d, params.dv,
+                params.is_causal, false, 2, true, true, params.num_splits > 1,
+                false, false, params.pack_gqa, params.use_kblockm_128, params.use_kblockm_16,
+                params.use_kblockn_16 && params.use_kblockm_16,
+                params.page_size % 16 == 0 && !params.leftpad_k && !params.use_kblockm_16);
+            params.tile_count_semaphore = nullptr;
+            params.num_splits_dynamic_ptr = plan.data_ptr<int>();
+            prepare_varlen_num_blocks(params, at::cuda::getCurrentCUDAStream().stream(),
+                                      params.pack_gqa, std::get<0>(tile), std::get<1>(tile), false);
+            CHECK_CUDA_KERNEL_LAUNCH();
+        }
+        if (prepare_only) { return {plan, {}, {}, {}}; }
+        // Normal API calls own the plan for the duration of this invocation.
+        scheduler_metadata_ = plan;
+    }
+    if (supports_plan && scheduler_metadata_.has_value()) {
+        auto const &plan = *scheduler_metadata_;
+        TORCH_CHECK(plan.device() == q.device() && plan.scalar_type() == torch::kInt32
+                    && plan.is_contiguous() && plan.dim() == 1
+                    && plan.numel() == plan_words,
+                    "invalid prepared scheduler metadata");
+        TORCH_CHECK(!dynamic_decode || reinterpret_cast<std::uintptr_t>(plan.data_ptr<int>()) % 16 == 0,
+                    "prepared decode metadata must be 16-byte aligned");
+        tile_count_semaphore = scheduler_workspace_.has_value()
+            ? *scheduler_workspace_ : torch::zeros({32}, opts.dtype(torch::kInt32));
+        TORCH_CHECK(tile_count_semaphore.device() == q.device()
+                    && tile_count_semaphore.scalar_type() == torch::kInt32
+                    && tile_count_semaphore.is_contiguous() && tile_count_semaphore.dim() == 1
+                    && tile_count_semaphore.numel() == 32, "expected 32 zeroed scheduler counters");
+        params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
+        params.num_splits_dynamic_ptr = use_dynamic_split ? plan.data_ptr<int>() : nullptr;
+        params.skip_scheduler_metadata_computation = true;
+        using_prepared_plan = true;
+    }
+    TORCH_CHECK(!scheduler_workspace_.has_value() || using_prepared_plan,
+                "scheduler workspace requires a prepared plan");
+#else
+    TORCH_CHECK(!prepare_only && !scheduler_workspace_.has_value(), "PPU scheduler options require PPU");
+#endif
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN)
@@ -1671,7 +1835,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && params.b > 1 && is_varlen_q == is_varlen_k
         && params.is_causal && params.num_splits == 1 && !use_dynamic_split && !params.is_qsa;
 #endif
-    if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata) {
+    if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata && !using_prepared_plan) {
 #ifdef USE_PPU
         int metadata_size = int(scheduler_needs_semaphore) * 32 + int(use_dynamic_split) * (params.b + 1);
         params.skip_scheduler_metadata_computation = false;
@@ -1945,8 +2109,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             //     params.seqlen_q = total_q;
             // }
             // This will zero out the semaphore if needed
-            run_mha_fwd_combine(params, stream, true /*enable_pdl*/);
-        } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation) {
+            run_mha_fwd_combine(params, stream, true /*enable_pdl*/, dynamic_decode);
+        } else if (scheduler_needs_semaphore && params.skip_scheduler_metadata_computation && !using_prepared_plan) {
             // need to zero out the semaphore in this case
             tile_count_semaphore.index({torch::indexing::Slice(0, 1)}).zero_();
         }
@@ -2066,13 +2230,9 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         TORCH_CHECK(false, "This flash attention build does not support backward.");
     #endif
 
-#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
-    std::optional<at::cuda::CUDAGuard> device_guard;
-    if constexpr (Autograd) {
-        CHECK_DEVICE(q);
-        device_guard.emplace(q.device());
-    }
-#endif
+    CHECK_DEVICE(q);
+    // Select Q's device before reading its properties and launching the kernel.
+    at::cuda::CUDAGuard device_guard{q.device()};
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
@@ -2085,7 +2245,6 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     TORCH_CHECK(out.dtype() == q_type, "query and out must have the same dtype");
     TORCH_CHECK(dout.dtype() == q_type, "query and dout must have the same dtype");
 
-    if constexpr (!Autograd) { CHECK_DEVICE(q); }
     CHECK_DEVICE(k); CHECK_DEVICE(v);
     CHECK_DEVICE(out); CHECK_DEVICE(dout); CHECK_DEVICE(softmax_lse);
 
@@ -2161,7 +2320,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     //   headdim   Arch == 80 (M,N)   Arch >= 89 (M,N)
     //       64       64, 128            64, 128   (softcap: 128, 64)
     //       96       64, 128            64, 128
-    //      128       64,  96            48, 128
+    //      128       64,  96            64, 128
     //      192       64,  64           128, 128
     //      256       64,  64            64, 128
     // The Arch >= 89 hdim128 / hdim256 tiles (kBlockN == 128) turn on the CVT + swizzled smem load
@@ -2173,9 +2332,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const use_cvt_tiles = !is_arch80 && head_size == head_size_rounded && head_size_v == head_size_rounded;
     bool const hdim64_softcap = softcap > 0.0;
     int const kBlockM = head_size_rounded <= 64 ? (hdim64_softcap ? 128 : 64)
-        : (head_size_rounded <= 96 ? 64
-           : (head_size_rounded <= 128 ? (use_cvt_tiles ? 48 : 64)
-              : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64)));
+        : (head_size_rounded <= 128 ? 64
+           : (head_size_rounded <= 192 ? (is_arch80 ? 64 : 128) : 64));
     int const kBlockN = head_size_rounded <= 64 ? (hdim64_softcap ? 64 : 128)
         : (head_size_rounded <= 96 ? 128
            : (head_size_rounded <= 128 ? (use_cvt_tiles ? 128 : 96)
@@ -2285,12 +2443,6 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         dv = torch::empty_like(v);
     }
 
-#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_BWD
-    if constexpr (!Autograd) { device_guard.emplace((char)q.get_device()); }
-#else
-    at::cuda::CUDAGuard device_guard{(char)q.get_device()};
-#endif
-
     auto opts = q.options();
     // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
     // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
@@ -2338,8 +2490,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     constexpr bool unpadded_d256 = false;
 #endif
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = !unpadded_d256 && arch == 89 && use_cvt_tiles
-        && (head_size_rounded == 128 || head_size_rounded == 256);
+    bool const enable_bwd_seqlen_padding = !unpadded_d256 && arch == 89 && use_cvt_tiles && head_size_rounded == 256;
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2363,6 +2514,13 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
             at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
             out_padded.narrow(1, 0, seqlen_q).copy_(out);
             out = out_padded;
+        } else if (head_size == 256 && q_type == torch::kBFloat16 && deterministic
+                   && !is_causal && (window_size_left >= 0 || window_size_right >= 0)
+                   && (reinterpret_cast<uintptr_t>(dout.data_ptr()) % 16 != 0
+                       || dout.stride(-2) % 8 || dout.stride(-3) % 8 || (batch_size > 1 && dout.stride(0) % 8))) {
+            // Full tiles read dO in 16-byte vectors. A contiguous view can
+            // still have an unaligned storage offset.
+            dout = dout.clone(at::MemoryFormat::Contiguous);
         }
     }
     if (enable_bwd_seqlen_padding && total_k > 0) {
@@ -2385,6 +2543,13 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         }
     }
 #endif
+    // The kernels only write the used prefixes.
+    if (seqused_q_.has_value()) { dq.zero_(); }
+    if (seqused_k_.has_value()) {
+        dk.zero_();
+        dv.zero_();
+    }
+
     // Need softmax_d to have total_q_padded_rounded since we want its address to be aligned by 16/8 bytes for TMA / LDG.64
     at::Tensor softmax_d, softmax_lse_log2;
     if (!is_varlen) {
@@ -2413,12 +2578,56 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const phased_d256 = phased_packed_d256 || (d256_training && deterministic
         && (batch_size == 1 ? seqlen_q > d256_fixed_short_max_seqlen
             : (!is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen)));
-    if (!phased_d256 && !is_varlen) {
+    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
+    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    bool const fused_local_kv = arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+        && deterministic && softcap == 0.0 && batch_size == 1
+        && (num_heads == 2 * num_heads_k || num_heads == 4 * num_heads_k)
+        && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
+        && !is_causal && (window_size_left >= 0 || window_size_right >= 0);
+    bool const short_local_replay = fused_local_kv && Autograd && sm_margin == 0
+        && num_heads == 2 && seqlen_k >= 1024 && n_blocks <= 16
+        && window_size_left >= 0 && window_size_left <= 1024 && window_size_right == 0
+        && n_blocks <= (window_size_left + kBlockM - 1) / kBlockM;
+    bool const raw_local_dq = !short_local_replay && Autograd && arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+        && deterministic && softcap == 0.0 && sm_margin == 0 && !is_causal
+        && batch_size == 1 && num_heads <= 2
+        && (num_heads == num_heads_k || (fused_local_kv && seqlen_k <= 2048))
+        && kBlockM == 64 && kBlockN == 128 && head_size == 256 && head_size_v == 256
+        && seqlen_q == seqlen_k && seqlen_k >= 1024 && seqlen_k <= 8192
+        && window_size_left >= 0 && window_size_right >= 0
+        && int64_t(window_size_left) + window_size_right <= 512;
+#else
+    constexpr bool fused_local_kv = false;
+    constexpr bool raw_local_dq = false;
+    constexpr bool short_local_replay = false;
+#endif
+    at::Tensor joined_kv_workspace;
+    uint8_t* joined_kv = nullptr;
+    int64_t const kv_plane_bytes = int64_t(seqlen_k_rounded) * head_size_rounded * num_heads_k * sizeof(float);
+    int64_t const kv_flag_bytes = int64_t(n_blocks) * num_heads_k * sizeof(int);
+    int raw_dq_slots = 0;
+    int const left_tiles = raw_local_dq ? (window_size_left + kBlockM - 1) / kBlockM : 0;
+    int const right_tiles = raw_local_dq ? (window_size_right + kBlockM - 1) / kBlockM : 0;
+    if (raw_local_dq) {
+        raw_dq_slots = D256LocalDqWorkspace::raw_tail_slots_before(n_blocks, m_blocks, left_tiles, right_tiles);
+        dq_accum = torch::empty({int64_t(m_blocks + raw_dq_slots) * num_heads * kBlockM * head_size}, opts.dtype(at::kFloat));
+    } else if (!phased_d256 && !is_varlen) {
         dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     } else if (!phased_d256) {
         dq_accum = torch::empty({num_heads, total_q_padded_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     }
-    if (num_heads_k != num_heads && !phased_d256) {  // MQA / GQA
+    if (fused_local_kv) {
+        // A single wave of short two-head groups needs only two FP32 additions
+        // per element. Otherwise, the first head initializes both tiles.
+        joined_kv_workspace = raw_local_dq
+            ? torch::zeros({2 * kv_plane_bytes}, opts.dtype(at::kByte))
+            : torch::empty({2 * kv_plane_bytes + kv_flag_bytes}, opts.dtype(at::kByte));
+        joined_kv = joined_kv_workspace.data_ptr<uint8_t>();
+    } else if (num_heads_k != num_heads && !phased_d256) {  // MQA / GQA
         if (!is_varlen) {
             dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
@@ -2442,8 +2651,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
                      dq_accum.defined() ? dq_accum.data_ptr() : nullptr,
-                     dk_accum.defined() ? dk_accum.data_ptr() : nullptr,
-                     dv_accum.defined() ? dv_accum.data_ptr() : nullptr,
+                     joined_kv ? joined_kv : (dk_accum.defined() ? dk_accum.data_ptr() : nullptr),
+                     joined_kv ? joined_kv + kv_plane_bytes : (dv_accum.defined() ? dv_accum.data_ptr() : nullptr),
                      softmax_lse.data_ptr(),
                      softmax_d.data_ptr(),
                      /*p_dropout=*/0.f,
@@ -2463,16 +2672,64 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     // params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
     // Will be zero'ed out in the backward preprocess kernel
-    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
-    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
     bool const use_cursor = !d256_training && !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
         && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
     at::Tensor dq_semaphore = use_cursor
         ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
         : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    at::Tensor local_dq_partials;
+    if (raw_local_dq) {
+        auto* const tails = dq_accum.data_ptr<float>() + int64_t(m_blocks) * num_heads * kBlockM * head_size;
+        params.local_dq = {tails, D256LocalDqWorkspace::RawContributions, right_tiles, left_tiles, raw_dq_slots};
+    } else if (Autograd && arch == 89 && q_type == torch::kBFloat16 && head_size == 256 && head_size_v == 256
+        && params.is_local && deterministic && softcap == 0.0 && sm_margin == 0
+        && !is_varlen && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && batch_size == 1 && num_heads <= 8 && seqlen_q == seqlen_k
+        && seqlen_k >= 1024
+        && window_size_left >= 0 && window_size_left <= 1024
+        && window_size_right >= 0 && window_size_right <= 1024) {
+        int const before = (window_size_right + kBlockM - 1) / kBlockM;
+        int const crossing = before + (window_size_left + kBlockM - 1) / kBlockM;
+        // A short two-head group fits on a single wave with one CTA per K tile.
+        if (short_local_replay) {
+            int const slots = D256LocalDqWorkspace::short_slots_before(n_blocks, m_blocks, crossing);
+            local_dq_partials = torch::empty({int64_t(slots) * num_heads * kBlockM * head_size}, opts.dtype(at::kFloat));
+            params.local_dq = {local_dq_partials.data_ptr<float>(), 0, before, crossing, slots};
+        }
+        // Wider overlaps are worth replaying only for smaller head groups.
+        else if (seqlen_k >= 2048 && crossing > 0 && crossing <= 16 && n_blocks > crossing
+            && (num_heads <= 4 || crossing <= 8)) {
+            // For each pair of Q tiles crossing a boundary, the right stripe
+            // contributes one more K tile than for the preceding pair.
+            int const slots = ((crossing + 1) / 2) * (crossing / 2 + 1);
+            constexpr int64_t max_partial_elements = (64 * 1024 * 1024) / sizeof(float);
+            for (int shift = 2; shift <= 8; ++shift) {
+                int const stripe_tiles = 1 << shift;
+                // A Q tile can overlap at most one boundary.
+                if (crossing > 2 * stripe_tiles) { continue; }
+                int const boundaries = (n_blocks - 1) / stripe_tiles;
+                if (boundaries == 0) { break; }
+                int64_t const elements = int64_t(boundaries) * slots * num_heads * kBlockM * head_size;
+                if (elements > max_partial_elements) { continue; }
+                // With long narrow windows, sixteen independent stripes already
+                // cover the ordered writes. Favor fewer boundary fragments.
+                if (crossing <= 8 && n_blocks >= 128 && shift < 8
+                    && int64_t(n_blocks) * num_heads >= 32 * stripe_tiles) { continue; }
+                local_dq_partials = torch::empty({elements}, opts.dtype(at::kFloat));
+                params.local_dq = {local_dq_partials.data_ptr<float>(), shift, before, crossing, slots};
+                break;
+            }
+        }
+    }
+#endif
     at::Tensor dk_semaphore, dv_semaphore;
-    if (num_heads_k != num_heads && params.deterministic && !phased_d256) {
+    if (joined_kv) {
+        if (!raw_local_dq) { params.dk_semaphore = reinterpret_cast<int*>(joined_kv + 2 * kv_plane_bytes); }
+    } else if (num_heads_k != num_heads && params.deterministic && !phased_d256) {
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,
         // so these must start at zero. They also have to outlive this block because the kernel is
         // launched further below.
@@ -3128,7 +3385,10 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "int sm_margin = 0,"
         "Tensor? s_aux = None,"
         "bool qsa_allow_aiu = False,"
-        "bool deterministic = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "bool deterministic = False,"
+        "bool prepare_only = False,"
+        "Tensor(workspace!)? scheduler_workspace = None,"
+        "bool decode = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
