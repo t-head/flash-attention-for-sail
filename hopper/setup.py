@@ -177,6 +177,24 @@ if not SKIP_CUDA_BUILD:
     sources_fwd_sm80 = [f"instantiations/flash_fwd_hdim{hdim}_{dtype}{paged}{split}{softcap}{packgqa}_sm80.cu"
                         for hdim, dtype, split, paged, softcap, packgqa in itertools.product(HEAD_DIMENSIONS_FWD_SM80, DTYPE_FWD_SM80, SPLIT, PAGEDKV, SOFTCAP_ALL, PACKGQA)
                         if not ((packgqa and split) or (dtype == "e4m3" and hdim == 96))]
+    # dv-pair forward instantiations (flash_fwd_hdim{hd}_{hdv}_*.cu), dispatched by flash_api.cpp
+    # whenever headdim_q != headdim_v. With softcap enabled the per-headdim *_softcapall_sm80.cu
+    # aggregate TUs already #include every pair file of that headdim (plain and softcap, for each
+    # split / paged / packgqa combination), so the pairs are compiled there. With
+    # FLASH_ATTENTION_DISABLE_SOFTCAP=TRUE the aggregate TUs are not generated (SOFTCAP_ALL == [""])
+    # and only single-headdim sources are listed, leaving the pair symbols undefined at import
+    # time. List the pair files explicitly in that configuration, with the same feature filters
+    # as the single-headdim sources (the 64/256 and 64/512 pairs have no e4m3 instantiation).
+    HEAD_DIM_PAIRS_SM80 = (
+        ([("64", "256"), ("64", "512")] if not DISABLE_HDIM64 else [])
+        + ([("192", "128")] if not DISABLE_HDIM192 else [])
+    )
+    if DISABLE_SOFTCAP:
+        sources_fwd_sm80 += [
+            f"instantiations/flash_fwd_hdim{hd}_{hdv}_{dtype}{paged}{split}{packgqa}_sm80.cu"
+            for (hd, hdv), dtype, split, paged, packgqa in itertools.product(HEAD_DIM_PAIRS_SM80, DTYPE_FWD_SM80, SPLIT, PAGEDKV, PACKGQA)
+            if not ((packgqa and split) or (dtype == "e4m3" and hd == "64"))
+        ]
     sources_bwd_sm80 = [f"instantiations/flash_bwd_hdim{hdim}_{dtype}{softcap}_sm80.cu"
                         for hdim, dtype, softcap in itertools.product(HEAD_DIMENSIONS_BWD, DTYPE_BWD, SOFTCAP)]
 
