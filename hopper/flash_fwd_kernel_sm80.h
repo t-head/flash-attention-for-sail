@@ -235,7 +235,7 @@ public:
             bool const valid = [&] {
                 if constexpr (CollectiveMainloop::DoubleVHd64) {
                     return mainloop.mma_hd64_team(p, output, softmax, tid, lengths, coord,
-                                                 storage, team, partner_m, odd_head);
+                                                 storage, team);
                 } else {
                     return mainloop.mma_hd128_team(p, output, softmax, tid, lengths, coord,
                                                   storage, team, partner_m, odd_head);

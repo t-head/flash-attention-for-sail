@@ -505,7 +505,8 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static_assert(sizeof(T) == 2 || sizeof(T) == 1, "Only 16bit and 8bit are supported");
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) \
+    && defined(FLASHATTENTION_ENABLE_SM80_HD64_TEAM)
     // Opt-in until broader shape/hardware coverage is available. Unsupported inputs
     // retain the existing dispatch, including odd lengths and all other dtypes.
     if constexpr (Arch == 80 && kHeadDim == 64 && kHeadDimV == 64
