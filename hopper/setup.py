@@ -188,6 +188,18 @@ if not SKIP_CUDA_BUILD:
         + (sources_fwd_sm80 if not DISABLE_SM8x else [])
         + (sources_bwd_sm80 if not DISABLE_SM8x else [])
     )
+    ppu_archs = set(os.environ.get("FLASH_ATTN_PPU_ARCHS", "ppu_10;ppu_15").split(";"))
+    unsupported = ppu_archs - {"ppu_10", "ppu_15", "sm_80", "sm_89"}
+    if unsupported:
+        raise ValueError(f"Unsupported PPU architectures: {sorted(unsupported)}")
+    has_sm80 = not DISABLE_SM80 and bool(ppu_archs & {"ppu_10", "sm_80"})
+    has_sm89 = not DISABLE_SM89 and bool(ppu_archs & {"ppu_15", "sm_89"})
+    if not (has_sm80 or has_sm89):
+        raise ValueError("All requested PPU architectures are disabled")
+    if has_sm89 and not DISABLE_SM8x and DISABLE_SM90 and not DISABLE_LOCAL and not FA3_HLLM_BUILD:
+        sources += ["flash_fwd_d512_swa.cu"]
+    else:
+        feature_args.append("-DFLASHATTENTION_DISABLE_D512_SWA")
     if not DISABLE_SPLIT:
         sources += ["flash_fwd_combine.cu"]
     sources += ["flash_prepare_scheduler.cu"]
@@ -229,15 +241,20 @@ if not SKIP_CUDA_BUILD:
         "--compress-all",
     ]
 
-    cc_flag = []
-    cc_flag.append("-arch=ppu_10")
-    cc_flag.append("-arch=ppu_15")
+    # Repeated -arch options can select only one device pass. Generate an
+    # explicit image for each target when building the mixed PPU wheel.
+    if has_sm80 and has_sm89:
+        cc_flag = ["-gencode=arch=compute_80,code=sm_80a", "-gencode=arch=compute_89,code=sm_89"]
+    else:
+        cc_flag = ["-arch=sm_89" if has_sm89 else "-arch=ppu_10"]
 
     ext_modules.append(
         CUDAExtension(
             name=f"{PACKAGE_NAME}._C",
             sources=sources,
             include_dirs=include_dirs,
+            libraries=["hggcrt1"] if USE_PPU else [],
+            library_dirs=[str(Path(os.environ["PPU_SDK"]) / "lib")] if USE_PPU else [],
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
                 "cxx": ["-O3", "-std=c++17", "-DPy_LIMITED_API=0x03090000"] + feature_args,
