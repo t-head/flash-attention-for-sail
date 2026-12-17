@@ -1,8 +1,33 @@
 #pragma once
 
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-#include <cmath>
+#ifdef USE_PPU
 #include "flash.h"
+
+// For the SM89 HD64 two-warp tile, doubling the query rows per CTA halves
+// the number of K/V scans. Measure the span of the strided rows so that
+// compact per-head storage and padded layouts are treated independently.
+inline bool should_use_hd64_wide_q(Flash_fwd_params const& p) {
+    if (p.arch != 89 || p.d_rounded != 64 || p.dv_rounded != 64 ||
+        p.is_e4m3 || p.softcap != 0.f || p.num_sm <= 0) {
+        return false;
+    }
+    // Empirical crossover for the combined K/V address span, in bytes.
+    constexpr int64_t min_span = 1LL << 30;
+    if (int64_t(p.seqlen_k) * (p.k_row_stride + p.v_row_stride) * 2 < min_span) {
+        return false;
+    }
+    // Both tiles sustain 16 resident warps per CU. Keep the smaller tile if
+    // rounding up the last query block would add a wave of work.
+    auto waves = [&](int rows, int ctas_per_sm) {
+        int64_t const blocks = int64_t(p.b) * p.h * ((int64_t(p.seqlen_q) + rows - 1) / rows);
+        int64_t const capacity = int64_t(p.num_sm) * ctas_per_sm;
+        return (blocks + capacity - 1) / capacity;
+    };
+    return waves(128, 4) == waves(64, 8);
+}
+
+#if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+#include <cmath>
 
 inline bool should_use_hd128_team(Flash_fwd_params const& p) {
     if (p.arch != 89 || p.is_e4m3 || p.d != 128 || p.dv != 128) { return false; }
@@ -79,3 +104,4 @@ inline bool should_use_hd128_paged_team(Flash_fwd_params const& p) {
 }
 
 #endif
+#endif  // USE_PPU
