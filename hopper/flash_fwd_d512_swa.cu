@@ -70,6 +70,7 @@ __device__ __forceinline__ int d512_staged_start(int q_start, int batch) {
 
 using BF16 = cutlass::bfloat16_t;
 
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
 template <bool Transpose, bool AOperand>
 __device__ __forceinline__ void read_matrix(uint32_t (&out)[4], int addr) {
     constexpr int lbo = AOperand || Transpose ? 1 : 64;
@@ -161,6 +162,8 @@ __device__ __forceinline__ void load_paged_tile(
     cute::cp_async_fence();
 }
 
+#endif
+
 __device__ __forceinline__ int find_query_batch(int const* cu_q, int batch, int query) {
     int lo = 0, hi = batch;
     while (lo + 1 < hi) {
@@ -174,7 +177,8 @@ __device__ __forceinline__ int find_query_batch(int const* cu_q, int batch, int 
 template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false, bool SplitKV = false>
 __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     static_assert(!DirectPaged || Paged);
-    static_assert(!SplitKV || DirectPaged);
+    static_assert(!SplitKV || Paged);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     int const tid = threadIdx.x;
     int const lane = tid % 32;
     int const warp = __ppu_read_firstlane(tid / 32);
@@ -400,12 +404,22 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     auto final_scale = [&] {
         if constexpr (SplitKV) { return softmax.finalize(); }
         if (!p.sink) { return softmax.finalize(); }
-        typename flash::Softmax<2>::TensorT sink;
+        // Include the sink in the maximum. The sink contributes to the
+        // denominator only, so the numerator needs the same key rescaling.
+        flash::SumOp<float> sum_op;
+        flash::quad_allreduce_(softmax.row_sum, softmax.row_sum, sum_op);
+        flash::Softmax<2>::TensorT scales;
         #pragma unroll
         for (int row = 0; row < 2; ++row) {
-            sink(row) = p.sink[q_head0 + row * 8];
+            float const key_max = softmax.row_max(row) * (softmax.softmax_scale_log2 * float(M_LN2));
+            float const sink = p.sink[q_head0 + row * 8];
+            float const maximum = fmaxf(key_max, sink);
+            float const key_scale = expf(key_max - maximum);
+            float const sum = softmax.row_sum(row) * key_scale + expf(sink - maximum);
+            scales(row) = key_scale / sum;
+            softmax.row_sum(row) = maximum + __logf(sum);
         }
-        return softmax.finalize_aux(sink);
+        return scales;
     }();
     softmax.rescale_o(out_acc, final_scale);
     if (d_half == 0 && (lane % 4) == 0) {
@@ -444,13 +458,19 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
             out[i] = reinterpret_cast<uint4 const*>(shared)[i];
         }
     }
+#else
+    // Keep the same entry points in each device image of a mixed wheel.
+    CUTE_INVALID_CONTROL_PATH("D512 SWA requires PPU0015");
+#endif
 }
+
 // Each batch stages only the union of its exact sliding windows. Inactive
 // rows are outside the staged length and the AIU pads the final tile.
-template <int WindowLeft, bool VarlenQ>
+template <int WindowLeft, bool VarlenQ, typename Element>
 __global__ void gather_active_suffix(D512SwaParams p, uint16_t* k_dst, uint16_t* v_dst) {
     constexpr int Rows = kD512GatherRows;
-    constexpr int VectorsPerRow = kDim / 8;
+    constexpr int ElementsPerCopy = sizeof(Element) / sizeof(uint16_t);
+    constexpr int CopiesPerRow = kDim / ElementsPerCopy;
     int b = blockIdx.y;
     int row_base = blockIdx.x * Rows;
     if constexpr (VarlenQ) {
@@ -475,19 +495,18 @@ __global__ void gather_active_suffix(D512SwaParams p, uint16_t* k_dst, uint16_t*
     if (row_base >= active) { return; }
     int const shift = p.page_size == 64 ? 6 : 7;
     auto const* table = p.page_table + int64_t(b) * p.page_table_stride;
-    #pragma unroll
-    for (int i = threadIdx.x; i < Rows * VectorsPerRow; i += blockDim.x) {
-        int const row = row_base + i / VectorsPerRow;
+    for (int i = threadIdx.x; i < Rows * CopiesPerRow; i += blockDim.x) {
+        int const row = row_base + i / CopiesPerRow;
         if (row < active) {
             int const token = start + row;
             int const page = table[token >> shift];
             int const in_page = token & (p.page_size - 1);
-            int const col = (i % VectorsPerRow) * 8;
+            int const col = (i % CopiesPerRow) * ElementsPerCopy;
             auto const* k = p.k + int64_t(page) * p.k_page_stride + int64_t(in_page) * p.k_token_stride + col;
             auto const* v = p.v + int64_t(page) * p.v_page_stride + int64_t(in_page) * p.v_token_stride + col;
             int64_t const dst = (int64_t(dst_start) + row) * kDim + col;
-            *reinterpret_cast<uint4*>(k_dst + dst) = *reinterpret_cast<uint4 const*>(k);
-            *reinterpret_cast<uint4*>(v_dst + dst) = *reinterpret_cast<uint4 const*>(v);
+            *reinterpret_cast<Element*>(k_dst + dst) = *reinterpret_cast<Element const*>(k);
+            *reinterpret_cast<Element*>(v_dst + dst) = *reinterpret_cast<Element const*>(v);
         }
     }
 }
@@ -589,20 +608,19 @@ void launch_d512_paged(D512SwaParams const& inputs, hggcStream_t stream) {
     kernel<<<grid, kThreads, kSmemBytes, stream>>>(inputs);
 }
 
-template <int WindowLeft>
-void launch_d512_staged(D512SwaParams inputs, uint16_t* k, uint16_t* v, hggcStream_t stream) {
+template <int WindowLeft, typename Element>
+void stage_d512_suffix(D512SwaParams& inputs, uint16_t* k, uint16_t* v, hggcStream_t stream) {
     if (inputs.cu_q) {
         int const rows = d512_swa_workspace_tokens(inputs.total_q, inputs.batch);
-        gather_active_suffix<WindowLeft, true><<<rows / kD512GatherRows, kThreads, 0, stream>>>(inputs, k, v);
+        gather_active_suffix<WindowLeft, true, Element><<<rows / kD512GatherRows, kThreads, 0, stream>>>(inputs, k, v);
     } else {
         dim3 grid((inputs.q_length + WindowLeft + kD512GatherRows - 1) / kD512GatherRows, inputs.batch);
-        gather_active_suffix<WindowLeft, false><<<grid, kThreads, 0, stream>>>(inputs, k, v);
+        gather_active_suffix<WindowLeft, false, Element><<<grid, kThreads, 0, stream>>>(inputs, k, v);
     }
     inputs.k = k;
     inputs.v = v;
     inputs.k_token_stride = kDim;
     inputs.v_token_stride = kDim;
-    launch_d512_paged<WindowLeft, false>(inputs, stream);
 }
 
 template <int WindowLeft>
@@ -612,25 +630,35 @@ void launch_d512_packed(D512SwaParams const& inputs, hggcStream_t stream) {
 }
 
 template <int WindowLeft>
-void launch_d512(D512SwaParams const& inputs, void* workspace, hggcStream_t stream) {
-    if (inputs.num_splits > 1) {
+void launch_d512(D512SwaParams inputs, void* workspace, bool aligned, hggcStream_t stream) {
+    bool const split = inputs.num_splits > 1;
+    if (split) {
         bool const valid = inputs.page_table && inputs.partial_o && inputs.partial_lse
             && inputs.q_length <= kD512DirectPagedMaxQueries && d512_valid_split_count(inputs.num_splits);
         CHECK_CUDA(valid ? hggcSuccess : hggcErrorInvalidValue);
-        launch_d512_paged<WindowLeft, true, true>(inputs, stream);
-        switch (inputs.num_splits) {
-            case 2: launch_d512_merge<2>(inputs, stream); break;
-            case 4: launch_d512_merge<4>(inputs, stream); break;
-            case 8: launch_d512_merge<8>(inputs, stream); break;
-        }
-    } else if (!inputs.page_table) {
+    }
+    if (!inputs.page_table) {
         launch_d512_packed<WindowLeft>(inputs, stream);
-    } else if (workspace) {
+        return;
+    }
+    if (workspace) {
         auto* k = static_cast<uint16_t*>(workspace);
         auto* v = k + d512_swa_workspace_tokens(inputs.total_q, inputs.batch) * kDim;
-        launch_d512_staged<WindowLeft>(inputs, k, v, stream);
+        if (aligned) {
+            stage_d512_suffix<WindowLeft, uint4>(inputs, k, v, stream);
+        } else {
+            stage_d512_suffix<WindowLeft, uint16_t>(inputs, k, v, stream);
+        }
+        if (split) { launch_d512_paged<WindowLeft, false, true>(inputs, stream); }
+        else { launch_d512_paged<WindowLeft, false>(inputs, stream); }
     } else {
-        launch_d512_paged<WindowLeft, true>(inputs, stream);
+        if (split) { launch_d512_paged<WindowLeft, true, true>(inputs, stream); }
+        else { launch_d512_paged<WindowLeft, true>(inputs, stream); }
+    }
+    switch (inputs.num_splits) {
+        case 2: launch_d512_merge<2>(inputs, stream); break;
+        case 4: launch_d512_merge<4>(inputs, stream); break;
+        case 8: launch_d512_merge<8>(inputs, stream); break;
     }
 }
 
@@ -672,10 +700,11 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hgg
     inputs.partial_lse_split_stride = params.lseaccum_split_stride;
     inputs.partial_lse_batch_stride = params.lseaccum_batch_stride;
     inputs.partial_lse_head_stride = params.lseaccum_head_stride;
+    bool const aligned = !params.page_table || d512_paged_kv_aligned(params);
     if (params.window_size_left == 511) {
-        flash_d512_detail::launch_d512<511>(inputs, workspace, stream);
+        flash_d512_detail::launch_d512<511>(inputs, workspace, aligned, stream);
     } else {
-        flash_d512_detail::launch_d512<512>(inputs, workspace, stream);
+        flash_d512_detail::launch_d512<512>(inputs, workspace, aligned, stream);
     }
 }
 #endif

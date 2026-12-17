@@ -5,16 +5,28 @@ one KV head, D512/V512, left window 511 or 512, and page sizes 64 or 128.
 
 | Input | KV access |
 | --- | --- |
-| Paged, up to four query positions per request | Direct paged reads with cached K/V page translation |
+| Paged, up to four query positions per request, aligned K/V | Direct paged reads with cached K/V page translation |
+| Paged, unaligned K/V | Gather only the active suffix using BF16 loads |
 | Paged, more than four positions | Gather the active suffix into a temporary buffer |
 | Packed variable-length K/V | Packed AIU kernel |
 
 For variable-length queries, dispatch uses the supplied maximum query length.
-Each 32-key block spans at most two pages. AIU loads its contiguous prefix;
+Direct reads require 16-byte alignment of the base address and all page and
+token strides for both K and V. The fallback stages at most the current
+query length plus the left window per request, independent of cache capacity.
+It supports the same split counts for short queries.
+
+The softmax scale must be positive and finite after FP32 conversion to
+base 2. Sink normalization uses the larger of the maximum scaled score
+and the FP32 sink. The sink contributes only to the denominator. A
+caller-provided output that overlaps Q, K or V is copied back after all
+attention reads complete. Unused query positions retain their original
+values, including when packed K/V is empty.
+
+Each 32-key block spans at most two pages. AIU loads its contiguous prefix and
 eight threads per remaining key issue 16-byte asynchronous copies with reused
 addresses. Page IDs are shared between K and V. Invalid keys are zero-filled,
-and unused page-table entries are not read. The loader preserves the attention
-math, traversal, rounding and synchronization of baseline `6475ff7`.
+and unused page-table entries are not read.
 
 ## Split-KV for short paged decode
 
@@ -58,7 +70,7 @@ python -m pytest -q hopper/test_mimo_d512_swa.py hopper/test_flash_attn.py::test
 
 Restart workers and recapture CUDA Graphs when changing the compiled extension.
 Short direct decode launches `d512_swa_fwd` and, when split, `d512_swa_merge`.
-Longer paged queries also launch `gather_active_suffix`.
+Unaligned paged K/V and longer paged queries also launch `gather_active_suffix`.
 
 For B32 × Q4, KV16384/page64, native attention timing is **100.75 µs / 20.58% MFU**
 using 415 TF/s, versus 154.84 µs for the original hybrid. See the

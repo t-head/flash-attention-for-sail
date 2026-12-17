@@ -249,3 +249,109 @@ def test_mimo_invalid_split_kv(queries, splits):
             q, k, k, cache_seqlens=lengths, page_table=table,
             causal=True, window_size=(512, 0), num_splits=splits,
         )
+
+
+@pytest.fixture
+def d512_fwd():
+    if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
+        pytest.skip("requires an M890P")
+    from flash_attn_interface import flash_attn_3_cuda
+
+    def forward(q, k, v, **kwargs):
+        kwargs.setdefault("softmax_scale", 512 ** -0.5)
+        kwargs.setdefault("num_splits", 1)
+        return flash_attn_3_cuda.fwd(
+            q, k, v, window_size_left=512, window_size_right=0, is_causal=True, **kwargs,
+        )[:2]
+
+    return forward
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.125, float("nan"), float("inf"), 1e-60, 3e38, 1e100])
+def test_d512_invalid_scale(d512_fwd, scale):
+    q = torch.zeros(1, 1, 64, 512, device="cuda", dtype=torch.bfloat16)
+    k = q.new_zeros((1, 64, 1, 512))
+    with pytest.raises(RuntimeError, match="D512 softmax_scale"):
+        d512_fwd(q, k, k, softmax_scale=scale,
+                 page_table=torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+                 seqused_k=torch.tensor([17], device="cuda", dtype=torch.int32))
+
+
+@pytest.mark.parametrize("splits", [1, 2, 8])
+def test_d512_extreme_sink(d512_fwd, splits):
+    # All key logits are zero. For each head, O = 513 / (513 + exp(sink)).
+    q = torch.zeros(1, 1, 64, 512, device="cuda", dtype=torch.bfloat16)
+    k = q.new_zeros((9, 64, 1, 512))
+    v = torch.ones_like(k)
+    sink = torch.tensor([-100., 0., 6., 10., 20., 80., 100., 1e30], device="cuda").repeat(8)
+    out, lse = d512_fwd(q, k, v, s_aux=sink, num_splits=splits,
+                        page_table=torch.arange(9, device="cuda", dtype=torch.int32)[None],
+                        seqused_k=torch.tensor([513], device="cuda", dtype=torch.int32))
+    ref_lse = torch.logaddexp(torch.tensor(513.).log(), sink.cpu())
+    ref_out = 513 * torch.exp(-ref_lse.double())
+    assert torch.isfinite(lse).all() and torch.isfinite(out).all()
+    torch.testing.assert_close(lse.flatten().cpu(), ref_lse, rtol=1e-6, atol=1e-5)
+    torch.testing.assert_close(out[0, 0].double().cpu(), ref_out[:, None].expand(64, 512),
+                               rtol=0.005, atol=1e-37)
+
+
+@pytest.mark.parametrize("used", [None, [1, 0]])
+def test_d512_empty_packed_kv(d512_fwd, used):
+    q = torch.randn(4, 64, 512, device="cuda", dtype=torch.bfloat16)
+    k = q.new_empty((0, 1, 512))
+    out = torch.full_like(q, 17)
+    lengths = None if used is None else torch.tensor(used, device="cuda", dtype=torch.int32)
+    result, lse = d512_fwd(
+        q, k, k, out=out, seqused_q=lengths, max_seqlen_q=2, max_seqlen_k=0,
+        cu_seqlens_q=torch.tensor([0, 2, 4], device="cuda", dtype=torch.int32),
+        cu_seqlens_k=torch.zeros(3, device="cuda", dtype=torch.int32),
+    )
+    assert result.data_ptr() == out.data_ptr()
+    live = 4 if used is None else 1
+    assert torch.isneginf(lse[:, :live]).all()
+    assert (result[:live] == 0).all()
+    assert (result[live:] == 17).all()
+
+
+@pytest.mark.parametrize("alias", ["k", "v"])
+def test_d512_overlapping_output(d512_fwd, alias):
+    torch.manual_seed(515)
+    q = torch.randn(2, 4, 64, 512, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(8, 64, 1, 512, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    # Both requests read the same pages. DLPack gives out independent
+    # Storage metadata over exactly the same bytes as the input cache.
+    out = torch.from_dlpack(k if alias == "k" else v).view_as(q)
+    kwargs = dict(page_table=torch.arange(8, device="cuda", dtype=torch.int32).repeat(2, 1),
+                  seqused_q=torch.tensor([3, 4], device="cuda", dtype=torch.int32),
+                  seqused_k=torch.tensor([512, 512], device="cuda", dtype=torch.int32))
+    ref, ref_lse = d512_fwd(q, k, v, out=out.clone(), **kwargs)
+    result, lse = d512_fwd(q, k, v, out=out, **kwargs)
+    assert result.data_ptr() == out.data_ptr()
+    _check_bits((result, lse[0, :, :3], lse[1]), (ref, ref_lse[0, :, :3], ref_lse[1]))
+
+
+@pytest.mark.parametrize("layout", ["base", "token", "page"])
+@pytest.mark.parametrize("splits", [1, 4])
+def test_d512_unaligned_paged_suffix(d512_fwd, layout, splits):
+    torch.manual_seed(516)
+    q = torch.randn(2, 2, 64, 512, device="cuda", dtype=torch.bfloat16)
+    pages, page = 256, 64
+    token_stride = 512 + int(layout == "token")
+    page_stride = page * token_stride + int(layout == "page")
+    buf = q.new_empty(pages * page_stride + 1)
+    k = buf.as_strided((pages, page, 1, 512), (page_stride, token_stride, 512, 1),
+                       storage_offset=int(layout == "base")).normal_()
+    v = torch.randn(k.shape, device="cuda", dtype=q.dtype)
+    kwargs = dict(page_table=torch.randperm(pages, device="cuda", dtype=torch.int32).view(2, -1),
+                  seqused_k=torch.tensor([8192, 511], device="cuda", dtype=torch.int32),
+                  num_splits=splits)
+    ref = d512_fwd(q, k.clone(memory_format=torch.contiguous_format), v, **kwargs)
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    result = d512_fwd(q, k, v, **kwargs)
+    # The active K/V suffix, output, LSE and four partials together fit
+    # below the size of even one full physical cache.
+    peak = torch.cuda.max_memory_allocated() - before
+    assert peak < k.numel() * k.element_size()
+    _check_bits(result, ref)

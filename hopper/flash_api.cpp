@@ -1250,6 +1250,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef FLASHATTENTION_PPU_D512_SWA
     bool const d512_swa = head_size == 512;
     if (d512_swa) {
+        float const scale_log2 = static_cast<float>(softmax_scale) * float(M_LOG2E);
+        TORCH_CHECK(std::isfinite(scale_log2) && scale_log2 > 0.0f,
+                    "D512 softmax_scale must be positive and its log2 conversion must fit FP32");
         TORCH_CHECK(is_sm89 && q_type == at::ScalarType::BFloat16 && head_size_v == 512
                     && num_heads == 64 && num_heads_k == 1 && !is_qsa,
                     "D512 SWA requires PPU890, BF16, D512/V512, and 64 Q heads per KV head");
@@ -1375,7 +1378,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else {
             CHECK_SHAPE(out, total_q, num_heads, head_size_v);
         }
-        if (hd128_sm89) {
+        if (hd128_sm89 || d512_swa) {
             // Check byte ranges: DLPack views may overlap without sharing an ATen Storage.
             auto byte_range = [](const at::Tensor& tensor) {
                 auto begin = reinterpret_cast<std::uintptr_t>(tensor.const_data_ptr());
@@ -1417,8 +1420,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             return aligned ? tensor : tensor.clone(at::MemoryFormat::Contiguous);
         };
         q = aligned_operand(q);
-        k = aligned_operand(k);
-        v = aligned_operand(v);
+        // Paged K/V with unaligned rows are gathered only over the active suffix.
+        if (!paged_KV) {
+            k = aligned_operand(k);
+            v = aligned_operand(v);
+        }
         if (!out.is_contiguous() || (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) != 0) {
             // Preserve rows outside seqused_q when the caller supplies output.
             out = out.clone(at::MemoryFormat::Contiguous);
@@ -1717,7 +1723,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     at::Tensor tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
 #ifdef USE_PPU
     // only dynamic persistent scheduler needs tile_count_semaphore
-    bool const scheduler_needs_semaphore = is_varlen || (!is_varlen && params.is_causal);
+    bool const scheduler_needs_semaphore = !d512_swa && (is_varlen || params.is_causal);
 #else
     // We don't use the persistent scheduler if Split and not Varlen
     bool const scheduler_needs_semaphore = params.arch >= 90
@@ -2123,29 +2129,28 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
 #endif // FA3_HLLM_BUILD
 #endif
+#ifdef FLASHATTENTION_PPU_D512_SWA
+    // Empty packed K/V still needs the D512 per-query mask and -inf LSE.
+    if (d512_swa && total_q > 0) {
+        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+        at::Tensor kv_workspace;
+        if (params.page_table && (params.seqlen_q > kD512DirectPagedMaxQueries
+                                  || !d512_paged_kv_aligned(params))) {
+            auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
+            kv_workspace = at::empty({2, tokens, 512}, q.options());
+        }
+        run_flash_fwd_d512_swa(params, kv_workspace.defined() ? kv_workspace.data_ptr() : nullptr, stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else
+#endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
-#ifdef FLASHATTENTION_PPU_D512_SWA
-        if (d512_swa) {
-            at::Tensor kv_workspace;
-            // Short decode and Verify4 queries read paged K/V in the attention
-            // kernel. Longer queries amortize gathering the suffix across rows.
-            if (params.page_table && params.seqlen_q > kD512DirectPagedMaxQueries) {
-                auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
-                kv_workspace = at::empty({2, tokens, 512}, q.options());
-            }
-            run_flash_fwd_d512_swa(params, kv_workspace.defined() ? kv_workspace.data_ptr() : nullptr, stream);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-        } else
-#endif
-        {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-            bool const launched_tail = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
-            if (!launched_tail)
+        bool const launched_tail = num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
+        if (!launched_tail)
 #endif
-            { run_mha_fwd(params, stream); }
-        }
-        if (params.num_splits > 1 && !d512_swa) {
+        { run_mha_fwd(params, stream); }
+        if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
                 params.is_bf16 = true;
