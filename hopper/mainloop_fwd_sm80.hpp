@@ -2237,6 +2237,17 @@ struct CollectiveMainloopFwdSm80 {
         }
     }
 
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+    template<int N, class Get, class Op>
+    CUTLASS_DEVICE static float hd128_reduce(Get get_value, Op op) {
+        if constexpr (N == 1) { return get_value(0); }
+        else {
+            return op(hd128_reduce<N / 2>(get_value, op),
+                      hd128_reduce<N / 2>([&](int i) { return get_value(i + N / 2); }, op));
+        }
+    }
+#endif
+
     template <typename SharedStorage, typename FrgTensorO, typename Softmax>
     CUTLASS_DEVICE bool
     mma_hd128_team(Params const& params, FrgTensorO& output, Softmax& softmax, int tid,
@@ -2406,6 +2417,94 @@ struct CollectiveMainloopFwdSm80 {
             Tensor probs = make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout()));
             convert_type_out(probs, p_frag);
         };
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+        auto exact_skip_softmax = [&] {
+            // Speculatively reuse row_max on unmasked interior tiles without a pre-max reduction.
+            // Check per-thread row sum <= 256 (= 2^8): since all terms are >= 0, sum <= 256 guarantees
+            // every element satisfies z <= 8.0, so rescaling cannot trigger. On the rare fallback,
+            // compute the exact warp-reduced max_x and only update/rescale when max_x > 8.0f (or
+            // old_max == -INFINITY), matching Softmax::max_get_scale_skip for both BF16 and FP16.
+            Tensor x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+            constexpr int Rows = decltype(size<0>(x))::value, Cols = decltype(size<1>(x))::value;
+            constexpr int Parts = decltype(size<2>(p_frag))::value;
+            constexpr int Width = Cols / Parts;
+            static_assert(Cols % Parts == 0 && Width % 2 == 0);
+            float const scale = softmax.softmax_scale_log2;
+            float offsets[Rows], shifted[Rows], sums[Rows];
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                offsets[row] = softmax.row_max(row) == -INFINITY ? 0.f : softmax.row_max(row) * scale;
+                #pragma unroll
+                for (int col = 0; col < Cols; ++col) { x(row, col) = __fmaf_rn(x(row, col), scale, -offsets[row]); }
+            }
+            auto p_frag_rc = make_tensor(p_frag.data(),
+                make_layout(make_layout(get<0, 1>(p_frag.layout()), get<1>(p_frag.layout())),
+                            make_layout(get<0, 0>(p_frag.layout()), get<0, 2>(p_frag.layout())),
+                            get<2>(p_frag.layout())));
+            auto probabilities = [&](auto rare) {
+                cutlass::NumericArrayConverter<Element, float, 2> cvt2;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) { sums[row] = 0.f; }
+                #pragma unroll
+                for (int k = 0; k < Parts; ++k) {
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        float p_row[Width];
+                        #pragma unroll
+                        for (int col = 0; col < Width; ++col) {
+                            float const z = x(row, k * Width + col);
+                            if constexpr (decltype(rare)::value) { p_row[col] = exp2f(z - shifted[row]); }
+                            else { p_row[col] = exp2f(z); }
+                        }
+                        #pragma unroll
+                        for (int pair = 0; pair < Width / 2; ++pair) {
+                            cutlass::Array<float, 2> src2;
+                            src2[0] = p_row[2 * pair];
+                            src2[1] = p_row[2 * pair + 1];
+                            *reinterpret_cast<cutlass::Array<Element, 2>*>(&p_frag_rc(row, 2 * pair, k)) = cvt2(src2);
+                        }
+                        sums[row] += hd128_reduce<Width>([&](int i) { return p_row[i]; }, SumOp<float>{});
+                    }
+                }
+                bool maybe = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    maybe |= !(sums[row] <= 256.f) || (softmax.row_max(row) == -INFINITY);
+                }
+                return maybe;
+            };
+            if (__builtin_expect(__ballot_sync(0xffffffff, probabilities(false_type{})) != 0, 0)) {
+                __ppu_sched_bound();
+                typename Softmax::TensorT scales;
+                MaxOp<float> max_op;
+                bool need = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    float local = hd128_reduce<Cols>([&](int col) { return x(row, col); }, MaxOp<float>{});
+                    float max_x = Allreduce<4>::run(local, max_op);
+                    shifted[row] = max_x;
+                    need |= (softmax.row_max(row) == -INFINITY) || (max_x > 8.0f);
+                }
+                if (need) {
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        float const old_max = softmax.row_max(row);
+                        float const max_x = shifted[row];
+                        float const new_max = old_max == -INFINITY ? (max_x / scale) : fmaxf(old_max, (max_x + offsets[row]) / scale);
+                        float const cur_safe = new_max == -INFINITY ? 0.f : new_max;
+                        scales(row) = old_max == -INFINITY ? 0.f : (new_max > old_max ? exp2f((old_max - cur_safe) * scale) : 1.f);
+                        shifted[row] = new_max > old_max ? (cur_safe * scale - offsets[row]) : 0.f;
+                        softmax.row_max(row) = new_max;
+                        softmax.row_sum(row) = __fmul_rn(softmax.row_sum(row), scales(row));
+                    }
+                    softmax.rescale_o(output, scales);
+                    probabilities(true_type{});
+                }
+            }
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) { softmax.row_sum(row) += sums[row]; }
+        };
+#endif
         // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
         auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
         auto begin = [&](int phase) {
@@ -2486,10 +2585,14 @@ struct CollectiveMainloopFwdSm80 {
                     continue;
                 }
             }
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+            exact_skip_softmax();
+#else
             auto scales = softmax.template max_get_scale_skip<false, true>(scores);
             softmax.template online_softmax<false, true>(scores);
             if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
             convert_p();
+#endif
         }
         begin(n_tiles);
         flash::cp_async_wait<1>();
