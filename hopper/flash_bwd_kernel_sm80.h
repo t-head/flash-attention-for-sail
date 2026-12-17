@@ -60,7 +60,7 @@ public:
     using CollectiveMainloop = CollectiveMainloop_;
     using TileShape_MNK = typename CollectiveMainloop::TileShape_MNK;
     using TiledMmaSdP = typename CollectiveMainloop::TiledMmaSdP;
-    using TiledMmadKV = typename CollectiveMainloop::TiledMmadKV;
+    using TiledMmadKV = typename CollectiveMainloop::TiledMmadKVCompute;
     using ArchTag = typename CollectiveMainloop::ArchTag;
     using MainloopArguments = typename CollectiveMainloop::Arguments;
     using MainloopParams = typename CollectiveMainloop::Params;
@@ -207,8 +207,13 @@ public:
                                            block_coord, shared_storage);
             scheduler.prefetch_next_work(params.scheduler, work_tile_info);
             if (tile_valid) {
-                epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
-                               threadIdx.x, block_coord);
+                if constexpr (CollectiveMainloop::Sm80RetileKV && CollectiveEpilogue::IsGQA) {
+                    epilogue.template store</*RemapGQA=*/true>(
+                        params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV, threadIdx.x, block_coord);
+                } else {
+                    epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
+                                   threadIdx.x, block_coord);
+                }
             } else {
                 epilogue.store_zero(params.epilogue, threadIdx.x, block_coord);
             }
