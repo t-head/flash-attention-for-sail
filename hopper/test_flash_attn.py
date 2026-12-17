@@ -1163,6 +1163,40 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+@pytest.mark.skipif(DISABLE_HDIM64, reason="requires HD64")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("sq,kv_heads", [(4096, 16), (4095, 4), (1153, 16)])
+def test_flash_attn_hd64_strided_kv(sq, kv_heads, dtype):
+    torch.manual_seed(42)
+    heads, d, sk = 16, 64, 8192
+    # Exercise a large row stride without a quadratic reference tensor.
+    q = torch.randn(3, sq, heads, d, device="cuda", dtype=dtype)
+    k, v = (
+        torch.empty(3, sk, 512, d, device="cuda", dtype=dtype)
+        .narrow(2, 0, kv_heads)
+        .normal_()
+        for _ in range(2)
+    )
+    rows = [0, 63, 64, 127, 128, sq - 1]
+    head_ids = torch.arange(heads, device=q.device) // (heads // kv_heads)
+    scores = torch.einsum(
+        "bqhd,bkhd->bhqk", q[:, rows].float(), k[:, :, head_ids].float()
+    ) / math.sqrt(d)
+    ref = torch.einsum(
+        "bhqk,bkhd->bqhd", scores.softmax(dim=-1), v[:, :, head_ids].float()
+    )
+    for key, value in [(k, v), (k.contiguous(), v.contiguous())]:
+        out, lse, *_ = flash_attn_func(q, key, value, return_attn_probs=True)
+        torch.testing.assert_close(
+            out[:, rows].float(), ref, rtol=1e-2, atol=5e-4
+        )
+        torch.testing.assert_close(
+            lse[:, :, rows], scores.logsumexp(dim=-1), rtol=1e-5, atol=2e-4
+        )
+
+
 @pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))

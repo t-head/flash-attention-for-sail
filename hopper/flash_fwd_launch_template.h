@@ -19,8 +19,8 @@
 
 #include "static_switch.h"
 #include "flash.h"
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
-#include "flash_fwd_hd128_dispatch.h"
+#ifdef USE_PPU
+#include "flash_fwd_dispatch.h"
 #endif
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
@@ -130,6 +130,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , bool UseDecoupled = false
           , bool TeamPingPong = false
           , bool PreparedDecode = false
+          , bool WideQ = false
           >
 #else
           bool PackGQA, bool Split, bool V_colmajor>
@@ -170,7 +171,9 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
     // Using PackGQA=true routine (using cp.aync) has impact on tiling (concerning vreg amount).
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
-        if constexpr (QsaConfig::M) {
+        if constexpr (WideQ) {
+            return std::tuple<int, int, int, int, bool>{128, 96, 4, 1, false};
+        } else if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
         } else if constexpr (Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
@@ -207,6 +210,21 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr int kNWarps = std::get<2>(kBlockMN_kNWarps_Stages_RS);
     static constexpr int kStages = Arch >= 90 ? 2 : std::get<3>(kBlockMN_kNWarps_Stages_RS);
     static constexpr bool Q_in_regs = Arch >= 90 ? false : std::get<4>(kBlockMN_kNWarps_Stages_RS);
+#ifdef USE_PPU
+    // The two-warp SM89 tile is the unpacked, non-causal HD64 path.
+    if constexpr (Arch == 89 && kHeadDim == 64 && kHeadDimV == 64 && kNWarps == 2
+                  && !Has_softcap && sizeof(Element) == 2) {
+        if (should_use_hd64_wide_q(params)) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, Element, ElementOut,
+                Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA,
+#if USE_AIU
+                PagedKVAiu, kBlockNPagedPerAiuLoad_,
+#endif
+                AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, PreparedDecode, true>(params, stream);
+        }
+    }
+#endif
 
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using TileShape_MNK_PV = cute::Shape<Int<kBlockM>, Int<kHeadDimV>, Int<kBlockN>>;
@@ -275,11 +293,15 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #ifdef USE_PPU
-    static constexpr bool UsePersistentScheduler = !TeamPingPong && (Is_QSA || Varlen || Is_causal);
-    using Scheduler = std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
-        flash::QsaSingleTileScheduler<Varlen, Split,
-            QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
-        std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>;
+    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || Is_causal);
+    using Scheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
+        flash::QsaPrefixTileScheduler,
+        std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
+            flash::QsaSingleTileScheduler<Varlen, Split,
+                QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
+            std::conditional_t<UseDecoupled && QsaConfig::SingleTile && Varlen,
+                flash::QsaRunTileScheduler<kBlockM, Is_causal>,
+                std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>;
     using AttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,
@@ -364,6 +386,12 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     };
 
     typename CollectiveEpilogue::Arguments epilogue_args {
+        [&] {
+            if constexpr (QsaConfig::CombinePrivate) {
+                return flash::QsaCombineParams<true>{params.qsa_combine_priv_ptr, params.qsa_combine_priv_lse_ptr,
+                    params.qsa_combine_routes_ptr, params.qsa_any_private_ptr};
+            } else { return flash::QsaCombineParams<false>{}; }
+        }(),
         static_cast<ElementOut*>(params.o_ptr),
         {seqlen_q, params.dv, params.h, batch_q, params.num_splits},  // shape_O
         {params.o_row_stride, _1{}, params.o_head_stride, !is_varlen_q ? params.o_batch_stride : 0, 0}, // stride_O
@@ -408,9 +436,20 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 
     int device;
     CHECK_CUDA(hggcGetDevice(&device));
-    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-    });
+    typename AttnKernel::Params kernel_params = [&] {
+#ifdef USE_PPU
+        if constexpr (Arch < 90) {
+            return AttnKernel::to_underlying_arguments({
+                mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args, params.qsa_any_fallback_ptr
+            });
+        } else
+#endif
+        {
+            return AttnKernel::to_underlying_arguments({
+                mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
+            });
+        }
+    }();
 
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
     dim3 block_dims = AttnKernel::get_block_shape();
