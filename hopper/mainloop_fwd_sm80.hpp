@@ -628,8 +628,16 @@ struct CollectiveMainloopFwdSm80 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>> smem_k;
     };
 
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_ENABLE_SM80_HD64_TEAM)
+    static constexpr bool DoubleVHd64 = ArchTag::kMinComputeCapability == 80 && kHeadDim == 64
+        && cute::is_same_v<Element, cutlass::bfloat16_t> && !Has_softcap && !Is_QSA
+        && kHeadDimV == 64 && kBlockM == 128 && kBlockN == 128 && kStages == 1 && !Q_in_regs
+        && Is_causal && !Is_local && !Varlen && !PagedKV && !Split && !PackGQA;
+#else
+    static constexpr bool DoubleVHd64 = false;
+#endif
     struct CUTE_ALIGNAS(128) TensorStorageSeparateQV {
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutV>> smem_v;
+        cute::array_aligned<Element, (DoubleVHd64 ? 2 : 1) * cute::cosize_v<SmemLayoutV>> smem_v;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>> smem_k;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>> smem_q;
     };
@@ -2216,7 +2224,185 @@ struct CollectiveMainloopFwdSm80 {
     }
 
 #if defined(USE_PPU) && USE_AIU
-    template <typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4,
+    template <typename SharedStorage, typename FrgTensorO, typename Softmax>
+    CUTLASS_DEVICE bool
+    mma_hd64_team(Params const& params, FrgTensorO& output, Softmax& softmax, int tid,
+                   SeqlenInfo_t const& lengths, cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
+                   SharedStorage& storage, int team) {
+        static_assert(DoubleVHd64 && NumMmaThreads == 128);
+        // Dense, aligned causal tiles: only the diagonal tile needs masking.
+        int const m = get<0>(block_coord), head = get<1>(block_coord), batch = get<2>(block_coord);
+        int const sq = lengths.seqlen_q, sk = lengths.seqlen_k;
+        int const kv_head = params.qhead_per_khead_divmod.divide(head);
+        int const warp = __ppu_read_firstlane((threadIdx.x / 32) & 3);
+        int const first = 8 + 2 * (team & 1);
+        auto const range = BlockMN_t::get_n_block_min_max(lengths, m, batch, 0, 1, params.window_size_left,
+            params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        int const n_min = 0;
+        int const n_max = get<1>(range);
+        int const n_tiles = n_max;
+        if (n_tiles <= 0) { return false; }
+
+        Tensor sQ = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
+        Tensor sK = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        Tensor sV = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutV{});
+        Tensor sVt = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutVt{});
+        int const batch_q = batch;
+        int const batch_k = batch;
+        Tensor q = make_tensor(make_gmem_ptr(params.ptr_Q + lengths.offset_q * get<0>(params.stride_Q)),
+                               params.shape_Q_packed, params.stride_Q_packed)(_, _, head, batch_q);
+        Tensor gQ = local_tile(make_mix_tensor_like(q), select<0, 2>(TileShape_MNK{}), make_coord(m, _0{}));
+
+        GmemTiledCopyQ copy_q;
+        copy_q.desc_ = AiuDesc{nullptr, sq, get<0>(params.stride_Q), kBlockM, kBlockKGmem, 0};
+        auto gQ_copy = copy_q.get_thread_slice(tid);
+
+        GmemTiledCopyKV copy_k, copy_v;
+        copy_k.desc_ = AiuDesc{nullptr, sk, get<0>(params.stride_K), kBlockN, kBlockKGmem, 0};
+        copy_v.desc_ = AiuDesc{nullptr, sk, get<0>(params.stride_V), kBlockN, kBlockKGmem, 0};
+        auto tKsK_p = copy_k.get_thread_slice(tid).partition_D(sK(_, _, _0{}));
+
+        auto load_k = [&](int n) {
+            if (warp == 0) {
+                Tensor k_d = make_tensor(make_gmem_ptr(params.ptr_K + lengths.offset_k * get<0>(params.stride_K)),
+                                         params.shape_K, params.stride_K)(_, _, kv_head, batch_k);
+                Tensor gK = local_tile(make_mix_tensor_like(k_d), select<1, 2>(TileShape_MNK{}), make_coord(n, _0{}));
+                cute::copy(copy_k, copy_k.get_thread_slice(tid).partition_S(gK), tKsK_p);
+            }
+        };
+        auto load_v = [&](int n) {
+            auto staged_sV = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()
+            + (n & 1) * cute::cosize_v<SmemLayoutV>), SmemLayoutV{});
+            auto staged_dst = copy_v.get_thread_slice(tid).partition_D(staged_sV(_, _, _0{}));
+
+            if (warp == 0) {
+                Tensor v_d = make_tensor(make_gmem_ptr(params.ptr_V + lengths.offset_k * get<0>(params.stride_V)),
+                                         params.shape_K, params.stride_V)(_, _, kv_head, batch_k);
+                Tensor gV = local_tile(make_mix_tensor_like(v_d), select<2, 1>(TileShape_MNK_PV{}), make_coord(n, _0{}));
+                cute::copy(copy_v, copy_v.get_thread_slice(tid).partition_S(gV), staged_dst);
+            }
+        };
+        if (warp == 0) { cute::copy(copy_q, gQ_copy.partition_S(gQ), gQ_copy.partition_D(sQ)); }
+        cute::cp_async_fence();
+        load_k(n_max - 1);
+        cute::cp_async_fence();
+        load_v(n_max - 1);
+        cute::cp_async_fence();
+
+        TiledMma tiled_mma;
+        auto thr = tiled_mma.get_slice(tid);
+        using QLoad = SmemCopyOpQ;
+        using KLoad = SmemCopyOpK;
+        auto q_copy = make_tiled_copy_A(Copy_Atom<QLoad, Element>{}, tiled_mma);
+        auto k_copy = make_tiled_copy_B(Copy_Atom<KLoad, Element>{}, tiled_mma);
+        auto q_slice = q_copy.get_thread_slice(warp * 32);
+        auto k_slice = k_copy.get_thread_slice(warp * 32);
+        Tensor tQsQ = q_slice.partition_S(make_mix_tensor_like(sQ));
+        Tensor tKs = k_slice.partition_S(make_mix_tensor_like(sK));
+        Tensor q_frag = thr.partition_fragment_A(sQ);
+        Tensor k_frag = thr.partition_fragment_B(sK(_, _, _0{}));
+        Tensor v_frag = thr.partition_fragment_B(sVt(_, _, _0{}));
+        Tensor scores = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
+        Tensor p_frag = make_tensor<Element>(make_layout(
+            get<0>(q_frag.layout()), get<1>(scores.layout()), get<2>(scores.layout())));
+        auto qk = [&] {
+            clear(scores);
+            gemm_sm80_hd128_team<false>(scores, q_frag, k_frag, tQsQ, tKs(_, _, _, 0),
+                tiled_mma, q_copy, k_copy, q_slice, k_slice);
+        };
+        using VLoad = SmemCopyOpKVt;
+        auto v_copy = make_tiled_copy_B(Copy_Atom<VLoad, Element>{}, tiled_mma);
+        auto v_slice = v_copy.get_thread_slice(warp * 32);
+        auto pv = [&] {
+            auto final_sVt = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()
+                + 0), SmemLayoutVt{});
+            auto final_src = v_slice.partition_S(make_mix_tensor_like(final_sVt));
+            auto source = final_src(_, _, _, 0);
+            auto view = v_slice.retile_D(v_frag);
+            cute::copy(v_copy, source(_, _, _0{}), view(_, _, _0{}));
+            #pragma unroll
+            for (int i = 0; i < size<2>(p_frag); ++i) {
+                if (i + 1 < size<2>(p_frag)) {
+                    cute::copy(v_copy, source(_, _, i + 1), view(_, _, i + 1));
+                }
+                cute::gemm(tiled_mma, p_frag(_, _, i), v_frag(_, _, i), output);
+            }
+        };
+
+        auto convert_p = [&] {
+            Tensor converted = flash::convert_acc<Element>(scores);
+            Tensor view = make_tensor(converted.data(), p_frag.layout());
+            cute::copy(view, p_frag);
+        };
+        // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
+        auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
+        auto begin = [&](int phase) {
+            if (team >= 2 || phase > 0) { __ppu_barrier_sync(first + (team >= 2), 2 * NumMmaThreads, 0); }
+        };
+        auto end = [&](int phase) {
+            if (team < 2 || phase < n_tiles) { __ppu_barrier_arrive(first + (team < 2), 2 * NumMmaThreads, 0); }
+        };
+        int n = n_max - 1;
+        clear(output);
+        begin(0);
+        flash::cp_async_wait<1>();
+        sync();
+        qk();
+        sync();
+        if (n > n_min) { load_k(n - 1); }
+        cute::cp_async_fence();
+        end(0);
+        flash::Mask<kBlockM, kBlockN, false, TiledMma> mask(
+            tid, sq, sk, params.window_size_left, params.window_size_right, 0,
+            params.attention_chunk_divmod, params.qhead_per_khead_divmod);
+        mask.template apply<true, true, false>(scores, m, n);
+        softmax.template max_get_scale<true, true>(scores);
+        softmax.template online_softmax<true, true, true>(scores);
+        convert_p();
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (--n; n >= n_min; --n) {
+            int const phase = n_max - 1 - n;
+            flash::cp_async_wait<1>();
+            begin(phase);
+            load_v(n);
+            cute::cp_async_fence();
+            // Load the next V tile into the other buffer while consuming this one.
+            auto v_view = v_slice.retile_D(v_frag);
+            auto active_sVt = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()
+                + ((n + 1) & 1) * cute::cosize_v<SmemLayoutV>), SmemLayoutVt{});
+            auto active_src = v_slice.partition_S(make_mix_tensor_like(active_sVt));
+            auto v_source = active_src(_, _, _, 0);
+            static_assert(decltype(size<2>(p_frag))::value >= 2);
+            cute::copy(v_copy, v_source(_, _, _0{}), v_view(_, _, _0{}));
+            #pragma unroll
+            for (int i = 0; i < size<2>(p_frag); ++i) {
+                if (i + 1 < size<2>(p_frag)) {
+                    cute::copy(v_copy, v_source(_, _, i + 1), v_view(_, _, i + 1));
+                }
+                cute::gemm(tiled_mma, p_frag(_, _, i), v_frag(_, _, i), output);
+            }
+            flash::cp_async_wait<1>();
+            sync();
+            qk();
+            sync();
+            if (n > n_min) { load_k(n - 1); }
+            cute::cp_async_fence();
+            end(phase);
+            auto scales = softmax.template max_get_scale<false, true>(scores);
+            softmax.template online_softmax<false, true, true>(scores);
+            softmax.rescale_o(output, scales);
+            convert_p();
+        }
+        begin(n_tiles);
+        flash::cp_async_wait<1>();
+        sync();
+        pv();
+        end(n_tiles);
+        softmax.rescale_o(output, softmax.finalize());
+        return true;
+    }
+
+    template <bool ScheduleBoundary = true, typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4,
               typename TiledMma_, typename TiledCopyA, typename TiledCopyB, typename ThrCopyA, typename ThrCopyB>
     CUTLASS_DEVICE static void
     gemm_sm80_hd128_team(Tensor0& acc, Tensor1& tCrA, Tensor2& tCrB, Tensor3 const& tCsA, Tensor4 const& tCsB,
@@ -2233,7 +2419,7 @@ struct CollectiveMainloopFwdSm80 {
                 cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
             }
             cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
-            __ppu_sched_bound();
+            if constexpr (ScheduleBoundary) { __ppu_sched_bound(); }
         }
     }
 

@@ -1384,3 +1384,52 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+@pytest.mark.skipif(
+    cuda_cap != 80 or DISABLE_HDIM64 or DISABLE_BACKWARD,
+    reason="requires SM80 HD64 with backward",
+)
+@pytest.mark.skipif(
+    os.getenv("FLASH_ATTENTION_ENABLE_SM80_HD64_TEAM", "FALSE") != "TRUE",
+    reason="requires the opt-in HD64 team build",
+)
+@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("scale", [0.125, 0.25])
+def test_flash_attn_hd64_team(batch, transposed, scale, monkeypatch):
+    """Exercise the 16K team dispatch and non-default-scale fallback."""
+    torch.manual_seed(0)
+    inputs = []
+    for heads in (16, 8, 8):
+        shape = (16384, batch, heads, 64) if transposed else (
+            batch, 16384, heads, 64
+        )
+        x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        inputs.append((x.transpose(0, 1) if transposed else x)
+                      .requires_grad_())
+    dout = torch.randn_like(inputs[0])
+    results = []
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("FLASHATTENTION_PPU_SM80_HD64_TEAM", enabled)
+        out, lse = flash_attn_func(
+            *inputs, causal=True, pack_gqa=False, softmax_scale=scale,
+            deterministic=True, return_attn_probs=True,
+        )
+        grads = torch.autograd.grad(out, inputs, dout)
+        results.append((out, lse, *grads))
+        repeat = flash_attn_func(
+            *inputs, causal=True, pack_gqa=False, softmax_scale=scale,
+            deterministic=True,
+        )
+        repeat_grads = torch.autograd.grad(repeat, inputs, dout)
+        for actual, expected in zip(repeat_grads, grads):
+            assert torch.equal(actual, expected)
+    for actual, expected in zip(*results):
+        if scale != 0.125:
+            assert torch.equal(actual, expected)
+        else:
+            # Different upstream tiles need not have identical rounding.
+            torch.testing.assert_close(
+                actual, expected, atol=2e-2, rtol=2e-2,
+            )
