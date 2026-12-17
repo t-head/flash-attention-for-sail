@@ -1345,6 +1345,37 @@ def test_flash_attn_bwd_seqused(packed, causal):
                 assert grad[batch, ls[batch]:].count_nonzero() == 0
 
 
+@pytest.mark.skipif(
+    DISABLE_BACKWARD or 256 not in COMPILED_HDIMS or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
+    reason="requires HD256 varlen backward",
+)
+@pytest.mark.parametrize("kv_padding,deterministic,offset", [(0, False, 0), (32, False, 0), (0, True, 0), (0, False, 1)])
+def test_hd256_packed_causal_gqa_backward(kv_padding, deterministic, offset):
+    # Single-tile tails and both parities of the two-stage Q pipeline.
+    torch.manual_seed(43)
+    lengths = [1, 63, 64, 65, 127, 128, 129, 513]
+    cu = torch.tensor([0, *itertools.accumulate(lengths)], device="cuda", dtype=torch.int32)
+    inputs = [
+        torch.randn(sum(lengths), h, 256 + pad, device="cuda", dtype=torch.bfloat16)[..., :256].requires_grad_()
+        for h, pad in [(8, 0), (1, kv_padding), (1, kv_padding)]
+    ]
+    out = flash_attn_varlen_func(*inputs, cu, cu, max(lengths), max(lengths), causal=True,
+                                deterministic=deterministic)
+    # A contiguous dO can still have a misaligned base address.
+    dout = torch.randn(out.numel() + offset, device=out.device, dtype=out.dtype)[offset:].view_as(out)
+    grads = torch.autograd.grad(out, inputs, dout)
+
+    refs = [x.detach().float().requires_grad_() for x in inputs]
+    pieces = []
+    for q, k, v in zip(*(x.split(lengths) for x in refs)):
+        y, _ = attention_ref(q[None], k[None], v[None], causal=True)
+        pieces.append(y[0])
+    expected = torch.autograd.grad(torch.cat(pieces), refs, dout.float())
+    for name, got, ref in zip(("dQ", "dK", "dV"), grads, expected):
+        error = (got.float() - ref).norm() / ref.norm().clamp_min(1e-20)
+        assert error.item() < 0.02, (name, error.item())
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.

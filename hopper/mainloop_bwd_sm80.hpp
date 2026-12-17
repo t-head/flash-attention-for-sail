@@ -28,6 +28,13 @@
 #if defined(USE_PPU) && USE_AIU
 namespace cute {
 
+// HD256 supplies a warp base in 16-byte TSM units. Other layouts use byte pointers.
+template<class Element, class Base>
+CUTE_HOST_DEVICE int bwd_tsm_address(Base base, int elems) {
+    if constexpr (std::is_pointer_v<Base>) return reinterpret_cast<uintptr_t>(reinterpret_cast<Element*>(base) + elems) / 16;
+    else return base.units + (elems >> 3);
+}
+
 // Forward declaration (primary template)
 template <typename Element, int CUBE_H, int CUBE_W, int BlockH, int BlockW,
           bool Swap, bool Trans, int InstNum, bool Cvt,
@@ -43,8 +50,9 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
   static_assert(BlockH % CUBE_H == 0 && BlockW % (2*CUBE_W) == 0);
   static_assert(Cvt);
   static constexpr int swzl_mode = 0;
+  template<class Base>
   CUTE_HOST_DEVICE static void
-  copy(void *frag_ptr, void *smem_base, int coord_w, int coord_h, int cube_in_stage = 0, int stage = 0)
+  copy(void *frag_ptr, Base smem_base, int coord_w, int coord_h, int cube_in_stage = 0, int stage = 0)
   {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     const int lbo = SHUFFLING_GAIT ? (cube_in_stage & 1 ? LBO-1 : LBO+1) : LBO;
@@ -57,7 +65,7 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
       offset_elems += (cube_in_stage & 1) << 3;
       offset_elems += coord_h * BlockW + coord_w;
     }
-    int tsm_add = reinterpret_cast<uintptr_t>(reinterpret_cast<Element*>(smem_base) + offset_elems) / 16;
+    int tsm_add = bwd_tsm_address<Element>(smem_base, offset_elems);
     int *vreg = reinterpret_cast<int *>(frag_ptr);
     PPU0015_TSM_LD_SWZL_IMPL<Element, false, false>()(vreg, tsm_add, lbo, SBO, swzl_mode);
 #else
@@ -74,8 +82,9 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
   static_assert(sizeof(Element) == 2 && CUBE_H == 8 && CUBE_W == 64);
   static_assert(BlockH % CUBE_H == 0);
   static constexpr int swzl_mode = 0;
+  template<class Base>
   CUTE_HOST_DEVICE static void
-  copy(void *frag_ptr, void *smem_base, int coord_h, int coord_w, int cube_in_stage = 0, int stage = 0)
+  copy(void *frag_ptr, Base smem_base, int coord_h, int coord_w, int cube_in_stage = 0, int stage = 0)
   {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     const int sbo = SHUFFLING_GAIT ? (coord_h >= 64 ? SBO - (CUBE_H * BlockW * (int)sizeof(Element) >> 4) : SBO + (CUBE_H * BlockW * (int)sizeof(Element) >> 4)) : SBO;
@@ -100,7 +109,7 @@ struct PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
       offset_elems += CUBE_H * CUBE_W * (cube_in_stage + stage * InstNum);
       offset_elems += coord_h * BlockW + coord_w;
     }
-    int tsm_add = reinterpret_cast<uintptr_t>(reinterpret_cast<Element*>(smem_base) + offset_elems) / 16;
+    int tsm_add = bwd_tsm_address<Element>(smem_base, offset_elems);
     int *vreg = reinterpret_cast<int *>(frag_ptr);
     PPU0015_TSM_LD_SWZL_IMPL<Element, true, false>()(vreg, tsm_add, LBO, sbo, swzl_mode);
 #else
@@ -124,10 +133,10 @@ struct Copy_Traits<PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, 
   using RefLayout = DstLayout;
 
   void *smem_base_;
-  template <class Coord, int... Is>
+  template <class Base, class Coord, int... Is>
   CUTE_HOST_DEVICE constexpr
   void
-  copy_unpack_(void *dst_ptr, void* src_ptr,
+  copy_unpack_(void *dst_ptr, Base src_ptr,
                Coord const& src_coord, seq<Is...>) const
   {
     PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, BlockW,
@@ -195,7 +204,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false>
+        bool V_in_regs=false, bool Dense256=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -237,9 +246,8 @@ struct CollectiveMainloopBwdSm80 {
     // The CVT + swizzled path requires kBlockN >= 128 because:
     //  1. PdS copy atoms (Trans=false) need BlockW >= 2*CUBE_W = 128
     //  2. Epilogue register permutation assumes 64 accumulator elements/thread (= kBlockN*kHeadDim/NumThreads with kBlockN=128)
-    // kHeadDim == 256 is excluded: the permuted accumulator layout is not undone correctly on the dQ
-    // path there (dQ comes out wrong by O(1) while dK/dV stay correct).
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    // Only the packed HD256 specialization undoes the CVT layout in its dQ atomics.
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || Dense256) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif

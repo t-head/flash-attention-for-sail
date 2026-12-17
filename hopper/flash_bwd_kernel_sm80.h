@@ -95,7 +95,9 @@ public:
     };
     // The single-tile schedulers do not use the smem slot. The 64x128 HD128
     // tile drops it to keep the complete allocation at 128 KB.
-    using SharedStorage = std::conditional_t<CollectiveMainloop::AliasPdS,
+    static constexpr bool NoSchedulerStorage = CollectiveMainloop::AliasPdS ||
+        (CollectiveMainloop::Use_CVT_SWZL_LD && CollectiveMainloop::kHeadDim == 256);
+    using SharedStorage = std::conditional_t<NoSchedulerStorage,
         SharedStorageNoScheduler, SharedStorageWithScheduler>;
     static_assert(!CollectiveMainloop::AliasPdS || sizeof(SharedStorage) == 128 * 1024);
 
@@ -178,7 +180,7 @@ public:
         CollectiveEpilogue epilogue;
 
         TileScheduler scheduler([&] {
-            if constexpr (CollectiveMainloop::AliasPdS) {
+            if constexpr (NoSchedulerStorage) {
                 return static_cast<typename TileScheduler::SharedStorage*>(nullptr);
             } else {
                 return &shared_storage.smem_scheduler;
