@@ -1,8 +1,10 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
 #include "qsa/dispatch.h"
 #include "flash_fwd_launch_template.h"
+#include "qsa/union_fwd_sm89.cuh"
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FA3_HLLM_BUILD)
+
 
 namespace qsa {
 // The defaults describe GQA8. Each named configuration changes only its tuning
@@ -26,9 +28,6 @@ struct GqaSharedDirect : Gqa8Direct {
 struct GqaSharedQueryFirst : GqaSharedDirect { static constexpr bool QueryFirst = true; };
 // Share query-first instances across stride-256 and runtime-stride requests.
 using GqaSharedDirect256 = GqaSharedQueryFirst;
-// Large unsplit query batches retain their fixed-stride pipeline.
-struct GqaSharedLong256 : GqaSharedDirect { static constexpr int RowBytes = 256, KVStride = 256; static constexpr bool PredicatedQ = false; };
-struct GqaSharedVarlen256 : GqaSharedDirect { static constexpr int KVStride = 256; static constexpr bool SingleTile = false; };
 struct GqaSharedVarlen512 : GqaSharedDirect { static constexpr bool SingleTile = false; };
 struct GqaSharedWarpN : GqaSharedDirect {
     static constexpr int Warps = 4, Stages = 2;
@@ -69,30 +68,21 @@ struct Gqa3WarpN : Gqa3Direct {
 };
 struct Gqa3WarpNShort : Gqa3WarpN { static constexpr int Stages = 1; };
 struct Gqa3WarpNQueryFirst : Gqa3WarpNShort { static constexpr bool QueryFirst = true; };
-struct Gqa12Direct256 : Gqa8Direct { static constexpr int Group = 12, KVStride = 256; };
-struct Gqa12WarpN : Gqa12Direct256 {
-    static constexpr int Warps = 4;
-    static constexpr int Stages = 2;
+struct Gqa12WarpN512 : Gqa8Direct {
+    static constexpr int Group = 12, Warps = 4, Stages = 1, KVStride = 512;
     static constexpr bool QRegs = false;
 };
-struct Gqa12WarpNShort : Gqa12WarpN { static constexpr int Stages = 1; };
-struct Gqa12WarpN512 : Gqa12WarpNShort { static constexpr int KVStride = 512; };
 struct Gqa8Wide : Gqa8Varlen { static constexpr int RowBytes = 512; };
-struct Gqa8ShortWide : Gqa8Wide { static constexpr bool SingleTile = true; };
-struct Gqa8Long : Gqa8Direct { static constexpr int Stages = 2, RowBytes = 256; };
-struct Gqa16 : Gqa8 {
-    static constexpr int Group = 16, RowBytes = 256, KVStride = 256;
-    static constexpr bool TsmKV = true, DirectIndex = true;
-};
 struct Gqa32N16 : Gqa8 {
     static constexpr int Group = 32, M = 32, Warps = 2, RowBytes = 256;
     static constexpr bool TsmKV = true;
 };
 struct Gqa32N32 : Gqa32N16 { static constexpr int N = 32; };
 struct Gqa32Single : Gqa32N16 { static constexpr bool SingleTile = true; };
-struct Gqa32Large : Gqa32N32 { static constexpr int RowBytes = 128; };
-struct Gqa32BatchedQregs : Gqa32Large { static constexpr bool FixedGroup = false; };
-struct Gqa32Batched : Gqa32BatchedQregs { static constexpr bool QRegs = false; };
+struct Gqa32Batched : Gqa32N32 {
+    static constexpr int RowBytes = 128;
+    static constexpr bool FixedGroup = false, QRegs = false;
+};
 struct Partial : Gqa32N16 {
     static constexpr int RowBytes = 128;
     static constexpr bool FixedGroup = false;
@@ -304,22 +294,11 @@ bool run_qsa_decode_combine(Flash_fwd_params const& p, hggcStream_t stream) {
         || (!tiny_grid && !group12_small && (p.h_k != 1 || (p.h != 3 && p.h != 6)))
         || p.o_head_stride != 256 || p.oaccum_row_stride != 256) { return false; }
     dim3 grid(p.total_q, p.h, 256 / 64);
-    if (p.b == 1 && (p.h == 3 || p.h == 6) && small_decode_2048
-        && p.num_splits_dynamic_ptr == nullptr && p.num_splits == 128) {
+    if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 128) {
         qsa::decode_combine_kernel<128, 16, true><<<grid, 512, 0, stream>>>(p);
-    } else if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 128) {
-        qsa::decode_combine_kernel<128, 16><<<grid, 512, 0, stream>>>(p);
-    } else if (p.num_splits == 128) {
-        qsa::decode_combine_kernel<0, 16><<<grid, 512, 0, stream>>>(p);
-    } else if (((group12_small && ((p.arch == 80 && p.b <= 2) || (p.b == 1 && p.h_k == 1)))
-                || (p.h == 3 && p.h_k == 1 && p.b == 2
-                    && p.k_row_stride == 256 && p.v_row_stride == 256
-                    && small_decode_2048))
-               && p.num_splits_dynamic_ptr == nullptr && p.num_splits == 64) {
-        qsa::decode_combine_kernel<64, 8, true><<<grid, 256, 0, stream>>>(p);
     } else if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 64) {
-        qsa::decode_combine_kernel<64, 8><<<grid, 256, 0, stream>>>(p);
-    } else if (p.num_splits == 64) {
+        qsa::decode_combine_kernel<64, 8, true><<<grid, 256, 0, stream>>>(p);
+    } else if (p.num_splits >= 64) {
         qsa::decode_combine_kernel<0, 8><<<grid, 256, 0, stream>>>(p);
     } else {
         qsa::decode_combine_kernel<0, 4><<<grid, 128, 0, stream>>>(p);
@@ -393,7 +372,12 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
         }
         return true;
     }
-    if (qsa_sm89_uses_single_tile(p)) {
+    if (p.num_splits == 1 && qsa_sm89_small_cache_wave(p)) {
+        if (p.h_k == 1) { launch<GqaSharedWarpNShort, true, false>(p, stream); }
+        else { launch<GqaSharedWarpN, true>(p, stream); }
+        return true;
+    }
+    if (!p.qsa_any_fallback_ptr && qsa_sm89_uses_single_tile(p)) {
         if (p.num_splits > 1 && qsa_sm89_large_decode(p)) {
             launch<GqaSharedWarpN, true>(p, stream);
             return true;
@@ -420,7 +404,7 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
     }
     const bool split = p.num_splits > 1;
     const bool uniform_q = p.total_q == int64_t(p.b) * p.seqlen_q;
-    const bool direct_grid = uniform_q && p.b <= 65535
+    const bool direct_grid = uniform_q && !p.qsa_any_fallback_ptr && p.b <= 65535
         && int64_t(p.h_k) * p.num_splits <= 65535;
     const bool small_decode_2048 = qsa_small_decode_2048(p);
     if (p.h == 3 * p.h_k && p.k_row_stride == 256 && p.v_row_stride == 256) {
@@ -429,9 +413,8 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
             if (p.b >= 3 && p.b <= 6) { launch<Gqa3WarpNQueryFirst, true>(p, stream); }
             else if (p.b == 2) { launch<GqaSharedWarpNShort, true, false>(p, stream); }
             else { launch<GqaSharedWarpN, true>(p, stream); }
-        } else if (direct_grid && !split && p.total_q > 2048) { launch<GqaSharedLong256, false>(p, stream); }
-        else if (direct_grid) { launch<GqaSharedDirect256>(p, stream); }
-        else { launch<GqaSharedVarlen256>(p, stream); }
+        } else if (direct_grid) { launch<GqaSharedDirect256>(p, stream); }
+        else { launch<GqaSharedVarlen512>(p, stream); }
         return true;
     }
     if (p.h == 6 * p.h_k && p.k_row_stride == 256 && p.v_row_stride == 256) {
@@ -439,9 +422,8 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
         // length and topk-width masks still handle the tail.
         if (direct_grid && split && p.b <= 2 && small_decode_2048) {
             launch<GqaSharedWarpNShort, true, false>(p, stream);
-        } else if (direct_grid && !split && p.total_q > 2048) { launch<GqaSharedLong256, false>(p, stream); }
-        else if (direct_grid) { launch<GqaSharedDirect256>(p, stream); }
-        else { launch<GqaSharedVarlen256>(p, stream); }
+        } else if (direct_grid) { launch<GqaSharedDirect256>(p, stream); }
+        else { launch<GqaSharedVarlen512>(p, stream); }
         return true;
     }
     if (p.h == 12 * p.h_k && p.k_row_stride == p.v_row_stride) {
@@ -449,12 +431,8 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
             if (direct_grid && split && p.b <= 4 && small_decode_2048) {
                 if (p.b >= 2 && p.b <= 3) { launch<GqaSharedWarpNShort, true, false>(p, stream); }
                 else { launch<GqaSharedWarpN, true>(p, stream); }
-            } else if (direct_grid && !split && p.total_q <= 2048) {
-                // Small GQA12 prefill benefits from its fixed-group Q addressing.
-                launch<Gqa12Direct256, false>(p, stream);
-            } else if (direct_grid && !split && p.total_q > 2048) { launch<GqaSharedLong256, false>(p, stream); }
-            else if (direct_grid) { launch<GqaSharedDirect256>(p, stream); }
-            else { launch<GqaSharedVarlen256>(p, stream); }
+            } else if (direct_grid) { launch<GqaSharedDirect256>(p, stream); }
+            else { launch<GqaSharedVarlen512>(p, stream); }
             return true;
         }
         if (p.k_row_stride == 512) {
@@ -473,11 +451,11 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
     }
     if (p.h == 8 * p.h_k) {
         if (p.k_row_stride != 512 || p.v_row_stride != 512) {
-            launch<Gqa8>(p, stream);
+            launch<GqaSharedVarlen512>(p, stream);
         } else if (qsa_uses_long_pipeline(p)) {
-            launch<Gqa8Long, true>(p, stream);
+            launch<GqaSharedDirect, true>(p, stream);
         } else if (qsa_uses_small_wide_tile(p)) {
-            launch<Gqa8ShortWide>(p, stream);
+            launch<GqaSharedDirect>(p, stream);
         } else if (uniform_q && p.seqlen_k >= 2048) {
             launch<Gqa8Wide>(p, stream);
         } else if (p.seqlen_k >= 2048) {
@@ -487,8 +465,8 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
         }
         return true;
     }
-    if (p.h == 16 * p.h_k && p.k_row_stride == 256 && p.v_row_stride == 256) {
-        launch<Gqa16>(p, stream);
+    if (p.h == 16 * p.h_k && p.k_row_stride == p.v_row_stride) {
+        launch<GqaSharedVarlen512>(p, stream);
         return true;
     }
     if (p.h > 16 * p.h_k && p.h < 32 * p.h_k) {
@@ -501,20 +479,43 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
         launch<Gqa32Single>(p, stream);
     } else if (p.seqlen_q <= 128 && int64_t(p.b) * p.seqlen_q >= 256 && p.seqlen_k > 128) {
         if (split || p.use_kblockm_16 || p.use_kblockm_128) { return false; }
-        if (uniform_q) { launch<Gqa32BatchedQregs, false>(p, stream); }
-        else { launch<Gqa32Batched, false>(p, stream); }
-    } else if (p.seqlen_q > 128 && p.seqlen_k > 128 && p.k_row_stride == 256 && p.v_row_stride == 256) {
-        launch<Gqa32Large>(p, stream);
-    } else if (split ? (p.seqlen_q <= 128 && p.seqlen_k <= 2048) : p.seqlen_k <= 128) {
-        launch<Gqa32N16>(p, stream);
+        launch<Gqa32Batched, false>(p, stream);
     } else {
         launch<Gqa32N32>(p, stream);
     }
     return true;
 }
 
+bool run_qsa_union_supported(Flash_fwd_params const& p) {
+#if FLASHATTENTION_ENABLE_DECOUPLED
+    return p.arch == 89 && p.is_qsa && p.is_bf16
+        && p.d == 256 && p.dv == 256 && p.h_k > 0 && p.h > 0
+        && p.h % p.h_k == 0 && p.h / p.h_k <= 32 && p.h_k <= 65535 && p.pack_gqa
+        && ((p.seqlen_q == 1 && p.b == p.total_q) || (p.seqlen_q > 1 && p.b < p.total_q))
+        && p.total_q >= 64 && int64_t(p.total_q) * (p.h / p.h_k) >= 768
+        && p.seqlen_k >= 64 && p.seqlen_k <= 8192 && p.num_splits == 1
+        && p.is_causal && !p.is_local && !p.attention_chunk && p.softcap == 0.f && p.scale_softmax > 0.f
+        && !p.qsa_allow_aiu && p.cu_seqlens_q && p.seqused_k && p.page_table
+        && !p.seqused_q && !p.cu_seqlens_k && !p.knew_ptr && !p.vnew_ptr
+        && !p.qv_ptr && !p.rotary_cos_ptr && !p.rotary_sin_ptr && !p.s_aux_ptr
+        && !p.leftpad_k && !p.kv_batch_idx
+        && p.page_size > 0 && p.num_pages > 0 && p.v_dim_stride == 1
+        && 2LL * ((p.seqlen_k + 63) / 64 * 64) * p.h_k * 512 <= (256LL << 20)
+        && p.k_batch_stride % 8 == 0 && p.k_row_stride % 8 == 0 && p.k_head_stride % 8 == 0
+        && p.v_batch_stride % 8 == 0 && p.v_row_stride % 8 == 0 && p.v_head_stride % 8 == 0;
 #else
+    return false;
+#endif
+}
+
+
+#else
+bool run_qsa_union_supported(Flash_fwd_params const&) { return false; }
 bool run_qsa(Flash_fwd_params&, hggcStream_t) { return false; }
 bool run_qsa_sm80_n32_head(Flash_fwd_params&, hggcStream_t) { return false; }
 bool run_qsa_decode_combine(Flash_fwd_params const&, hggcStream_t) { return false; }
+#endif
+
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FLASHATTENTION_QSA_FP8)
+#include "fp8.cu"
 #endif
