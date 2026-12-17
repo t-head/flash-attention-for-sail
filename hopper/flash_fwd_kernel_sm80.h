@@ -232,8 +232,16 @@ public:
                            p.cu_seqlens_q, p.cu_seqlens_k, nullptr, p.seqused_q, p.seqused_k, nullptr, nullptr};
             if (m * kBlockM >= lengths.seqlen_q) { return; }
             cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m, head, bidb, 0};
-            if (mainloop.mma_hd128_team(
-                    p, output, softmax, tid, lengths, coord, storage, team, partner_m, odd_head)) {
+            bool const valid = [&] {
+                if constexpr (CollectiveMainloop::DoubleVHd64) {
+                    return mainloop.mma_hd64_team(p, output, softmax, tid, lengths, coord,
+                                                 storage, team, partner_m, odd_head);
+                } else {
+                    return mainloop.mma_hd128_team(p, output, softmax, tid, lengths, coord,
+                                                  storage, team, partner_m, odd_head);
+                }
+            }();
+            if (valid) {
                 epilogue.template store<false, true>(params.epilogue, output, softmax.row_sum, storage,
                                                       TiledMma{}, tid, coord, TiledMma{}, 4 + team);
             } else {
