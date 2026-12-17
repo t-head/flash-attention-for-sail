@@ -17,6 +17,8 @@
   ],
   "fa3-d256-fwd": [
     "hopper/test_flash_attn.py::test_d256_causal_training_forward",
+    "hopper/test_flash_attn.py::test_d256_causal_training_forward_dense_gqa",
+    "hopper/test_flash_attn.py::test_d256_training_fwd_large_stride",
     "hopper/test_flash_attn.py::test_d256_training_fwd_grid_z_limit"
   ],
   "fa3": [

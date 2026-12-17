@@ -1164,6 +1164,40 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+@pytest.mark.skipif(DISABLE_HDIM64, reason="requires HD64")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("sq,kv_heads", [(4096, 16), (4095, 4), (1153, 16)])
+def test_flash_attn_hd64_strided_kv(sq, kv_heads, dtype):
+    torch.manual_seed(42)
+    heads, d, sk = 16, 64, 8192
+    # Exercise a large row stride without a quadratic reference tensor.
+    q = torch.randn(3, sq, heads, d, device="cuda", dtype=dtype)
+    k, v = (
+        torch.empty(3, sk, 512, d, device="cuda", dtype=dtype)
+        .narrow(2, 0, kv_heads)
+        .normal_()
+        for _ in range(2)
+    )
+    rows = [0, 63, 64, 127, 128, sq - 1]
+    head_ids = torch.arange(heads, device=q.device) // (heads // kv_heads)
+    scores = torch.einsum(
+        "bqhd,bkhd->bhqk", q[:, rows].float(), k[:, :, head_ids].float()
+    ) / math.sqrt(d)
+    ref = torch.einsum(
+        "bhqk,bkhd->bqhd", scores.softmax(dim=-1), v[:, :, head_ids].float()
+    )
+    for key, value in [(k, v), (k.contiguous(), v.contiguous())]:
+        out, lse, *_ = flash_attn_func(q, key, value, return_attn_probs=True)
+        torch.testing.assert_close(
+            out[:, rows].float(), ref, rtol=1e-2, atol=5e-4
+        )
+        torch.testing.assert_close(
+            lse[:, :, rows], scores.logsumexp(dim=-1), rtol=1e-5, atol=2e-4
+        )
+
+
 @pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
@@ -1331,11 +1365,17 @@ def _d256_forward_with_dispatch_check(run, expected_team):
                if event.device_type == torch.autograd.DeviceType.CUDA]
     assert kernels, "the profiler did not record a device launch"
     teams = [name for name in kernels if "FlashAttnFwdD256Team" in name]
-    if expected_team is None:
-        assert not teams
+    compact = any("D256PackedGQAScheduler" in name for name in kernels)
+    if expected_team == "compact_pack":
+        assert compact and not teams, kernels
+    elif expected_team == "direct_pack":
+        assert any("FlashAttnFwdSm80" in name and "SingleTileScheduler<false, false, true," in name
+                   for name in kernels), kernels
+    elif expected_team is None:
+        assert not teams and not compact, kernels
     else:
-        packed, late_release = (str(flag).lower() for flag in expected_team)
-        specialization = rf"SingleTileScheduler<[^>]*>,\s*{packed},\s*{late_release},\s*(?:true|false)>"
+        varlen, single_kv = (str(flag).lower() for flag in expected_team)
+        specialization = rf"SingleTileScheduler<{varlen},[^>]*>,\s*{single_kv}>"
         assert any(re.search(specialization, name) for name in teams), kernels
     return result
 
@@ -1350,29 +1390,68 @@ def _d256_forward_with_dispatch_check(run, expected_team):
     ("varlen", (129, 257, 1025), (0, 129, 1025), False, True),
     ("varlen", (8193, 8193), (8193, 8193), False, True),
     ("fixed", (8,) * 8, (2048,) * 8, None, True),
-    ("fixed", (8,) * 64, (2048,) * 64, None, False),
+    ("fixed", (8,) * 64, (2048,) * 64, None, DISABLE_PACKGQA),
     ("fixed", (8,) * 64, (2048,) * 64, False, True),
-    ("fixed", (129,) * 32, (65,) * 32, None, False),
-    ("varlen", (16,) * 16, (8192,) * 16, None, False),
+    ("fixed", (129,) * 32, (65,) * 32, None, DISABLE_PACKGQA),
+    ("fixed", (40,) * 8, (40,) * 8, None, "single_kv"),
+    ("fixed", (48,) * 8, (48,) * 8, False, "single_kv"),
+    ("fixed", (49,) * 8, (49,) * 8, False, True),
+    ("fixed", (40,) * 8, (48,) * 8, False, True),
+    ("varlen", (40,) * 8, (40,) * 8, False, True),
+    ("fixed", (56,) * 128, (56,) * 128, None, False),
+    ("fixed", (64,) * 128, (64,) * 128, None, False),
+    ("fixed", (64,) * 32, (64,) * 32, None, True),
+    ("fixed", (41,) * 128, (41,) * 128, None, DISABLE_PACKGQA),
+    ("fixed", (80,) * 14, (80,) * 14, None, "direct_pack"),
+    ("fixed", (104,) * 17, (104,) * 17, None, "direct_pack"),
+    ("fixed", (97,) * 18, (97,) * 18, None, "direct_pack"),
+    ("fixed", (81,) * 19, (81,) * 19, None, "direct_pack"),
+    ("fixed", (81,) * 19, (81,) * 19, False, True),
+    ("fixed", (104,) * 17, (104,) * 17, True, False),
+    ("fixed", (113,) * 18, (113,) * 18, None, True),
+    ("fixed", (81,) * 20, (81,) * 20, None, DISABLE_PACKGQA),
+    ("fixed", (89,) * 39, (89,) * 39, None, DISABLE_PACKGQA),
+    ("fixed", (96,) * 32, (96,) * 32, None, True),
+    ("fixed", (112,) * 32, (112,) * 32, None, True),
+    ("fixed", (96,) * 128, (96,) * 128, None, DISABLE_PACKGQA),
+    ("fixed", (113,) * 128, (113,) * 128, None, False),
+    ("fixed", (120,) * 160, (120,) * 160, None, False),
+    ("fixed", (65,) * 64, (65,) * 64, None, DISABLE_PACKGQA),
+    ("fixed", (65,) * 64, (65,) * 64, False, True),
+    ("fixed", (73,) * 128, (73,) * 128, None, DISABLE_PACKGQA),
+    ("fixed", (128,) * 64, (128,) * 64, None, True),
+    ("varlen", (16,) * 16, (8192,) * 16, None, DISABLE_PACKGQA),
     ("varlen", (64,) * 32, (2048,) * 32, None, True),
-    ("varlen", (65,) * 32, (2048,) * 32, None, False),
-    ("varlen", (3,) * 255 + (1025,), (3,) * 255 + (1025,), None, False),
+    ("varlen", (65,) * 32, (2048,) * 32, None, DISABLE_PACKGQA),
+    ("varlen", (3,) * 255 + (1025,), (3,) * 255 + (1025,), None, DISABLE_PACKGQA),
     ("varlen", (64,) * 63 + (1536,), (64,) * 63 + (1536,), None, True),
     ("varlen", (2048,) + (32,) * 63, (2048,) + (32,) * 63, None, True),
     ("varlen", (64,) * 63 + (2048,), (64,) * 63 + (2048,), None, True),
     ("varlen", (32,) * 255 + (4096,), (32,) * 255 + (4096,), None, True),
     ("varlen", (64,) * 255 + (4096,), (64,) * 255 + (4096,), None, True),
-    ("varlen", (23,) * 63 + (2048,), (23,) * 63 + (2048,), None, False),
+    ("varlen", (64,) * 255 + (4097,), (64,) * 255 + (4097,), None, True),
+    ("varlen", (65,) * 255 + (4096,), (65,) * 255 + (4096,), None, "compact_pack"),
+    ("varlen", (4097,) + (65,) * 255, (4097,) + (65,) * 255, None, "compact_pack"),
+    ("varlen", (66,) * 255 + (4097,), (66,) * 255 + (4097,), None, "compact_pack"),
+    ("varlen", (97,) * 255 + (4097,), (97,) * 255 + (4097,), None, "compact_pack"),
+    ("varlen", (4097,) + (97,) * 255, (4097,) + (97,) * 255, None, "compact_pack"),
+    ("varlen", (0, 194) * 127 + (97, 4097), (0, 194) * 127 + (97, 4097), None, "compact_pack"),
+    ("varlen", (97,) * 255 + (4097,), (97,) * 255 + (4097,), False, True),
+    ("varlen", (97,) * 255 + (4097,), (97,) * 255 + (4097,), True, False),
+    ("varlen", (113,) * 255 + (4097,), (113,) * 255 + (4097,), None, True),
+    ("varlen", (129,) * 255 + (4097,), (129,) * 255 + (4097,), None, "compact_pack"),
+    ("varlen", (65,) * 63 + (4097,), (65,) * 63 + (4097,), None, True),
+    ("varlen", (23,) * 63 + (2048,), (23,) * 63 + (2048,), None, DISABLE_PACKGQA),
     ("varlen", (24,) * 63 + (2048,), (24,) * 63 + (2048,), None, True),
     ("varlen", (31,) * 63 + (2048,), (31,) * 63 + (2048,), None, True),
     ("varlen", (0, 64) * 31 + (32, 2048), (0, 64) * 31 + (32, 2048), None, True),
-    ("varlen", (24, 72) * 95 + (48, 3072), (24, 72) * 95 + (48, 3072), None, False),
+    ("varlen", (24, 72) * 95 + (48, 3072), (24, 72) * 95 + (48, 3072), None, DISABLE_PACKGQA),
     ("varlen", (32,) * 191 + (3072,), (32,) * 191 + (3072,), None, True),
     ("varlen", (0, 1, 63, 65, 128, 0), (0, 1, 63, 65, 128, 0), False, True),
-    ("varlen", (65,) * 63 + (2048,), (65,) * 63 + (2048,), None, False),
-    ("varlen", (64,) * 63 + (1025,), (64,) * 63 + (1025,), None, False),
-    ("varlen", (3,) * 255 + (4096,), (3,) * 255 + (4096,), None, False),
-    ("varlen", (64,) * 63 + (2048,), (32,) * 63 + (2048,), None, False),
+    ("varlen", (65,) * 63 + (2048,), (65,) * 63 + (2048,), None, DISABLE_PACKGQA),
+    ("varlen", (64,) * 63 + (1025,), (64,) * 63 + (1025,), None, DISABLE_PACKGQA),
+    ("varlen", (3,) * 255 + (4096,), (3,) * 255 + (4096,), None, DISABLE_PACKGQA),
+    ("varlen", (64,) * 63 + (2048,), (32,) * 63 + (2048,), None, DISABLE_PACKGQA),
     ("varlen", (8193,) + (3,) * 255, (8193,) + (3,) * 255, None, True),
 ])
 def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, expect_team):
@@ -1393,9 +1472,12 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
         op, args = flash_attn_varlen_func, (q, k, v, cu_q, cu_k, max(q_lengths), max(k_lengths))
 
     packed = layout == "varlen" and len(q_lengths) > 1
-    output, lse = _d256_forward_with_dispatch_check(
-        lambda: op(*args, **kwargs), (packed, max(k_lengths) >= 8192) if expect_team or DISABLE_PACKGQA else None,
-    )
+    expected = (packed or max(k_lengths) >= 8192, False) if expect_team else None
+    if expect_team == "single_kv":
+        expected = (False, True)
+    elif expect_team in ("direct_pack", "compact_pack") and not DISABLE_PACKGQA:
+        expected = expect_team
+    output, lse = _d256_forward_with_dispatch_check(lambda: op(*args, **kwargs), expected)
     again, lse_again = op(*args, **kwargs)
     reference, reference_lse = op(*args, **kwargs, sm_margin=1)
     assert torch.equal(output.view(torch.int16), again.view(torch.int16))
@@ -1403,6 +1485,21 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
     delta = torch.linalg.vector_norm(output.float() - reference.float())
     assert delta <= 0.004 * torch.linalg.vector_norm(reference.float())
     torch.testing.assert_close(lse, reference_lse, rtol=0.0005, atol=0.002)
+
+    if layout == "fixed" and q_lengths == k_lengths and q.shape[1] <= 64 and not DISABLE_BACKWARD:
+        dout = torch.randn_like(output)
+
+        def backward(out, grad=dout):
+            return torch.ops.flash_attn_3.bwd(grad, q, k, v, out, lse, is_causal=True, deterministic=True)[:3]
+
+        # A strided O takes the original, fully padded path.
+        ref = backward(F.pad(output, (0, 8))[..., :256])
+        # Whole tiles require a 16-byte aligned dO on the default path.
+        offset = 1 if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD") == "TRUE" else 8
+        offset_grad = F.pad(dout, (offset, 0))[..., offset:]
+        for grad in (dout, dout, offset_grad, dout.detach().requires_grad_()):
+            for got, want in zip(backward(output, grad), ref):
+                assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
     for batch, (sq, sk) in enumerate(zip(q_lengths, k_lengths)):
         masked_rows = max(sq - sk, 0)
@@ -1419,26 +1516,26 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
 
 @requires_sm89_d256_forward
 @pytest.mark.parametrize("heads,kv_heads,causal,length,expected", [
-    (4, 2, True, 2047, None),
-    (4, 2, True, 4096, (False, False)),
-    (4, 2, False, 4096, (False, True)),
-    (4, 1, True, 2048, (False, False)),
-    (6, 2, True, 4097, (False, False)),
-    (3, 1, True, 4096, None),
-    (4, 4, False, 4096, None),
-    (2, 1, True, 2049, None),
-    (2, 1, False, 2049, (False, True)),
-    (8, 4, False, 2049, (False, True)),
-    (12, 4, True, 4097, (False, False)),
-    (16, 2, False, 2048, (False, True)),
-    (16, 8, True, 8192, (False, True)),
-    (32, 2, True, 2048, (False, False)),
-    (32, 2, False, 2049, (False, True)),
-    (32, 16, False, 2049, (False, True)),
-    (64, 4, True, 2048, (False, False)),
-    (2, 1, True, 8193, (False, True)),
-    (2, 1, False, 8193, (False, True)),
-    (1, 1, False, 4096, None),
+    (4, 2, True, 2047, False),
+    (4, 2, True, 4096, True),
+    (4, 2, False, 4096, True),
+    (4, 1, True, 2048, True),
+    (6, 2, True, 4097, True),
+    (3, 1, True, 4096, False),
+    (4, 4, False, 4096, False),
+    (2, 1, True, 2049, False),
+    (2, 1, False, 2049, True),
+    (8, 4, False, 2049, True),
+    (12, 4, True, 4097, True),
+    (16, 2, False, 2048, True),
+    (16, 8, True, 8192, True),
+    (32, 2, True, 2048, True),
+    (32, 2, False, 2049, True),
+    (32, 16, False, 2049, True),
+    (64, 4, True, 2048, True),
+    (2, 1, True, 8193, True),
+    (2, 1, False, 8193, True),
+    (1, 1, False, 4096, False),
 ])
 def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length, expected):
     torch.manual_seed(0)
@@ -1448,13 +1545,32 @@ def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length,
     def run(margin=0):
         return flash_attn_func(q, k, v, causal=causal, num_splits=1, return_attn_probs=True, sm_margin=margin)
 
-    out, lse = _d256_forward_with_dispatch_check(run, expected)
+    team = (causal and (length >= 8192 or heads % 4 != 0), False) if expected else None
+    out, lse = _d256_forward_with_dispatch_check(run, team)
     again, again_lse = run()
     assert torch.equal(out.view(torch.int16), again.view(torch.int16))
     assert torch.equal(lse.view(torch.int32), again_lse.view(torch.int32))
     ref, ref_lse = run(margin=1)
     assert (out.float() - ref.float()).norm() <= 0.004 * ref.float().norm()
     torch.testing.assert_close(lse, ref_lse, rtol=0.0005, atol=0.002)
+
+
+@requires_sm89_d256_forward
+@pytest.mark.skipif(os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD") != "TRUE", reason="requires D256 opt-in")
+def test_d256_training_fwd_large_stride():
+    # A truncated descriptor sees the zero padding instead of row 1.
+    opts = {"device": "cuda", "dtype": torch.bfloat16}
+    stride = (1 << 32) + 8192
+    storage = torch.empty(stride + 8192, **opts)
+    storage[:16384].zero_()
+    storage[stride:].fill_(1)
+    q = storage.as_strided((2, 2, 16, 256), (4096, stride, 256, 1))
+    k = torch.zeros(2, 2, 2, 256, **opts)
+    k[:, 1].fill_(1)
+    for pack in ((None, False) if DISABLE_PACKGQA else (None, False, True)):
+        out, lse = flash_attn_func(q, k, k, causal=True, num_splits=1, pack_gqa=pack, return_attn_probs=True)
+        torch.testing.assert_close(out, q.contiguous(), rtol=0, atol=0)
+        torch.testing.assert_close(lse, q[..., 0].transpose(1, 2).float() * 16, rtol=0, atol=1e-5)
 
 
 @requires_sm89_d256_forward
@@ -1466,7 +1582,7 @@ def test_d256_training_fwd_grid_z_limit(batch):
     v = torch.zeros(1, 2, 2, 256, **options)
     v[:, 1].fill_(2)
     v = v.expand(batch, -1, -1, -1)
-    expected_team = (False, False) if batch == 65535 else None
+    expected_team = (False, True) if batch == 65535 else None
     output, lse = _d256_forward_with_dispatch_check(
         lambda: flash_attn_func(q, k, v, causal=True, num_splits=1, pack_gqa=False, return_attn_probs=True),
         expected_team,
