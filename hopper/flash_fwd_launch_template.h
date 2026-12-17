@@ -516,6 +516,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
             && (params.b == 1 || params.b == 2 || params.b == 4)
             && params.h == 16 && params.h_k == 8 && params.d == 64 && params.dv == 64
             && params.seqlen_q == 16384 && params.seqlen_k == 16384
+            && params.scale_softmax == 0.125f  // Validated default scale for HD64.
             && params.is_causal && !params.is_local && params.attention_chunk == 0
             && !params.cu_seqlens_q && !params.cu_seqlens_k
             && !params.seqused_q && !params.seqused_k && !params.leftpad_k
