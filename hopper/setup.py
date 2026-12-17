@@ -196,8 +196,10 @@ if not SKIP_CUDA_BUILD:
         sources += ["qsa/dispatch.cu"]
         if ENABLE_QSA_FP8:
             sources += ["qsa/fp8.cu"]
+        if not DISABLE_HDIM256 and not DISABLE_SM8x and not FA3_HLLM_BUILD:
+            sources += ["qsa/physical_forward_driver.cpp", "qsa/physical_forward.cu"]
         if not DISABLE_BACKWARD and not DISABLE_HDIM256 and not DISABLE_SM8x and not FA3_HLLM_BUILD:
-            sources += ["qsa/backward.cu"]
+            sources += ["qsa/backward.cu", "qsa/physical_backward_driver.cpp", "qsa/physical_backward.cu"]
 
     include_dirs = [
         str(Path(this_dir)),
