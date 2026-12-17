@@ -512,21 +512,22 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     if constexpr (Arch == 80 && kHeadDim == 64 && kHeadDimV == 64
                   && cute::is_same_v<T, cutlass::bfloat16_t>
                   && !Is_QSA && !Split && !PagedKVNonTMA && !Has_softcap && !PackGQA) {
-        char const* enabled = std::getenv("FLASHATTENTION_PPU_SM80_HD64_TEAM");
-        if (enabled && std::strcmp(enabled, "1") == 0
+        if (params.seqlen_q == 16384 && params.seqlen_k == 16384
             && (params.b == 1 || params.b == 2 || params.b == 4)
             && params.h == 16 && params.h_k == 8 && params.d == 64 && params.dv == 64
-            && params.seqlen_q == 16384 && params.seqlen_k == 16384
             && params.scale_softmax == 0.125f  // Validated default scale for HD64.
             && params.is_causal && !params.is_local && params.attention_chunk == 0
             && !params.cu_seqlens_q && !params.cu_seqlens_k
             && !params.seqused_q && !params.seqused_k && !params.leftpad_k
             && !params.knew_ptr && !params.qv_ptr && !params.kv_batch_idx && !params.s_aux_ptr) {
-            run_flash_fwd<80, 64, 64, 1, T, T_out,
-                true, false, false, false, false, false, 1,
-                false, false, false, false, false, true, false, false,
-                false, flash::QsaConfig, false, true>(params, stream);
-            return;
+            char const* enabled = std::getenv("FLASHATTENTION_PPU_SM80_HD64_TEAM");
+            if (enabled && std::strcmp(enabled, "1") == 0) {
+                run_flash_fwd<80, 64, 64, 1, T, T_out,
+                    true, false, false, false, false, false, 1,
+                    false, false, false, false, false, true, false, false,
+                    false, flash::QsaConfig, false, true>(params, stream);
+                return;
+            }
         }
     }
 #endif
