@@ -506,7 +506,14 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     }
 
     int device;
+#ifdef FLASHATTENTION_D256_FWD_IMPL
+    auto const check_hggc = [](hggcError_t status) {
+        if (status != hggcSuccess) { throw std::runtime_error(hggcGetErrorString(status)); }
+    };
+    check_hggc(hggcGetDevice(&device));
+#else
     CHECK_CUDA(hggcGetDevice(&device));
+#endif
     typename AttnKernel::Params kernel_params = [&] {
 #ifdef USE_PPU
         if constexpr (Arch < 90) {
@@ -532,6 +539,29 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
     dim3 block_dims = AttnKernel::get_block_shape();
     int smem_size = AttnKernel::SharedStorageSize;
+#ifdef FLASHATTENTION_D256_FWD_IMPL
+    if constexpr (D256Training) {
+        static_assert(Arch == 89 && ClusterM == 1);
+        auto kernel = cutlass::device_kernel<AttnKernel>;
+        if (smem_size >= 48 * 1024) {
+            auto const status = hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+            if (status == hggcErrorInvalidValue || status == hggcErrorNotSupported) {
+                auto const last = hggcGetLastError();
+                if (last == hggcSuccess || last == status) { return false; }
+                check_hggc(last);
+            }
+            check_hggc(status);
+        }
+        // All D256 grids above are independent of occupancy. Check the native
+        // launch result before reporting success, even when the last error is clear.
+        void* args[] = {&kernel_params};
+        auto const status = hggcLaunchKernel(kernel, grid_dims, block_dims, args, smem_size, stream);
+        auto const last = hggcGetLastError();
+        check_hggc(status);
+        check_hggc(last);
+        return true;
+    }
+#endif
     // int smem_size_q = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_q));
     // int smem_size_k = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_k));
     // int smem_size_v = sizeof(decltype((typename CollectiveMainloop::TensorStorage{}).smem_v));
@@ -550,20 +580,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     } else {
         auto kernel = cutlass::device_kernel<AttnKernel>;
         if (smem_size >= 48 * 1024) {
-#ifdef FLASHATTENTION_D256_FWD_IMPL
-            auto status = hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
-            if constexpr (D256Training) {
-                if (status == hggcErrorInvalidValue || status == hggcErrorNotSupported) {
-                    // Fall back on an unsupported opt-in without masking an unrelated error.
-                    auto const last = hggcGetLastError();
-                    if (last == hggcSuccess || last == status) { return false; }
-                    status = last;
-                }
-            }
-            if (status != hggcSuccess) { throw std::runtime_error(hggcGetErrorString(status)); }
-#else
             CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-#endif
         }
 #ifdef USE_PPU
         int blocks_per_sm;
@@ -586,9 +603,6 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                                            Arch >= 90 && Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation /*launch_with_pdl*/);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
-#ifdef FLASHATTENTION_D256_FWD_IMPL
-    if constexpr (D256Training) { return true; }
-#endif
 }
 
 template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA>

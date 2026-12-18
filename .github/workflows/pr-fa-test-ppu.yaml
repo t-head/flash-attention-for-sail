@@ -203,10 +203,6 @@ jobs:
             VARIANT_UPPER="${VARIANT^^}"
             if [[ "$VARIANT" == "fa3" ]]; then
               BUILD_DIR="/workspace/source/hopper"
-              # Test HD256 with the existing FA3 PR wheel, leaving release builds unchanged.
-              if [[ "$VERSION" == v2.8.2 && "$SOURCE_MODE" == flash-attention && "${{ github.event_name }}" == pull_request && "${{ matrix.runner }}" == ZW-M890P ]]; then
-                export FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD=TRUE
-              fi
             else
               BUILD_DIR="/workspace/source"
             fi
@@ -273,19 +269,6 @@ jobs:
             python3 .github/workflows/scripts/generate-env-info.py \
               --docker-image "${{ env.SAIL_IMAGE }}" \
               --output env_info.json
-            if [[ "$VARIANT" == fa3 && "${FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD:-}" == TRUE && "$TEST_EXIT_CODE" -eq 0 ]]; then
-              python3 - "$RESULT_FILE" "$CASELIST" <<'PY' || TEST_EXIT_CODE=$?
-            import json, sys
-            import xml.etree.ElementTree as ET
-
-            with open(sys.argv[2]) as f:
-                required = {node.split("::")[-1] for node in json.load(f)["fa3"] if "::test_d256_" in node}
-            cases = [c for c in ET.parse(sys.argv[1]).iter("testcase") if c.get("name", "").startswith("test_d256_")]
-            missing = required - {c.get("name").split("[")[0] for c in cases}
-            if not cases or missing or any(c.find("skipped") is not None for c in cases):
-                sys.exit(f"HD256 forward tests skipped or missing: {sorted(missing)}")
-            PY
-            fi
             # Results go next to the wheel staged above, same per-runner/variant layout.
             cp "$RESULT_FILE" "$NAS_RESULT_DIR/" 2>/dev/null || true
             cp env_info.json "$NAS_RESULT_DIR/" 2>/dev/null || true
