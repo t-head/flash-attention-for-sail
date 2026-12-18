@@ -196,7 +196,6 @@ if not SKIP_CUDA_BUILD:
                     "-U__CUDA_NO_HALF_CONVERSIONS__",
                     "-U__CUDA_NO_HALF2_OPERATORS__",
                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
-                    "-mllvm", "-ppu-max-vreg-count=256",
                     "-mllvm", "-ppu-sink-matrix-addr=true",
                     "-mllvm", "-ppu-max-alloca-byte-size=320",
                     "-mllvm", "-ppu-sink-async-addr=true",

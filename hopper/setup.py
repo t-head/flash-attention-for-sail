@@ -156,7 +156,6 @@ if not SKIP_CUDA_BUILD:
                 "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED",
                 "-DCUTLASS_DEBUG_TRACE_LEVEL=0",
                 "-DNDEBUG",
-                "-mllvm", "-ppu-max-vreg-count=256",
                 "-mllvm", "-ppu-sink-matrix-addr=true",
                 "-mllvm", "-ppu-max-alloca-byte-size=320",
                 "-mllvm", "-ppu-sink-async-addr=true",
