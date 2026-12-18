@@ -135,8 +135,8 @@ struct PagedKVManager {
 
     // Stage 1 reuses each K token index for V.
     static_assert(!ReuseQsaTokenIndex || (Is_QSA && QsaConfig::Stages == 1 && KV_Same_Iter
-        && QsaConfig::DirectIndex && QsaConfig::RowBytes == 128
-        && ((kBlockN == 16 && NumThreads == 32) || ((kBlockN == 16 || kBlockN == 32) && NumThreads == 64))
+        && QsaConfig::DirectIndex && (QsaConfig::RowBytes == 128 || QsaConfig::RowBytes == 64)
+        && ((kBlockN == 16 && NumThreads == 32) || ((kBlockN == 16 || kBlockN == 32) && (NumThreads == 64 || NumThreads == 128)))
         && kHeadDim == 256 && kHeadDimV == 256
         && std::is_same_v<Element, cutlass::bfloat16_t>));
 #if defined(USE_PPU) && USE_AIU
@@ -795,7 +795,9 @@ struct PagedKVManager {
             if (QsaConfig::RowBytes || should_load) {
                 #pragma unroll
                 for (int k = 0; k < size<2>(tKsK); ++k) {
-                    int const ki = get<1>(tKcK(_0{}, _0{}, k)) / kGmemElemsPerLoad;
+                    int const ki = (Is_QSA && QsaConfig::GroupPrefix)
+                        ? int(uint32_t(get<1>(tKcK(_0{}, _0{}, k))) / uint32_t(kGmemElemsPerLoad))
+                        : get<1>(tKcK(_0{}, _0{}, k)) / kGmemElemsPerLoad;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                     if constexpr (QsaConfig::NativeK) {
                         // Offset within the native K tile; preserve the tensor's base.
@@ -992,7 +994,9 @@ struct PagedKVManager {
                 Tensor mV_paged_cur_copy = cute::tiled_divide(mV_paged_cur, Shape<Int<kGmemElemsPerLoad>>{});
                 #pragma unroll
                 for (int k = 0; k < size<2>(tVsV); ++k) {
-                    int const ki = get<1>(tVcV(_0{}, _0{}, k)) / kGmemElemsPerLoad;
+                    int const ki = (Is_QSA && QsaConfig::GroupPrefix)
+                        ? int(uint32_t(get<1>(tVcV(_0{}, _0{}, k))) / uint32_t(kGmemElemsPerLoad))
+                        : get<1>(tVcV(_0{}, _0{}, k)) / kGmemElemsPerLoad;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                     if constexpr (NativeV) {
                         uint32_t const offset = native_kv_copy_offset(native_base, m, k);

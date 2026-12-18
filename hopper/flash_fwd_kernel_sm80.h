@@ -123,6 +123,7 @@ public:
         EpilogueArguments epilogue{};
         cutlass::KernelHardwareInfo hw_info{};
         TileSchedulerArguments scheduler{};
+        int32_t const* qsa_any_fallback_ptr = nullptr;
     };
 
     // Kernel entry point API
@@ -131,6 +132,7 @@ public:
         EpilogueParams epilogue{};
         cutlass::KernelHardwareInfo hw_info{};
         TileSchedulerParams scheduler{};
+        int32_t const* qsa_any_fallback_ptr = nullptr;
     };
 
     //
@@ -158,7 +160,8 @@ public:
             CollectiveMainloop::to_underlying_arguments(args.mainloop),
             CollectiveEpilogue::to_underlying_arguments(args.epilogue),
             hw_info,
-            TileScheduler::to_underlying_arguments(args.scheduler)
+            TileScheduler::to_underlying_arguments(args.scheduler),
+            args.qsa_any_fallback_ptr
         };
     }
 
@@ -196,6 +199,7 @@ public:
     CUTLASS_DEVICE
     void
     operator()(Params const& params, char* smem_buf) {
+        if (params.qsa_any_fallback_ptr && __ldg(params.qsa_any_fallback_ptr) == 0) { return; }
 
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
 
@@ -326,7 +330,7 @@ public:
             }
             flash::Softmax<CollectiveMainloop::QsaReplicateQK
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                               ? kBlockM / 8 : (Is_QSA ? 4 * kBlockM / NumThreads
+                               ? kBlockM / 8 : (Is_QSA ? (CollectiveMainloop::GroupPrefix && NumThreads == 256 ? 8 : 4) * kBlockM / NumThreads
                                                       : 2 * (2 * kBlockM / NumThreads)),
 #else
                                ? kBlockM / 8 : 2 * (2 * kBlockM / NumThreads),
@@ -362,7 +366,7 @@ public:
                 // LSE coordinates always use the M-split mainloop TiledMma:
                 // softmax.row_sum is produced on the QK M-split layout even
                 // when TiledMmaEpilogue is N-split.
-                epilogue.template store<CollectiveMainloop::UseInterleavedKVLayout>(
+                epilogue.template store<CollectiveMainloop::UseInterleavedKVLayout || CollectiveMainloop::Group4PairedV>(
                     params.epilogue, tOrO, softmax.row_sum, shared_storage, TiledMmaEpilogue{},
                     threadIdx.x, block_coord, TiledMma{});
             } else {
