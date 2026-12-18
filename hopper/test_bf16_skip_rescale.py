@@ -9,12 +9,12 @@ from flash_attn_interface import flash_attn_func, flash_attn_varlen_func, flash_
 from test_hggc_graph import capture_graph
 
 
+device_name = torch.cuda.get_device_name() if torch.cuda.is_available() else ""
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or "M890" not in torch.cuda.get_device_name()
+    not any(model in device_name for model in ("810E", "M890"))
     or os.getenv("FLASH_ATTENTION_DISABLE_HDIM128") == "TRUE"
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
-    reason="requires M890 BF16 HD128 varlen forward",
+    reason="requires 810E or M890 BF16 HD128 varlen forward",
 )
 
 
@@ -78,8 +78,34 @@ def test_query_chunking(varlen):
     check_switch(varlen, lambda: varlen(65)[-1, 0])
 
 
+@pytest.mark.skipif(os.getenv("FLASH_ATTENTION_DISABLE_PAGEDKV") == "TRUE", reason="requires paged KV")
+def test_varlen_vs_paged_chunks():
+    # Original #112 reproducer, including the final partial chunk.
+    n = 93
+    generator = torch.Generator(device="cuda").manual_seed(73)
+
+    def draw(heads):
+        return torch.randn(n, heads, 128, dtype=torch.bfloat16, device="cuda", generator=generator)
+
+    q, k, v = draw(16), draw(8), draw(8)
+    cu = offsets(0, n)
+    pages = torch.arange(n, dtype=torch.int32, device="cuda")[None]
+    torch.use_deterministic_algorithms(True)
+    full = flash_attn_varlen_func(q, k, v, cu, cu, n, n, causal=True)
+    chunks = []
+    for start in range(0, n, 4):
+        end = min(start + 4, n)
+        chunks.append(flash_attn_with_kvcache(
+            q[start:end], k[:, None], v[:, None], page_table=pages,
+            cache_seqlens=offsets(end), cu_seqlens_q=offsets(0, end - start),
+            max_seqlen_q=end - start, causal=True, num_splits=1, pack_gqa=False,
+        ))
+    assert torch.equal(full.view(torch.int16), torch.cat(chunks).view(torch.int16))
+
+
 @pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
-def test_hd128_team(varlen, paged):
+def test_hd128_forward(varlen, paged):
+    # These shapes exercise the SM89 team kernels on M890 and the SM80 mainloop on 810E.
     if paged and os.getenv("FLASH_ATTENTION_DISABLE_PAGEDKV") == "TRUE":
         pytest.skip("requires paged KV")
     options = dict(softmax_scale=1.0, num_splits=1, pack_gqa=False)
