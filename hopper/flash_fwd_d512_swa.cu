@@ -175,8 +175,18 @@ __device__ __forceinline__ int find_query_batch(int const* cu_q, int batch, int 
     return lo;
 }
 
-template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false, bool SplitKV = false>
+// Keep the two FP32 softmax fragments and the unnormalized PV accumulator
+// in their original per-thread order across a Verify4 handoff.
+enum class WindowStage { Whole, Prefix, Finish };
+constexpr int kWindowState = (kAtoms * 8 + 4) * kThreads;
+constexpr int kWindowCut = 7;  // 7 of 16 tiles, including the cost of restarting.
+
+template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false,
+          bool SplitKV = false, WindowStage Stage = WindowStage::Whole>
 __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
+    constexpr bool prefix = Stage == WindowStage::Prefix;
+    constexpr bool finish = Stage == WindowStage::Finish;
+    static_assert(Stage == WindowStage::Whole || (WindowLeft == 511 && DirectPaged && !VarlenQ && !SplitKV));
     static_assert(!DirectPaged || Paged);
     static_assert(!SplitKV || Paged);
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
@@ -189,287 +199,345 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     // local to 64 heads and apply the head offset only to global tensors.
     bool const paired = p.num_heads == 2 * kHeadsPerCTA;
     int const head_offset = paired ? (blockIdx.x % 2) * kHeadsPerCTA : 0;
-    int const query_idx = paired ? blockIdx.x / 2 : blockIdx.x;
-    int batch = blockIdx.y;
-    int query = query_idx;
-    if constexpr (VarlenQ) {
-        batch = find_query_batch(p.cu_q, p.batch, query);
-        query -= p.cu_q[batch];
-    }
-    int const q_start = VarlenQ ? p.cu_q[batch] : 0;
-    int const q_capacity = VarlenQ ? p.cu_q[batch + 1] - q_start : p.q_length;
-    int const q_count = p.used_q ? p.used_q[batch] : q_capacity;
-    if (!SplitKV && query >= q_count) { return; }
-    int const staged_start = VarlenQ ? d512_staged_start(q_start, batch) : batch * (p.q_length + WindowLeft);
-    int const k_start = DirectPaged ? max(0, p.lengths[batch] - (q_count + WindowLeft))
-                                    : (Paged ? staged_start : p.cu_k[batch]);
-    int const k_count = Paged ? min(p.lengths[batch], q_count + WindowLeft)
-        : (p.lengths ? p.lengths[batch] : p.cu_k[batch + 1] - k_start);
-    int right = query + k_count - q_count;
-    int left = max(right - WindowLeft, 0);
-    if constexpr (SplitKV) {
-        // Partition only this query's visible keys. Each CTA starts at a
-        // 32-key boundary so that at most the last nonempty split needs masking.
-        int const tiles = max(0, (right - left + kTileN) / kTileN);
-        int const begin = tiles * int(blockIdx.z) / p.num_splits;
-        int const end = tiles * (int(blockIdx.z) + 1) / p.num_splits;
-        right = min(right, left + end * kTileN - 1);
-        left += begin * kTileN;
-    }
-    int const output_token = VarlenQ ? q_start + query : batch * p.q_length + query;
-    auto* out = reinterpret_cast<uint4*>(p.o + (int64_t(output_token) * p.num_heads + head_offset) * kDim);
-    float* partial_out = nullptr;
-    auto* lse = p.lse + (VarlenQ ? query_idx : int64_t(batch) * p.num_heads * p.q_length + query);
-    int64_t const lse_stride = SplitKV ? p.partial_lse_head_stride : (VarlenQ ? p.total_q : p.q_length);
-    if constexpr (SplitKV) {
-        partial_out = p.partial_o + int64_t(blockIdx.z) * p.partial_o_split_stride
-            + int64_t(batch) * p.partial_o_batch_stride + int64_t(query_idx) * p.partial_o_row_stride
-            + int64_t(head_offset) * p.partial_o_head_stride;
-        lse = p.partial_lse + int64_t(blockIdx.z) * p.partial_lse_split_stride
-            + int64_t(batch) * p.partial_lse_batch_stride + query_idx;
-    }
-    lse += int64_t(head_offset) * lse_stride;
-    if (right < left || (SplitKV && query >= q_count)) {
-        if constexpr (SplitKV) {
-            for (int i = tid; i < kQElements / 4; i += kThreads) {
-                int const head = i / (kDim / 4);
-                auto* dst = reinterpret_cast<float4*>(partial_out + int64_t(head) * p.partial_o_head_stride);
-                dst[i % (kDim / 4)] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-        } else {
-            #pragma unroll
-            for (int i = tid; i < kQElements / 8; i += kThreads) { out[i] = make_uint4(0, 0, 0, 0); }
-        }
-        if (tid < kHeadsPerCTA) { lse[int64_t(tid) * lse_stride] = -INFINITY; }
-        return;
-    }
-
-    extern __shared__ __align__(128) uint16_t shared[];
-    auto* qv_smem = shared;
-    auto* k_smem = shared + kQvElements;
-    auto* score_smem = reinterpret_cast<float4*>(shared + kVElements);
-    auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(query_idx) * p.q_token_stride
-        + int64_t(head_offset) * p.q_head_stride;
-    auto mapped_for_tile = [&](int tile) {
-        if constexpr (DirectPaged) {
-            int const row = left + tile * kTileN;
-            return translate_paged_tile(p.page_table + int64_t(batch) * p.page_table_stride,
-                p.page_size, k_start + row, min(kTileN, right + 1 - row));
-        } else {
-            return PagedTile{};
-        }
-    };
-    auto copy_kv = [&](uint16_t* dst, uint16_t const* src, int64_t token_stride,
-                       int tile, int64_t page_stride, PagedTile const& mapped) {
-        int const row = left + tile * kTileN;
-        int const valid_end = right + 1;
-        if constexpr (DirectPaged) {
-            load_paged_tile(dst, src, token_stride, page_stride, p.page_size, warp, mapped);
-        } else {
-            src += int64_t(k_start + row) * token_stride;
-            load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);
-        }
-    };
-
-    int const last_tile = (right - left) / kTileN;
-    load_tile<kHeadsPerCTA>(qv_smem, q_src, kHeadsPerCTA, p.q_head_stride, warp);
-    auto const first = mapped_for_tile(0);
-    copy_kv(k_smem, p.k, p.k_token_stride, 0, p.k_page_stride, first);
-    flash::cp_async_wait<0>();
-    __syncthreads();
-
-    int const qv_base = __ppu_read_firstlane(reinterpret_cast<uintptr_t>(qv_smem) / 16);
-    int const k_base = __ppu_read_firstlane(reinterpret_cast<uintptr_t>(k_smem) / 16) + d_half * 1024;
-    int const v_base = qv_base + d_half * 1024;
-    int const q_base = qv_base + d_half * 2048 + (warp % 4) * 128;
-    uint32_t q_reg[kAtoms][4];
-    #pragma unroll
-    for (int d = 0; d < kAtoms; ++d) {
-        read_matrix<false, true>(q_reg[d], q_base + d / 4 * 512 + d % 4 * 2);
-    }
-    __syncthreads();
-    copy_kv(qv_smem, p.v, p.v_token_stride, 0, p.v_page_stride, first);
-    flash::cp_async_wait<0>();
-    __syncthreads();
-
-    float output[kAtoms][8];
-    auto out_acc = make_tensor(make_rmem_ptr(&output[0][0]),
-        make_layout(Shape<Shape<_2, _2, _2>, _1, _16>{}));
-    clear(out_acc);
-    flash::Softmax<2> softmax(p.scale * float(M_LOG2E));
-    fill(softmax.row_max, -INFINITY);
-    clear(softmax.row_sum);
-
+    // Two CTAs per CU. The first extra CTAs finish three shortened
+    // queries each. All other CTAs process two whole queries.
+    int const block = blockIdx.x;
+    int const extra = finish ? p.batch * 4 - 2 * int(gridDim.x) : 0;
+    bool const heavy = finish && block < extra;
+    int const count = finish ? 2 + int(heavy) : 1;
     #pragma unroll 1
-    for (int tile = 0; tile <= last_tile; ++tile) {
-        float scores[2][8];
-        auto score = make_tensor(make_rmem_ptr(&scores[0][0]),
-            make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
-        clear(score);
-        int const bank = tile & 1;
-        int const inactive = bank ^ 1;
-        int const v_addr = v_base + bank * (kKvElements / 8);
+    for (int item = 0; item < count; ++item) {
+        int batch = blockIdx.y;
+        int query = paired ? block / 2 : block;
+        bool resume = false;
+        if constexpr (VarlenQ) {
+            batch = find_query_batch(p.cu_q, p.batch, query);
+        } else if constexpr (prefix) {
+            batch = blockIdx.x / 4;
+            query = blockIdx.x % 4;
+            if (p.lengths[batch] < 511 + 4) { return; }
+        } else if constexpr (finish) {
+            if (item != 0) { __syncthreads(); }
+            int const row = 2 * block + min(block, extra) + item;
+            batch = row / 4;
+            query = row % 4;
+            resume = heavy && p.lengths[batch] >= 511 + 4;
+        }
+        int const query_idx = query;
+        if constexpr (VarlenQ) { query -= p.cu_q[batch]; }
+        int const q_start = VarlenQ ? p.cu_q[batch] : 0;
+        int const q_capacity = VarlenQ ? p.cu_q[batch + 1] - q_start : p.q_length;
+        int const q_count = p.used_q ? p.used_q[batch] : q_capacity;
+        if (!SplitKV && query >= q_count) { continue; }
+        int const staged_start = VarlenQ ? d512_staged_start(q_start, batch) : batch * (p.q_length + WindowLeft);
+        int const k_start = DirectPaged ? max(0, p.lengths[batch] - (q_count + WindowLeft))
+                                        : (Paged ? staged_start : p.cu_k[batch]);
+        int const k_count = Paged ? min(p.lengths[batch], q_count + WindowLeft)
+            : (p.lengths ? p.lengths[batch] : p.cu_k[batch + 1] - k_start);
+        int right = query + k_count - q_count;
+        int left = max(right - WindowLeft, 0);
+        if constexpr (SplitKV) {
+            // Partition only this query's visible keys. Each CTA starts at a
+            // 32-key boundary so that at most the last nonempty split needs masking.
+            int const tiles = max(0, (right - left + kTileN) / kTileN);
+            int const begin = tiles * int(blockIdx.z) / p.num_splits;
+            int const end = tiles * (int(blockIdx.z) + 1) / p.num_splits;
+            right = min(right, left + end * kTileN - 1);
+            left += begin * kTileN;
+        }
+        int const output_token = VarlenQ ? q_start + query : batch * p.q_length + query;
+        auto* out = reinterpret_cast<uint4*>(p.o + (int64_t(output_token) * p.num_heads + head_offset) * kDim);
+        float* partial_out = nullptr;
+        auto* lse = p.lse + (VarlenQ ? query_idx : int64_t(batch) * p.num_heads * p.q_length + query);
+        int64_t const lse_stride = SplitKV ? p.partial_lse_head_stride : (VarlenQ ? p.total_q : p.q_length);
+        if constexpr (SplitKV) {
+            partial_out = p.partial_o + int64_t(blockIdx.z) * p.partial_o_split_stride
+                + int64_t(batch) * p.partial_o_batch_stride + int64_t(query_idx) * p.partial_o_row_stride
+                + int64_t(head_offset) * p.partial_o_head_stride;
+            lse = p.partial_lse + int64_t(blockIdx.z) * p.partial_lse_split_stride
+                + int64_t(batch) * p.partial_lse_batch_stride + query_idx;
+        }
+        lse += int64_t(head_offset) * lse_stride;
+        if (right < left || (SplitKV && query >= q_count)) {
+            if constexpr (SplitKV) {
+                for (int i = tid; i < kQElements / 4; i += kThreads) {
+                    int const head = i / (kDim / 4);
+                    auto* dst = reinterpret_cast<float4*>(partial_out + int64_t(head) * p.partial_o_head_stride);
+                    dst[i % (kDim / 4)] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            } else {
+                #pragma unroll
+                for (int i = tid; i < kQElements / 8; i += kThreads) { out[i] = make_uint4(0, 0, 0, 0); }
+            }
+            if (tid < kHeadsPerCTA) { lse[int64_t(tid) * lse_stride] = -INFINITY; }
+            continue;
+        }
 
-        uint32_t kb[kAtoms][2][4];
-        auto load_k = [&](int d) {
-            read_matrix<false, false>(kb[d][0], k_base + operand_offset(d, 0));
-            read_matrix<false, false>(kb[d][1], k_base + operand_offset(d, 1));
+        extern __shared__ __align__(128) uint16_t shared[];
+        auto* qv_smem = shared;
+        auto* k_smem = shared + kQvElements;
+        auto* score_smem = reinterpret_cast<float4*>(shared + kVElements);
+        auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(query_idx) * p.q_token_stride
+            + int64_t(head_offset) * p.q_head_stride;
+        auto mapped_for_tile = [&](int tile) {
+            if constexpr (DirectPaged) {
+                int const row = left + tile * kTileN;
+                return translate_paged_tile(p.page_table + int64_t(batch) * p.page_table_stride,
+                    p.page_size, k_start + row, min(kTileN, right + 1 - row));
+            } else {
+                return PagedTile{};
+            }
         };
-        #pragma hggc mmatiestrictly
-        {
-            load_k(0);
+        auto copy_kv = [&](uint16_t* dst, uint16_t const* src, int64_t token_stride,
+                           int tile, int64_t page_stride, PagedTile const& mapped) {
+            int const row = left + tile * kTileN;
+            int const valid_end = right + 1;
+            if constexpr (DirectPaged) {
+                load_paged_tile(dst, src, token_stride, page_stride, p.page_size, warp, mapped);
+            } else {
+                src += int64_t(k_start + row) * token_stride;
+                load_tile<kTileN>(dst, src, min(kTileN, valid_end - row), token_stride, warp);
+            }
+        };
+
+        int const first_tile = resume ? kWindowCut : 0;
+        int const last_tile = prefix ? kWindowCut - 1 : (right - left) / kTileN;
+        load_tile<kHeadsPerCTA>(qv_smem, q_src, kHeadsPerCTA, p.q_head_stride, warp);
+        auto const first = mapped_for_tile(first_tile);
+        copy_kv(k_smem, p.k, p.k_token_stride, first_tile, p.k_page_stride, first);
+        flash::cp_async_wait<0>();
+        __syncthreads();
+
+        int const qv_base = __ppu_read_firstlane(reinterpret_cast<uintptr_t>(qv_smem) / 16);
+        int const k_base = __ppu_read_firstlane(reinterpret_cast<uintptr_t>(k_smem) / 16) + d_half * 1024;
+        int const v_base = qv_base + d_half * 1024;
+        int const q_base = qv_base + d_half * 2048 + (warp % 4) * 128;
+        uint32_t q_reg[kAtoms][4];
+        #pragma unroll
+        for (int d = 0; d < kAtoms; ++d) {
+            read_matrix<false, true>(q_reg[d], q_base + d / 4 * 512 + d % 4 * 2);
+        }
+        __syncthreads();
+        copy_kv(qv_smem, p.v, p.v_token_stride, first_tile, p.v_page_stride, first);
+        flash::cp_async_wait<0>();
+        __syncthreads();
+
+        float output[kAtoms][8];
+        auto out_acc = make_tensor(make_rmem_ptr(&output[0][0]),
+            make_layout(Shape<Shape<_2, _2, _2>, _1, _16>{}));
+        clear(out_acc);
+        flash::Softmax<2> softmax(p.scale * float(M_LOG2E));
+        fill(softmax.row_max, -INFINITY);
+        clear(softmax.row_sum);
+        if (resume) {
+            float const* state = p.partial_o + output_token * kWindowState;
             #pragma unroll
-            for (int d = 0; d < kAtoms; ++d) {
-                if (d + 1 < kAtoms) { load_k(d + 1); }
-                mma(scores[0], q_reg[d], kb[d][0]);
-                mma(scores[1], q_reg[d], kb[d][1]);
+            for (int j = 0; j < kAtoms * 8; ++j) output[j / 8][j % 8] = state[j * kThreads + tid];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                softmax.row_max(j) = state[(kAtoms * 8 + j) * kThreads + tid];
+                softmax.row_sum(j) = state[(kAtoms * 8 + 2 + j) * kThreads + tid];
             }
         }
 
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int const key = i / 2;
-            int const v = (i % 2) * 4;
-            score_smem[i * kThreads + tid] = make_float4(
-                scores[key][v], scores[key][v + 1], scores[key][v + 2], scores[key][v + 3]);
-        }
-        // The K readers and score producers have finished. The previous
-        // V slot is free and the current V slot was filled one tile ahead.
-        __syncthreads();
-        if (tile < last_tile) {
-            auto const next = mapped_for_tile(tile + 1);
-            copy_kv(k_smem, p.k, p.k_token_stride, tile + 1, p.k_page_stride, next);
-            copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride, next);
-        }
+        #pragma unroll 1
+        for (int tile = first_tile; tile <= last_tile; ++tile) {
+            float scores[2][8];
+            auto score = make_tensor(make_rmem_ptr(&scores[0][0]),
+                make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
+            clear(score);
+            int const bank = (tile - first_tile) & 1;
+            int const inactive = bank ^ 1;
+            int const v_addr = v_base + bank * (kKvElements / 8);
 
-        int const peer = tid ^ kHalfWarpGroup;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float4 const x = score_smem[i * kThreads + peer];
-            int const key = i / 2;
-            int const v = (i % 2) * 4;
-            scores[key][v] += x.x;
-            scores[key][v + 1] += x.y;
-            scores[key][v + 2] += x.z;
-            scores[key][v + 3] += x.w;
-        }
-        bool const needs_mask = tile == last_tile && left + (tile + 1) * kTileN > right + 1;
-        if (needs_mask) {
-            int const key_base = left + tile * kTileN + (lane % 4) * 2;
-            #pragma unroll
-            for (int key = 0; key < 2; ++key) {
+            uint32_t kb[kAtoms][2][4];
+            auto load_k = [&](int d) {
+                read_matrix<false, false>(kb[d][0], k_base + operand_offset(d, 0));
+                read_matrix<false, false>(kb[d][1], k_base + operand_offset(d, 1));
+            };
+            #pragma hggc mmatiestrictly
+            {
+                load_k(0);
                 #pragma unroll
-                for (int v = 0; v < 8; ++v) {
-                    int const idx = key_base + key * 16 + (v % 2) + (v / 4) * 8;
-                    if (idx > right) { scores[key][v] = -INFINITY; }
+                for (int d = 0; d < kAtoms; ++d) {
+                    if (d + 1 < kAtoms) { load_k(d + 1); }
+                    mma(scores[0], q_reg[d], kb[d][0]);
+                    mma(scores[1], q_reg[d], kb[d][1]);
                 }
             }
-        }
-        auto previous_max = make_fragment_like(softmax.row_max);
-        cute::copy(softmax.row_max, previous_max);
-        auto score_rows = make_tensor(score.data(), flash::convert_layout_acc_rowcol(score.layout()));
-        flash::template reduce_max<false>(score_rows, softmax.row_max);
 
-        // The first tile has no prior softmax contributions to rescale.
-        if (tile != 0 && (softmax.row_max(0) > previous_max(0) || softmax.row_max(1) > previous_max(1))) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int const key = i / 2;
+                int const v = (i % 2) * 4;
+                score_smem[i * kThreads + tid] = make_float4(
+                    scores[key][v], scores[key][v + 1], scores[key][v + 2], scores[key][v + 3]);
+            }
+            // The K readers and score producers have finished. The previous
+            // V slot is free and the current V slot was filled one tile ahead.
+            __syncthreads();
+            if (tile < last_tile) {
+                auto const next = mapped_for_tile(tile + 1);
+                copy_kv(k_smem, p.k, p.k_token_stride, tile + 1, p.k_page_stride, next);
+                copy_kv(qv_smem + inactive * kKvElements, p.v, p.v_token_stride, tile + 1, p.v_page_stride, next);
+            }
+
+            int const peer = tid ^ kHalfWarpGroup;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4 const x = score_smem[i * kThreads + peer];
+                int const key = i / 2;
+                int const v = (i % 2) * 4;
+                scores[key][v] += x.x;
+                scores[key][v + 1] += x.y;
+                scores[key][v + 2] += x.z;
+                scores[key][v + 3] += x.w;
+            }
+            bool const needs_mask = tile == last_tile && left + (tile + 1) * kTileN > right + 1;
+            if (needs_mask) {
+                int const key_base = left + tile * kTileN + (lane % 4) * 2;
+                #pragma unroll
+                for (int key = 0; key < 2; ++key) {
+                    #pragma unroll
+                    for (int v = 0; v < 8; ++v) {
+                        int const idx = key_base + key * 16 + (v % 2) + (v / 4) * 8;
+                        if (idx > right) { scores[key][v] = -INFINITY; }
+                    }
+                }
+            }
+            auto previous_max = make_fragment_like(softmax.row_max);
+            cute::copy(softmax.row_max, previous_max);
+            auto score_rows = make_tensor(score.data(), flash::convert_layout_acc_rowcol(score.layout()));
+            flash::template reduce_max<false>(score_rows, softmax.row_max);
+
+            // The first tile has no prior softmax contributions to rescale.
+            if (tile != 0 && (softmax.row_max(0) > previous_max(0) || softmax.row_max(1) > previous_max(1))) {
+                flash::Softmax<2>::TensorT scales;
+                #pragma unroll
+                for (int row = 0; row < 2; ++row) {
+                    float const current_max = softmax.row_max(row) == -INFINITY ? 0.0f : softmax.row_max(row);
+                    scales(row) = exp2f((previous_max(row) - current_max) * softmax.softmax_scale_log2);
+                    softmax.row_sum(row) *= scales(row);
+                }
+                softmax.rescale_o(out_acc, scales);
+            }
+            softmax.template online_softmax<false, true>(score);
+            uint32_t p_reg[2][4];
+            auto p_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&p_reg[0][0])),
+                                      make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
+            flash::convert_type_out(score, p_bf16);
+
+            uint32_t vb[2][kAtoms][4];
+            auto load_v = [&](int step) {
+                int const col = step / 8 * 4 + step % 4;
+                int const key = step % 8 / 4;
+                read_matrix<true, false>(vb[key][col], v_addr + operand_offset(col, key));
+            };
+            #pragma hggc mmatiestrictly
+            {
+                #pragma unroll
+                for (int step = 0; step < 4; ++step) { load_v(step); }
+                #pragma unroll
+                for (int step = 0; step < 2 * kAtoms; ++step) {
+                    if (step + 4 < 2 * kAtoms) { load_v(step + 4); }
+                    int const col = step / 8 * 4 + step % 4;
+                    int const key = step % 8 / 4;
+                    mma(output[col], p_reg[key], vb[key][col]);
+                }
+            }
+            flash::cp_async_wait<0>();
+            __syncthreads();
+        }
+
+        if constexpr (prefix) {
+            float* state = p.partial_o + output_token * kWindowState;
+            // Preserve FP32 state before the lane reduction, the sink and the BF16 store.
+            #pragma unroll
+            for (int j = 0; j < kAtoms * 8; ++j) state[j * kThreads + tid] = output[j / 8][j % 8];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                state[(kAtoms * 8 + j) * kThreads + tid] = softmax.row_max(j);
+                state[(kAtoms * 8 + 2 + j) * kThreads + tid] = softmax.row_sum(j);
+            }
+            return;
+        }
+
+        auto final_scale = [&] {
+            if constexpr (SplitKV) { return softmax.finalize(); }
+            if (!p.sink) { return softmax.finalize(); }
+            // Include the sink in the maximum. The sink contributes to the
+            // denominator only, so the numerator needs the same key rescaling.
+            flash::SumOp<float> sum_op;
+            flash::quad_allreduce_(softmax.row_sum, softmax.row_sum, sum_op);
             flash::Softmax<2>::TensorT scales;
             #pragma unroll
             for (int row = 0; row < 2; ++row) {
-                float const current_max = softmax.row_max(row) == -INFINITY ? 0.0f : softmax.row_max(row);
-                scales(row) = exp2f((previous_max(row) - current_max) * softmax.softmax_scale_log2);
-                softmax.row_sum(row) *= scales(row);
+                float const key_max = softmax.row_max(row) * (softmax.softmax_scale_log2 * float(M_LN2));
+                float const sink = p.sink[head_offset + q_head0 + row * 8];
+                float const maximum = fmaxf(key_max, sink);
+                float const key_scale = expf(key_max - maximum);
+                float const sum = softmax.row_sum(row) * key_scale + expf(sink - maximum);
+                scales(row) = key_scale / sum;
+                softmax.row_sum(row) = maximum + __logf(sum);
             }
-            softmax.rescale_o(out_acc, scales);
+            return scales;
+        }();
+        softmax.rescale_o(out_acc, final_scale);
+        if (d_half == 0 && (lane % 4) == 0) {
+            lse[int64_t(q_head0) * lse_stride] = softmax.row_sum(0);
+            lse[int64_t(q_head0 + 8) * lse_stride] = softmax.row_sum(1);
         }
-        softmax.template online_softmax<false, true>(score);
-        uint32_t p_reg[2][4];
-        auto p_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&p_reg[0][0])),
-                                  make_layout(Shape<Shape<_2, _2, _2>, _1, _2>{}));
-        flash::convert_type_out(score, p_bf16);
-
-        uint32_t vb[2][kAtoms][4];
-        auto load_v = [&](int step) {
-            int const col = step / 8 * 4 + step % 4;
-            int const key = step % 8 / 4;
-            read_matrix<true, false>(vb[key][col], v_addr + operand_offset(col, key));
-        };
-        #pragma hggc mmatiestrictly
-        {
+        if constexpr (SplitKV) {
+            // Store adjacent FP32 pairs directly from each lane's MMA fragment.
             #pragma unroll
-            for (int step = 0; step < 4; ++step) { load_v(step); }
-            #pragma unroll
-            for (int step = 0; step < 2 * kAtoms; ++step) {
-                if (step + 4 < 2 * kAtoms) { load_v(step + 4); }
-                int const col = step / 8 * 4 + step % 4;
-                int const key = step % 8 / 4;
-                mma(output[col], p_reg[key], vb[key][col]);
+            for (int col = 0; col < kAtoms; ++col) {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    int const head = q_head0 + (v % 2) * 8;
+                    int const d = d_half * 256 + col * 16 + (lane % 4) * 2 + (v / 2) * 8;
+                    *reinterpret_cast<float2*>(partial_out + int64_t(head) * p.partial_o_head_stride + d)
+                        = make_float2(output[col][v * 2], output[col][v * 2 + 1]);
+                }
             }
-        }
-        flash::cp_async_wait<0>();
-        __syncthreads();
-    }
-
-    auto final_scale = [&] {
-        if constexpr (SplitKV) { return softmax.finalize(); }
-        if (!p.sink) { return softmax.finalize(); }
-        // Include the sink in the maximum. The sink contributes to the
-        // denominator only, so the numerator needs the same key rescaling.
-        flash::SumOp<float> sum_op;
-        flash::quad_allreduce_(softmax.row_sum, softmax.row_sum, sum_op);
-        flash::Softmax<2>::TensorT scales;
-        #pragma unroll
-        for (int row = 0; row < 2; ++row) {
-            float const key_max = softmax.row_max(row) * (softmax.softmax_scale_log2 * float(M_LN2));
-            float const sink = p.sink[head_offset + q_head0 + row * 8];
-            float const maximum = fmaxf(key_max, sink);
-            float const key_scale = expf(key_max - maximum);
-            float const sum = softmax.row_sum(row) * key_scale + expf(sink - maximum);
-            scales(row) = key_scale / sum;
-            softmax.row_sum(row) = maximum + __logf(sum);
-        }
-        return scales;
-    }();
-    softmax.rescale_o(out_acc, final_scale);
-    if (d_half == 0 && (lane % 4) == 0) {
-        lse[int64_t(q_head0) * lse_stride] = softmax.row_sum(0);
-        lse[int64_t(q_head0 + 8) * lse_stride] = softmax.row_sum(1);
-    }
-    if constexpr (SplitKV) {
-        // Store adjacent FP32 pairs directly from each lane's MMA fragment.
-        #pragma unroll
-        for (int col = 0; col < kAtoms; ++col) {
+        } else {
+            uint32_t converted[kAtoms][4];
+            auto out_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&converted[0][0])), out_acc.layout());
+            flash::convert_type_out(out_acc, out_bf16);
+            // The former Q/V and K tiles are dead, so use the same buffer for coalesced output.
             #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                int const head = q_head0 + (v % 2) * 8;
-                int const d = d_half * 256 + col * 16 + (lane % 4) * 2 + (v / 2) * 8;
-                *reinterpret_cast<float2*>(partial_out + int64_t(head) * p.partial_o_head_stride + d)
-                    = make_float2(output[col][v * 2], output[col][v * 2 + 1]);
+            for (int col = 0; col < kAtoms; ++col) {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    int const row = q_head0 + (v % 2) * 8;
+                    int const feature = d_half * 256 + col * 16 + (lane % 4) * 2 + (v / 2) * 8;
+                    reinterpret_cast<uint32_t*>(shared)[(row * kDim + feature) / 2] = converted[col][v];
+                }
             }
-        }
-    } else {
-        uint32_t converted[kAtoms][4];
-        auto out_bf16 = make_tensor(make_rmem_ptr(reinterpret_cast<BF16*>(&converted[0][0])), out_acc.layout());
-        flash::convert_type_out(out_acc, out_bf16);
-        // The former Q/V and K tiles are dead, so use the same buffer for coalesced output.
-        #pragma unroll
-        for (int col = 0; col < kAtoms; ++col) {
+            __syncthreads();
             #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                int const row = q_head0 + (v % 2) * 8;
-                int const feature = d_half * 256 + col * 16 + (lane % 4) * 2 + (v / 2) * 8;
-                reinterpret_cast<uint32_t*>(shared)[(row * kDim + feature) / 2] = converted[col][v];
+            for (int i = tid; i < kQElements / 8; i += kThreads) {
+                out[i] = reinterpret_cast<uint4 const*>(shared)[i];
             }
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int i = tid; i < kQElements / 8; i += kThreads) {
-            out[i] = reinterpret_cast<uint4 const*>(shared)[i];
         }
     }
 #else
     // Keep the same entry points in each device image of a mixed wheel.
     CUTE_INVALID_CONTROL_PATH("D512 SWA requires PPU0015");
 #endif
+}
+
+void launch_balanced_window(D512SwaParams p, int slots, int extra, float* state, hggcStream_t stream) {
+    // This path uses one KV partition, so its FP32 scratch is otherwise unused.
+    p.partial_o = state;
+    auto first = d512_swa_fwd<511, true, false, true, false, WindowStage::Prefix>;
+    auto last = d512_swa_fwd<511, true, false, true, false, WindowStage::Finish>;
+    CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(first),
+                                  hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(last),
+                                  hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+    first<<<3 * extra, kThreads, kSmemBytes, stream>>>(p);
+    CHECK_CUDA(hggcGetLastError());
+    last<<<slots, kThreads, kSmemBytes, stream>>>(p);
 }
 
 // Each batch stages only the union of its exact sliding windows. Inactive
@@ -671,6 +739,17 @@ void launch_d512(D512SwaParams inputs, flash::D512KVPlan plan, void* workspace, 
 
 }  // namespace flash_d512_detail
 
+int64_t d512_swa_state_floats(Flash_fwd_params const& p) {
+    if (p.h != 64 || p.window_size_left != 511 || p.num_sm != 39 || p.num_splits != 1 ||
+        p.page_size != 64 || !p.s_aux_ptr || p.cu_seqlens_q || p.seqused_q ||
+        p.seqlen_q != 4) {
+        return 0;
+    }
+    const int slots = 2 * p.num_sm;
+    const int64_t extra = int64_t(p.b) * p.seqlen_q - 2 * slots;
+    return extra > 0 && extra <= slots / 3 ? 3 * extra * flash_d512_detail::kWindowState : 0;
+}
+
 void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan plan,
                             void* workspace, hggcStream_t stream) {
     flash_d512_detail::D512SwaParams inputs{};
@@ -709,6 +788,12 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan pl
     inputs.partial_lse_split_stride = params.lseaccum_split_stride;
     inputs.partial_lse_batch_stride = params.lseaccum_batch_stride;
     inputs.partial_lse_head_stride = params.lseaccum_head_stride;
+    if (plan.state_floats > 0) {
+        const int slots = 2 * params.num_sm;
+        const int extra = inputs.batch * inputs.q_length - 2 * slots;
+        flash_d512_detail::launch_balanced_window(inputs, slots, extra, static_cast<float*>(workspace), stream);
+        return;
+    }
     if (params.window_size_left == 511) {
         flash_d512_detail::launch_d512<511>(inputs, plan, workspace, stream);
     } else {

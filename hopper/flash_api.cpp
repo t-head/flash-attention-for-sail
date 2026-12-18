@@ -2251,6 +2251,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         at::Tensor workspace;
         if (plan.staged()) {
             workspace = at::empty({2, plan.workspace_tokens, 512}, q.options());
+        } else if (plan.state_floats > 0) {
+            workspace = at::empty({plan.state_floats}, q.options().dtype(at::kFloat));
         }
         run_flash_fwd_d512_swa(params, plan, workspace.defined() ? workspace.data_ptr() : nullptr,
                                at::cuda::getCurrentCUDAStream().stream());

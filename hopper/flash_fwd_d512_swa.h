@@ -25,12 +25,15 @@ constexpr int64_t d512_swa_workspace_tokens(int64_t total_q, int batch) {
         + int64_t(batch) * kD512GatherSuffix;
 }
 
+int64_t d512_swa_state_floats(Flash_fwd_params const& p);
+
 namespace flash {
 
 struct D512KVPlan {
     enum class Layout { Packed, DirectPaged, StagedPaged, UnalignedPaged };
     Layout layout;
     int64_t workspace_tokens;
+    int64_t state_floats = 0;
 
     bool staged() const { return workspace_tokens != 0; }
 };
@@ -40,7 +43,7 @@ inline D512KVPlan plan_d512_kv(Flash_fwd_params const& p, bool paged) {
     if (!paged) { return {Layout::Packed, 0}; }
     bool const aligned = d512_paged_kv_aligned(p);
     if (aligned && p.seqlen_q <= kD512DirectPagedMaxQueries) {
-        return {Layout::DirectPaged, 0};
+        return {Layout::DirectPaged, 0, d512_swa_state_floats(p)};
     }
     return {aligned ? Layout::StagedPaged : Layout::UnalignedPaged,
             d512_swa_workspace_tokens(p.total_q, p.b)};
