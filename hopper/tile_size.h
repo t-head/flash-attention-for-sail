@@ -94,6 +94,12 @@ constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu_decoupled(
 #endif
 
 #ifdef USE_PPU
+constexpr int block_n_m16_ppu(int headdim, int headdim_v, bool fp8) {
+    if (fp8) { return headdim <= 64 ? 64 : 32; }
+    if (headdim <= 64) { return headdim_v <= 64 ? 128 : (headdim_v <= 256 ? 64 : 16); }
+    return headdim <= 192 ? 64 : 16;
+}
+
 // Return {kBlockM, kBlockN, kNWarps, kStages, Q_in_regs}
 constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu(
         int arch, int headdim, int headdim_v, bool is_causal, bool is_local, int element_size=2,
@@ -104,13 +110,7 @@ constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu(
     if (element_size == 2) {
         bool const vreg_strain = paged_kv || pack_gqa || varlen || is_local;
         if (kBlockM16) {
-            if (headdim <= 64) {
-                return {16, kBlockN16 ? 16 : (headdim_v <= 64 ? 128 : (headdim_v <= 256 ? 64 : 16)), 1, 1, true};
-            } else if (headdim <= 192) {
-                return {16, kBlockN16 ? 16 : 64, 1, 1, true};
-            } else {
-                return {16, 16, 1, 1, true};
-            }
+            return {16, kBlockN16 ? 16 : block_n_m16_ppu(headdim, headdim_v, false), 1, 1, true};
         }
         if (headdim <= 64) {
             if (headdim_v == 512) {
@@ -158,11 +158,7 @@ constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu(
         }
     } else {
         if (kBlockM16) {
-            if (headdim <= 64) {
-                return {16, 64, 1, 2, true};
-            } else {
-                return {16, 32, 1, 2, true};
-            }
+            return {16, block_n_m16_ppu(headdim, headdim_v, true), 1, 2, true};
         }
         if (headdim <= 64) {
             return {64, 64, 4, 1, true};

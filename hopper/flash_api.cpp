@@ -1552,7 +1552,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // One m_block per query token means a tile row past qhead_per_khead is masked off and
     // discarded, so take the narrowest tile that still covers qhead_per_khead.
     if (params.is_qsa) { params.use_kblockm_16 = params.h / params.h_k <= 16; }
-    int const kblockn = params.d_rounded <= 64 ? (params.dv_rounded <= 64 ? 128 : (params.dv_rounded <= 256 ? 64 : 16)) : (params.d_rounded <= 192 ? 64 : 16);   // Very important that these match the kernel configs
+    // Match the FP8 M16 tile for paged decode. Keep the original width for
+    // the small-page split heuristic and layouts using the per-column loader.
+    bool const fp8_paged_decode = is_fp8 && paged_KV && !is_qsa && seqlen_q == 1
+        && params.v_dim_stride == 1 && !params.knew_ptr && !params.leftpad_k && page_size % 64 == 0;
+    int const kblockn = block_n_m16_ppu(params.d_rounded, params.dv_rounded, fp8_paged_decode);
     params.use_kblockn_16 = params.use_kblockm_16 && paged_KV && params.page_size < 64 && (!max_seqlen_k_.has_value() || (max_seqlen_k_.has_value() && max_seqlen_k_.value() <  kblockn * 128 /*empirical coefficient*/));
 #else
     // 992 = 32 * 31 is the max supported batch in prepare_varlen_num_blocks kernel
@@ -1565,7 +1569,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
 
 #ifdef USE_PPU
-    params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
+    params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);
 #endif
     if (kv_batch_idx_.has_value()) {
         auto kv_batch_idx = kv_batch_idx_.value();

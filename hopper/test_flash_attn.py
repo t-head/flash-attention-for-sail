@@ -1267,6 +1267,38 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
+@pytest.mark.skipif(
+    cuda_cap != 89 or DISABLE_HDIM256 or DISABLE_FP8 or DISABLE_PAGEDKV
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires SM89 FP8 HD256 paged KV with variable cache lengths",
+)
+@pytest.mark.parametrize("d", [208, 224, 240, 256])
+@pytest.mark.parametrize("window", [-1] if DISABLE_LOCAL else [-1, 127])
+@pytest.mark.parametrize("splits", [1] if DISABLE_SPLIT else [0, 1, 7])
+def test_flash_attn_fp8_hd256_paged_decode(d, window, splits):
+    torch.manual_seed(47)
+    lengths = torch.tensor([1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257], device="cuda", dtype=torch.int32)
+    batch, page, columns = lengths.numel(), 128, 3
+    table = torch.randperm(batch * columns, device="cuda", dtype=torch.int32).view(batch, columns)
+    q = torch.randn(batch, 1, 32, d, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    kv = torch.randn(batch * columns, page, 2, 1, d, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    k, v = kv.unbind(2)
+
+    def run(k, v, pages):
+        return flash_attn_with_kvcache(
+            q, k, v, cache_seqlens=lengths, page_table=pages, window_size=(window, -1),
+            num_splits=splits, return_softmax_lse=True,
+        )[:2]
+
+    # Re-express each physical page as four 32-token pages. This preserves
+    # the logical sequence and split policy but uses the per-column loader.
+    small_pages = table.unsqueeze(-1) * 4 + torch.arange(4, dtype=torch.int32, device="cuda")
+    ref, ref_lse = run(k.reshape(-1, 32, 1, d), v.reshape(-1, 32, 1, d), small_pages.flatten(1))
+    out, lse = run(k, v, table)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(lse, ref_lse, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE" or 128 not in COMPILED_HDIMS, reason="requires backward and varlen")
 @pytest.mark.parametrize("packed", [(False, False, False), (True, False, False), (False, True, True)])
 @pytest.mark.parametrize("causal", [False, True])
