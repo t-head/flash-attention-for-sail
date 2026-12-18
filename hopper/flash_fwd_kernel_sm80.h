@@ -27,6 +27,12 @@ public:
 
     // Type Aliases
     using CollectiveMainloop = CollectiveMainloop_;
+#ifdef USE_PPU
+    struct RescaleMainloop : CollectiveMainloop {
+        static constexpr bool FA4SkipRescaleO = false;
+    };
+    using WithRescale = FlashAttnFwdSm80<RescaleMainloop, CollectiveEpilogue_, TileScheduler_, TeamPingPong>;
+#endif
     using CollectiveEpilogue = CollectiveEpilogue_;
     static constexpr bool Is_causal = CollectiveMainloop::Is_causal;
     static constexpr bool Is_local = CollectiveMainloop::Is_local;
@@ -99,6 +105,10 @@ public:
     using TensorStorage = std::conditional_t<(mainloop_smem_padding > 0), TensorStorageWPadding, TensorStorageWoPadding>;
 
     struct SharedStorage {    // smem_scheduler can be overlap with tensors
+#ifdef USE_PPU
+        // Carry the selected policy into mma without allocating shared memory.
+        static constexpr bool FA4SkipRescaleO = CollectiveMainloop::FA4SkipRescaleO;
+#endif
         union {
             TensorStorage tensors;
             alignas(16) typename TileScheduler::SharedStorage smem_scheduler;

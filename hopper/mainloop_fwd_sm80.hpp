@@ -1807,7 +1807,7 @@ struct CollectiveMainloopFwdSm80 {
             auto scores_scale = [&]() {
                 if constexpr (Is_QSA_FP8) {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf, true>(tSrS);
-                } else if constexpr (FA4SkipRescaleO) {
+                } else if constexpr (SharedStorage::FA4SkipRescaleO) {
                     return softmax.template max_get_scale_skip<Is_first_iter, Check_inf>(tSrS);
                 } else {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf>(tSrS);
@@ -1853,7 +1853,7 @@ struct CollectiveMainloopFwdSm80 {
                 }
             }
 #ifdef USE_PPU
-            if constexpr (FA4SkipRescaleO && !Fp8PvNsplit) {
+            if constexpr (SharedStorage::FA4SkipRescaleO && !Fp8PvNsplit) {
                 if (softmax.need_rescale) {
                     softmax.rescale_o(tOrO, scores_scale);   // move rescale here to make mma in PV gemm interleave with exp2/add/fma
                 }
@@ -1898,7 +1898,7 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 #ifdef USE_PPU
             if constexpr (!Fp8PvNsplit) {
-                if constexpr ((!Is_first_iter) && (!FA4SkipRescaleO)) {
+                if constexpr ((!Is_first_iter) && (!SharedStorage::FA4SkipRescaleO)) {
                     if constexpr (Is_QSA_FP8) { softmax.template rescale_o<true>(tOrO, scores_scale); }
                     else { softmax.rescale_o(tOrO, scores_scale); }
                 }
@@ -2454,7 +2454,8 @@ struct CollectiveMainloopFwdSm80 {
             }
         };
         apply_mask(n);
-        softmax.template max_get_scale_skip<true, true>(scores);
+        if constexpr (!SharedStorage::FA4SkipRescaleO) { softmax.template max_get_scale<true, true>(scores); }
+        else { softmax.template max_get_scale_skip<true, true>(scores); }
         softmax.template online_softmax<true, true>(scores);
         convert_p();
         int const masked_right = !(Is_causal || Is_local) ? n_max : BlockMN_t::get_n_block_min_causal_local_mask(
@@ -2476,19 +2477,17 @@ struct CollectiveMainloopFwdSm80 {
             if (n > n_min) { load_k(n - 1); }
             cute::cp_async_fence();
             end(phase);
-            if constexpr (Is_causal || Is_local) {
-                if (n >= masked_right || (Is_local && n < masked_left)) {
-                    apply_mask(n);
-                    auto scales = softmax.template max_get_scale<false, true>(scores);
-                    softmax.template online_softmax<false, true>(scores);
-                    softmax.rescale_o(output, scales);
-                    convert_p();
-                    continue;
-                }
+            bool const masked = (Is_causal || Is_local) && (n >= masked_right || (Is_local && n < masked_left));
+            if (masked) { apply_mask(n); }
+            if (!SharedStorage::FA4SkipRescaleO || masked) {
+                auto scales = softmax.template max_get_scale<false, true>(scores);
+                softmax.template online_softmax<false, true>(scores);
+                softmax.rescale_o(output, scales);
+            } else {
+                auto scales = softmax.template max_get_scale_skip<false, true>(scores);
+                softmax.template online_softmax<false, true>(scores);
+                if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
             }
-            auto scales = softmax.template max_get_scale_skip<false, true>(scores);
-            softmax.template online_softmax<false, true>(scores);
-            if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
             convert_p();
         }
         begin(n_tiles);

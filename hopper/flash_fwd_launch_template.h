@@ -39,6 +39,12 @@
 
 using namespace cute;
 
+#ifdef USE_PPU
+namespace flash {
+bool bf16_skip_rescale_disabled();
+} // namespace flash
+#endif
+
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
 namespace flash {
 
@@ -436,6 +442,15 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 
     int device;
     CHECK_CUDA(hggcGetDevice(&device));
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    // Dispatch once on the host. Both kernels use the same tiling and scheduler.
+    static constexpr bool CanSkip = cute::is_same_v<Element, cutlass::bfloat16_t> && CollectiveMainloop::FA4SkipRescaleO;
+    using DefaultKernel = AttnKernel;
+    using RescaleKernel = std::conditional_t<Arch >= 89, flash::enable_sm89<typename DefaultKernel::WithRescale>,
+                                                        flash::enable_sm80<typename DefaultKernel::WithRescale>>;
+    BOOL_SWITCH(CanSkip && flash::bf16_skip_rescale_disabled(), ForceRescale, [&] {
+    using AttnKernel = std::conditional_t<CanSkip && ForceRescale, RescaleKernel, DefaultKernel>;
+#endif
     typename AttnKernel::Params kernel_params = [&] {
 #ifdef USE_PPU
         if constexpr (Arch < 90) {
@@ -495,6 +510,9 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                                            Arch >= 90 && Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation /*launch_with_pdl*/);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    });
+#endif
 }
 
 template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA>
