@@ -119,6 +119,8 @@ inline bool should_use_decoupled_pipeline(Flash_fwd_params const& p) {
 #endif
 
 #ifdef FLASHATTENTION_D256_FWD_IMPL
+#include <stdexcept>
+
 namespace flash {
 
 // In 8:1 GQA each 64-row packed Q tile spans eight tokens. Sequence b
@@ -549,22 +551,16 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         auto kernel = cutlass::device_kernel<AttnKernel>;
         if (smem_size >= 48 * 1024) {
 #ifdef FLASHATTENTION_D256_FWD_IMPL
-            auto const status = hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+            auto status = hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size);
             if constexpr (D256Training) {
-                // The CUDA compatibility SDK aliases hggcSuccess to cudaSuccess.
-#ifdef hggcSuccess
-                bool const unsupported = status == cudaErrorInvalidValue || status == cudaErrorNotSupported;
-#else
-                bool const unsupported = status == hggcErrorInvalidValue || status == hggcErrorNotSupported;
-#endif
-                if (unsupported) {
-                    // Let the caller use the general kernel when this kernel cannot opt in.
-                    auto const last_status = hggcGetLastError();
-                    if (last_status != status) { CHECK_CUDA(last_status); }
-                    return false;
+                if (status == hggcErrorInvalidValue || status == hggcErrorNotSupported) {
+                    // Fall back on an unsupported opt-in without masking an unrelated error.
+                    auto const last = hggcGetLastError();
+                    if (last == hggcSuccess || last == status) { return false; }
+                    status = last;
                 }
             }
-            CHECK_CUDA(status);
+            if (status != hggcSuccess) { throw std::runtime_error(hggcGetErrorString(status)); }
 #else
             CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 #endif

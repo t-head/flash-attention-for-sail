@@ -2524,25 +2524,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     }
 
     auto opts = q.options();
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
-    // A single partial CVT tile needs only the rounded extent. Group the two
-    // same-shape inputs into one fill and one batched copy per side. Only the
-    // row-masked preprocess reads O, so its aligned dense input can stay in place.
-    bool const short_d256 = head_size == 256 && head_size_v == 256 && !is_varlen
-        && q_type == torch::kBFloat16 && is_causal && !has_softcap && num_heads == 16 && num_heads_k == 2
-        && batch_size > 1 && seqlen_q > 0 && seqlen_q < kBlockM && seqlen_k == seqlen_q
-        && out.is_contiguous() && reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0
-        // cat_out cannot record gradients for a direct bwd call.
-        && (!at::GradMode::is_enabled() || !(q.requires_grad() || dout.requires_grad()
-                                             || k.requires_grad() || v.requires_grad()));
-    auto pad_pair = [&](at::Tensor& a, at::Tensor& b, int rows) {
-        auto padded = torch::zeros({2LL * batch_size, rows, a.size(2), head_size}, opts);
-        auto valid = padded.narrow(1, 0, seqlen_q);
-        at::cat_out(valid, {a, b}, 0);
-        a = padded.narrow(0, 0, batch_size);
-        b = padded.narrow(0, batch_size, batch_size);
-    };
-#endif
     // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
     // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
     // When seqlen is not divisible by kBlockM/kBlockN, the last tile reads past
@@ -2565,10 +2546,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
             at::Tensor out_padded = torch::zeros({total_q_padded, num_heads, head_size_v}, opts);
             out_padded.narrow(0, 0, total_q).copy_(out);
             out = out_padded;
-#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_FWD
-        } else if (short_d256) {
-            pad_pair(q, dout, seqlen_q_rounded);
-#endif
         } else if (seqlen_q % kBlockM != 0) {
             int const seqlen_q_padded = seqlen_q + kBlockM;
             at::Tensor q_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size}, opts);
@@ -2591,10 +2568,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
             at::Tensor v_padded = torch::zeros({total_k_padded, num_heads_k, head_size_v}, opts);
             v_padded.narrow(0, 0, total_k).copy_(v);
             v = v_padded;
-#ifdef FLASHATTENTION_ENABLE_D256_TRAINING_FWD
-        } else if (short_d256) {
-            pad_pair(k, v, seqlen_k_rounded);
-#endif
         } else if (seqlen_k % kBlockN != 0) {
             int const seqlen_k_padded = seqlen_k + kBlockN;
             at::Tensor k_padded = torch::zeros({batch_size, seqlen_k_padded, num_heads_k, head_size}, opts);

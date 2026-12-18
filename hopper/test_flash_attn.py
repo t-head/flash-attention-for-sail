@@ -25,9 +25,11 @@ from flash_attn_interface import flash_attn_func, flash_attn_varlen_func, flash_
 from flash_attn_interface import flash_attn_with_kvcache, get_scheduler_metadata
 
 cuda_cap = 80
+is_sm89_ppu = False
 if torch.cuda.is_available():
     major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
     cuda_cap = major * 10 + minor
+    is_sm89_ppu = (major, minor) == (8, 9) and torch.get_device_module().get_device_name().startswith("ZW-")
 
 DISABLE_BACKWARD = os.getenv("FLASH_ATTENTION_DISABLE_BACKWARD", "FALSE") == "TRUE"
 DISABLE_SPLIT = os.getenv("FLASH_ATTENTION_DISABLE_SPLIT", "FALSE") == "TRUE"
@@ -1347,7 +1349,7 @@ def test_flash_attn_bwd_seqused(packed, causal):
 
 
 requires_sm89_d256_forward = pytest.mark.skipif(
-    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    not is_sm89_ppu
     or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
     reason="requires PPU SM89 HD256",
 )
@@ -1356,13 +1358,11 @@ requires_sm89_d256_forward = pytest.mark.skipif(
 def _d256_forward_with_dispatch_check(run, expected_team):
     if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "FALSE") != "TRUE":
         return run()
-    with torch.profiler.profile(activities=[
-        torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA,
-    ]) as profiler:
+    with torch.profiler.profile() as profiler:
         result = run()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
     kernels = [event.name for event in profiler.events()
-               if event.device_type == torch.autograd.DeviceType.CUDA]
+               if event.device_type != torch.autograd.DeviceType.CPU]
     assert kernels, "the profiler did not record a device launch"
     teams = [name for name in kernels if "FlashAttnFwdD256Team" in name]
     compact = any("D256PackedGQAScheduler" in name for name in kernels)
@@ -1456,7 +1456,7 @@ def _d256_forward_with_dispatch_check(run, expected_team):
 ])
 def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, expect_team):
     torch.manual_seed(0)
-    options = {"device": "cuda", "dtype": torch.bfloat16}
+    options = {"device": torch.accelerator.current_accelerator(), "dtype": torch.bfloat16}
     kwargs = {"causal": True, "num_splits": 1, "pack_gqa": pack_gqa, "return_attn_probs": True}
     offsets_q = list(itertools.accumulate(q_lengths, initial=0))
     if layout == "fixed":
@@ -1465,8 +1465,8 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
         op, args = flash_attn_func, (q, k, v)
     else:
         offsets_k = list(itertools.accumulate(k_lengths, initial=0))
-        cu_q = torch.tensor(offsets_q, device="cuda", dtype=torch.int32)
-        cu_k = cu_q if q_lengths == k_lengths else torch.tensor(offsets_k, device="cuda", dtype=torch.int32)
+        cu_q = torch.tensor(offsets_q, device=options["device"], dtype=torch.int32)
+        cu_k = cu_q if q_lengths == k_lengths else torch.tensor(offsets_k, device=options["device"], dtype=torch.int32)
         q = torch.randn(offsets_q[-1], 16, 256, **options)
         k, v = (torch.randn(offsets_k[-1], 2, 256, **options) for _ in range(2))
         op, args = flash_attn_varlen_func, (q, k, v, cu_q, cu_k, max(q_lengths), max(k_lengths))
@@ -1492,7 +1492,6 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
         def backward(out, grad=dout):
             return torch.ops.flash_attn_3.bwd(grad, q, k, v, out, lse, is_causal=True, deterministic=True)[:3]
 
-        # A strided O takes the original, fully padded path.
         ref = backward(F.pad(output, (0, 8))[..., :256])
         # Whole tiles require a 16-byte aligned dO on the default path.
         offset = 1 if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD") == "TRUE" else 8
@@ -1539,7 +1538,7 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
 ])
 def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length, expected):
     torch.manual_seed(0)
-    q, k, v = (torch.randn(1, length, h, 256, dtype=torch.bfloat16, device="cuda")
+    q, k, v = (torch.randn(1, length, h, 256, dtype=torch.bfloat16, device=torch.accelerator.current_accelerator())
                for h in (heads, kv_heads, kv_heads))
 
     def run(margin=0):
@@ -1559,7 +1558,7 @@ def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length,
 @pytest.mark.skipif(os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD") != "TRUE", reason="requires D256 opt-in")
 def test_d256_training_fwd_large_stride():
     # A truncated descriptor sees the zero padding instead of row 1.
-    opts = {"device": "cuda", "dtype": torch.bfloat16}
+    opts = {"device": torch.accelerator.current_accelerator(), "dtype": torch.bfloat16}
     stride = (1 << 32) + 8192
     storage = torch.empty(stride + 8192, **opts)
     storage[:16384].zero_()
@@ -1576,7 +1575,7 @@ def test_d256_training_fwd_large_stride():
 @requires_sm89_d256_forward
 @pytest.mark.parametrize("batch", [65535, 65536])
 def test_d256_training_fwd_grid_z_limit(batch):
-    options = {"device": "cuda", "dtype": torch.bfloat16}
+    options = {"device": torch.accelerator.current_accelerator(), "dtype": torch.bfloat16}
     q = torch.zeros(1, 2, 16, 256, **options).expand(batch, -1, -1, -1)
     k = torch.zeros(1, 2, 2, 256, **options).expand(batch, -1, -1, -1)
     v = torch.zeros(1, 2, 2, 256, **options)
@@ -1588,7 +1587,7 @@ def test_d256_training_fwd_grid_z_limit(batch):
         expected_team,
     )
     expected_out = torch.tensor([0, 1], **options).view(1, 2, 1, 1).expand(2, 2, 16, 256)
-    expected_lse = torch.tensor([0., math.log(2)], device="cuda").view(1, 1, 2).expand(2, 16, 2)
+    expected_lse = torch.tensor([0., math.log(2)], device=q.device).view(1, 1, 2).expand(2, 16, 2)
     torch.testing.assert_close(output[[0, -1]], expected_out, rtol=0, atol=0)
     torch.testing.assert_close(lse[[0, -1]], expected_lse, rtol=0, atol=1e-5)
 

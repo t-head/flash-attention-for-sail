@@ -48,5 +48,4 @@ jobs:
     uses: ./.github/workflows/pr-fa-test-ppu.yaml
     with:
       version: ${{ github.base_ref }}
-      variants: ${{ github.base_ref == 'v2.8.2' && '["fa2", "fa3", "holmes", "holmes-fa3", "fa3-d256-fwd"]' || '' }}
     secrets: inherit
