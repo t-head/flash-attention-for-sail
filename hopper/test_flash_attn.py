@@ -1348,15 +1348,17 @@ def test_flash_attn_bwd_seqused(packed, causal):
                 assert grad[batch, ls[batch]:].count_nonzero() == 0
 
 
+ENABLE_D256_TRAINING_FWD = os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "TRUE") == "TRUE"
 requires_sm89_d256_forward = pytest.mark.skipif(
     not is_sm89_ppu
+    or os.getenv("FLASH_ATTENTION_DISABLE_SM8x") == "TRUE" or os.getenv("FLASH_ATTENTION_DISABLE_SM89") == "TRUE"
     or DISABLE_HDIM256 or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
     reason="requires PPU SM89 HD256",
 )
 
 
 def _d256_forward_with_dispatch_check(run, expected_team):
-    if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "FALSE") != "TRUE":
+    if not ENABLE_D256_TRAINING_FWD:
         return run()
     with torch.profiler.profile() as profiler:
         result = run()
@@ -1393,6 +1395,10 @@ def _d256_forward_with_dispatch_check(run, expected_team):
     ("fixed", (8,) * 64, (2048,) * 64, None, DISABLE_PACKGQA),
     ("fixed", (8,) * 64, (2048,) * 64, False, True),
     ("fixed", (129,) * 32, (65,) * 32, None, DISABLE_PACKGQA),
+    ("fixed", (1,) * 4, (1,) * 4, None, False),
+    ("fixed", (7,) * 12, (7,) * 12, None, False if DISABLE_PACKGQA else "direct_pack"),
+    ("fixed", (16,) * 13, (16,) * 13, None, "direct_pack"),
+    ("fixed", (49,) * 10, (49,) * 10, None, "direct_pack"),
     ("fixed", (40,) * 8, (40,) * 8, None, "single_kv"),
     ("fixed", (48,) * 8, (48,) * 8, False, "single_kv"),
     ("fixed", (49,) * 8, (49,) * 8, False, True),
@@ -1493,8 +1499,8 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
             return torch.ops.flash_attn_3.bwd(grad, q, k, v, out, lse, is_causal=True, deterministic=True)[:3]
 
         ref = backward(F.pad(output, (0, 8))[..., :256])
-        # Whole tiles require a 16-byte aligned dO on the default path.
-        offset = 1 if os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD") == "TRUE" else 8
+        # Whole tiles require a 16-byte aligned dO when the optimization is disabled.
+        offset = 1 if ENABLE_D256_TRAINING_FWD else 8
         offset_grad = F.pad(dout, (offset, 0))[..., offset:]
         for grad in (dout, dout, offset_grad, dout.detach().requires_grad_()):
             for got, want in zip(backward(output, grad), ref):
@@ -1555,7 +1561,7 @@ def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length,
 
 
 @requires_sm89_d256_forward
-@pytest.mark.skipif(os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD") != "TRUE", reason="requires D256 opt-in")
+@pytest.mark.skipif(not ENABLE_D256_TRAINING_FWD, reason="requires optimized D256 forward")
 def test_d256_training_fwd_large_stride():
     # A truncated descriptor sees the zero padding instead of row 1.
     opts = {"device": torch.accelerator.current_accelerator(), "dtype": torch.bfloat16}

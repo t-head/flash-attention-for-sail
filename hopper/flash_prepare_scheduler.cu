@@ -578,21 +578,29 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     // resident persistent CTAs per CU beat one team, even without PackGQA
     // when the second Q tile needs a third 48-column K/V load.
     int64_t const head_groups = int64_t(p.b) * (p.h / 4);
+    bool const fixed_self = fixed_batch && p.seqlen_q == p.seqlen_k;
+    bool const short_grid = head_groups >= p.num_sm && head_groups < 6LL * p.num_sm;
+    // Preserve the narrow kernel for decode and unpacked 16-row tiles.
+    if (fixed_self && (singleton || (short_grid && !p.pack_gqa && p.use_kblockm_16))) {
+        return false;
+    }
     if (fixed_batch && p.seqlen_q > 32 && p.seqlen_q <= 128 && p.num_sm > 0) {
         if (p.seqlen_q <= 64 && p.seqlen_k <= 64) {
+            if (fixed_self && p.seqlen_q > 56 && 4 * head_groups < p.num_sm) { return false; }
             int const waves = p.seqlen_k <= 48 ? (p.pack_gqa ? 11 : 16) : (p.pack_gqa ? 6 : 8);
             if (head_groups >= waves * p.num_sm) { return false; }
         } else if (p.seqlen_q == p.seqlen_k && p.seqlen_k > 2 * 48 && head_groups >= 11LL * p.num_sm) {
             return false;
         }
     }
-    // Two Q tiles per head group. At 2.5 to 4 waves, packing the 8:1 GQA
-    // heads fills sparse tails. One CTA per packed tile avoids the dynamic
-    // scheduler counter and its reset. Keep explicit unpacked calls intact.
+    // A fixed packed grid avoids resetting and updating the persistent tile counter.
+    // Up to 32 rows, or just past one 48-row K/V load, use it for moderate grids.
+    // At 8:1 GQA, the eighth packed Q tile starts at 57 rows.
+    bool const short_pack = short_grid && (p.seqlen_q <= 32 || (p.seqlen_q > 48 && p.seqlen_q <= 56));
     int64_t const two_tile_blocks = 2 * head_groups;
-    bool const direct_pack = fixed_batch && p.pack_gqa && p.seqlen_q == p.seqlen_k
-        && p.seqlen_q > 64 && p.seqlen_q <= 112 && p.num_sm > 0
-        && 2 * two_tile_blocks >= 5LL * p.num_sm && two_tile_blocks < 4LL * p.num_sm;
+    bool const direct_pack = fixed_self && p.pack_gqa && p.num_sm > 0
+        && (short_pack || (p.seqlen_q > 64 && p.seqlen_q <= 112
+            && 2 * two_tile_blocks >= 5LL * p.num_sm && two_tile_blocks < 4LL * p.num_sm));
     // Estimate the other segments without reading cu_seqlens on the host.
     constexpr int64_t kShortRows = 256;
     int64_t const rows = int64_t(p.total_q) - p.seqlen_q;
