@@ -2612,19 +2612,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         }
     }
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
-    if (head_size == 256 && head_size_v == 256 && q.scalar_type() == at::kBFloat16
-            && dprops->major == 8 && dprops->minor == 9) {
-        normalize_d256_input(q);
-        normalize_d256_input(k);
-        normalize_d256_input(v);
-        // Whole Q tiles bypass padding, but preprocess still uses vector loads.
-        if (!is_varlen_q && seqlen_q % kBlockM == 0) {
-            normalize_d256_input(out);
-            normalize_d256_input(dout);
-        }
-    }
-#endif
     Flash_bwd_params params;
     set_params_dgrad(params,
                      batch_size,

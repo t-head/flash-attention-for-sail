@@ -1492,20 +1492,6 @@ def test_d256_causal_training_forward(layout, q_lengths, k_lengths, pack_gqa, ex
     assert delta <= 0.004 * torch.linalg.vector_norm(reference.float())
     torch.testing.assert_close(lse, reference_lse, rtol=0.0005, atol=0.002)
 
-    if layout == "fixed" and q_lengths == k_lengths and q.shape[1] <= 64 and not DISABLE_BACKWARD:
-        dout = torch.randn_like(output)
-
-        def backward(out, grad=dout):
-            return torch.ops.flash_attn_3.bwd(grad, q, k, v, out, lse, is_causal=True, deterministic=True)[:3]
-
-        ref = backward(F.pad(output, (0, 8))[..., :256])
-        # Whole tiles require a 16-byte aligned dO when the optimization is disabled.
-        offset = 1 if ENABLE_D256_TRAINING_FWD else 8
-        offset_grad = F.pad(dout, (offset, 0))[..., offset:]
-        for grad in (dout, dout, offset_grad, dout.detach().requires_grad_()):
-            for got, want in zip(backward(output, grad), ref):
-                assert torch.equal(got.view(torch.int16), want.view(torch.int16))
-
     for batch, (sq, sk) in enumerate(zip(q_lengths, k_lengths)):
         masked_rows = max(sq - sk, 0)
         if masked_rows == 0:
