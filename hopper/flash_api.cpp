@@ -2495,7 +2495,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // The packed kernel bounds every AIU request and zero-fills the tail in
     // shared memory. Select it before allocating the generic padded inputs.
     bool packed_hd256 = false;
-#if !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#if defined(FLASHATTENTION_ENABLE_PACKED_HD256_BWD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
     auto aligned = [](at::Tensor const& t) {
         return t.is_contiguous() && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
     };

@@ -23,7 +23,7 @@
 #include "mainloop_bwd_sm90_tma_gmma_ws.hpp"
 #endif
 #include "mainloop_bwd_sm80.hpp"
-#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_ENABLE_PACKED_HD256_BWD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
 #include "mainloop_bwd_hd256.hpp"
 #else
 namespace flash::hd256 { struct Mainloop; struct Scheduler; }
@@ -498,7 +498,7 @@ void run_mha_bwd_hdim192(Flash_bwd_params &params, hggcStream_t stream) {
 
 template<int Arch, typename T, bool Has_softcap>
 void run_mha_bwd_hdim256(Flash_bwd_params &params, hggcStream_t stream) {
-#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_ENABLE_PACKED_HD256_BWD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
     if constexpr (Arch == 89 && !Has_softcap && std::is_same_v<T, cutlass::bfloat16_t>) {
         if (params.packed_hd256) {
             run_flash_bwd<89, 256, 64, 128, T, true, false, false, true, false, true,
