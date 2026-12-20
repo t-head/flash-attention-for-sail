@@ -240,7 +240,7 @@ if not SKIP_CUDA_BUILD:
             include_dirs=include_dirs,
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
-                "cxx": ["-O3", "-std=c++17", "-DPy_LIMITED_API=0x03090000"] + feature_args,
+                "cxx": ["-O3", "-DPy_LIMITED_API=0x03090000"] + feature_args,
             },
             py_limited_api=True,
         )
