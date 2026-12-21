@@ -1391,10 +1391,8 @@ struct CollectiveMainloopBwdSm80 {
                             rows_left - n * kAiuTileH);
                     }
                 };
-                if constexpr (AliasPdS) {
-                    if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
-                    else { copy_pieces(cute::false_type{}); }
-                } else { copy_pieces(cute::false_type{}); }
+                if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
+                else { copy_pieces(cute::false_type{}); }
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_V, tVgV, tVsV, t0KVcKV, tVpV);
@@ -1449,10 +1447,8 @@ struct CollectiveMainloopBwdSm80 {
                             rows_left - n * kAiuTileH);
                     }
                 };
-                if constexpr (AliasPdS) {
-                    if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
-                    else { copy_pieces(cute::false_type{}); }
-                } else { copy_pieces(cute::false_type{}); }
+                if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
+                else { copy_pieces(cute::false_type{}); }
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_K, tKgK, tKsK, t0KVcKV, tKpK);
@@ -1615,10 +1611,8 @@ struct CollectiveMainloopBwdSm80 {
                         offset += kSmemMHalfDelta;
                     }
                 };
-                if constexpr (AliasPdS) {
-                    if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
-                    else { copy_pieces(cute::false_type{}); }
-                } else { copy_pieces(cute::false_type{}); }
+                if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
+                else { copy_pieces(cute::false_type{}); }
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_Q, tQgQ_cur, tQsQ_cur, t0QcQ, tQpQ);
@@ -1720,10 +1714,8 @@ struct CollectiveMainloopBwdSm80 {
                         offset += kSmemMHalfDelta;
                     }
                 };
-                if constexpr (AliasPdS) {
-                    if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
-                    else { copy_pieces(cute::false_type{}); }
-                } else { copy_pieces(cute::false_type{}); }
+                if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
+                else { copy_pieces(cute::false_type{}); }
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_dO, tdOgdO_cur, tdOsdO_cur, t0QcQ, tQpQ);

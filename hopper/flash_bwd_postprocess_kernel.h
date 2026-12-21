@@ -45,7 +45,7 @@ public:
     static constexpr int kBlockM = get<0>(TileShape_MK{});
     static constexpr int kHeadDim = get<1>(TileShape_MK{});
 #if defined(USE_PPU) && (!defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150)
-    static constexpr bool Direct = ArchTag::kMinComputeCapability == 89 && kHeadDim == 128 && (kBlockM == 64 || kBlockM == 128);
+    static constexpr bool Direct = ArchTag::kMinComputeCapability == 89 && kHeadDim == 128 && (kBlockM == 48 || kBlockM == 64 || kBlockM == 128);
 #else
     static constexpr bool Direct = false;
 #endif

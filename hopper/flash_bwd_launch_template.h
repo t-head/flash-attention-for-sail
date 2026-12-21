@@ -36,7 +36,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-          bool V_in_regs=false>
+          bool V_in_regs=false, bool BalanceM48=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     using ElementAccum = float;
@@ -80,7 +80,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #endif
     constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
-    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags>;
+    // The API sizes row statistics and dQ accumulation in units of 64 rows.
+    constexpr bool Sm89M48 = Arch == 89 && kHeadDim == 128 && kBlockM == 48;
+    using PreprocessTile = cute::Shape<Int<Sm89M48 ? 64 : kBlockM>, Int<kHeadDim>>;
+    using PreprocessKernel = flash::FlashAttnBwdPreprocess<PreprocessTile, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags>;
     typename PreprocessKernel::Arguments preprocess_args {
         static_cast<Element const*>(params.o_ptr),
         {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -114,7 +117,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         init.flag_count = params.deterministic ? params.kv_init_rows / kBlockN : 0;
     }
 #endif
-    int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
+    int num_m_block = cute::ceil_div(params.seqlen_q, get<0>(PreprocessTile{}));
     dim3 grid_m(num_m_block, params.h, params.b);
     cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/);
     CHECK_CUDA_KERNEL_LAUNCH();
@@ -126,13 +129,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     >;
 #ifdef USE_PPU
     // Schedule independent heads on the inner grid axis for SM80 HD128 non-softcap tiles
-    // outside fixed dense deterministic GQA, and for SM89 HD128 non-causal deterministic tiles
+    // outside fixed dense deterministic GQA, and for SM89 HD128 non-causal deterministic or short-query tiles
     // with batch kept outer to bound L2 working set across multi-batch inputs.
     constexpr bool Hd128Sm89Det = Deterministic && !Is_local && !Has_softcap
         && Arch == 89 && kHeadDim == 128 && kBlockM == 64 && kBlockN == 128;
+    constexpr bool HeadInnerBatchOuter = (Hd128Sm89Det && !Is_causal) || (Sm89M48 && (Deterministic || GQA));
     constexpr bool HeadInner = (Arch == 80 && kHeadDim == 128 && !Has_softcap && (!Deterministic || (Is_causal && !Is_local)))
-        || (Hd128Sm89Det && !Is_causal);
-    constexpr bool HeadInnerBatchOuter = Hd128Sm89Det && !Is_causal;
+        || HeadInnerBatchOuter;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen && !(Arch == 80 && kHeadDim == 128 && Deterministic && !Has_softcap);
 #else
     constexpr bool Hd128Sm89Det = false;
@@ -140,8 +143,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     constexpr bool HeadInnerBatchOuter = false;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen;
 #endif
+    // Short active Q ranges can process adjacent K tiles together.
     using DefaultScheduler = std::conditional_t<
-        UseLPTScheduler,
+        UseLPTScheduler && (!Sm89M48 || BalanceM48),
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadInner, HeadInnerBatchOuter>
     >;
@@ -415,7 +419,8 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKerneldKV>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
         }
 #ifdef USE_PPU
-        if constexpr (PostprocessKerneldKV::PairKV && !Varlen) {
+        // The fused GQA conversion expects a 64-row query tile.
+        if constexpr (PostprocessKerneldKV::PairKV && !Varlen && !Sm89M48) {
             static_assert(std::is_same_v<PostprocessKernel, typename PostprocessKerneldKV::QueryKernel>);
             if (params.kv_init_rows > 0) {
                 int const ratio = params.h / params.h_k;
@@ -475,6 +480,51 @@ void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
             // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
             // local attention non-deterministic until that is implemented.
             BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
+#if defined(USE_PPU) && USE_AIU
+                if constexpr (Arch == 89 && kHeadDim == 128 && kBlockN == 128
+                              && !Is_local && !Has_softcap && !Varlen
+                              && (Is_causal ? !(GQA && Deterministic) : !(GQA || Deterministic))) {
+                    int const q = params.seqlen_q, k = params.seqlen_k;
+                    int const m48 = cute::ceil_div(q, 48);
+                    int const m64 = params.seqlen_q_rounded / 64;
+                    int64_t const heads = int64_t(params.b) * params.h;
+                    bool use_m48 = false;
+                    if constexpr (Deterministic || GQA) {
+                        // Reuse the existing dQ flags, one per Q tile. Keep K
+                        // in grid.y and schedule independent heads first.
+                        use_m48 = m48 == m64 && heads >= params.num_sm
+                            && k >= 16 * kBlockN && k <= 65535 * kBlockN;
+                    } else if constexpr (!Is_causal) {
+                        // Extra unmasked iterations repeat on every K tile.
+                        // At Q=192, K=768, M48 took 208 us vs 170 us at M64.
+                        use_m48 = k == kBlockN && q % 48 == 0 && m48 <= 2 && heads >= params.num_sm;
+                    } else if (m48 <= params.seqlen_q_rounded / 48) {
+                        // Each additional 128 keys skips >=2 tiles for both M.
+                        // Compare the first K tile. With only 32 heads, M48
+                        // took 51 vs 43 us at Q=K=129 due to the partial tiles.
+                        int const skip = std::max(0, q - k);
+                        bool const aligned = q % 48 == 0 && k % kBlockN == 0;
+                        bool const small_grid = heads >= 8 && m48 <= 3
+                            && ((aligned && k <= 2 * kBlockN) || k >= 16 * kBlockN);
+                        use_m48 = (heads >= 2LL * params.num_sm || small_grid)
+                            && m48 - skip / 48 <= m64 - skip / 64;
+                        // Balance extra iterations only when padding savings
+                        // cover the cost. At Q=336, K=8192, seven M48 tiles
+                        // took 2606 vs 2347 us for six M64 tiles on SM89.
+                        int const saved = params.seqlen_q_rounded - q;
+                        if (!use_m48 && aligned && saved > 0
+                            && heads >= (k <= 2 * kBlockN ? 2LL : 3LL) * params.num_sm
+                            && (k <= 3 * kBlockN || (m48 <= 6 && saved >= 32))) {
+                            return run_flash_bwd<Arch, 128, 48, 128, T, true, false, false, false,
+                                false, false, 1, 2, false, false, false, 2, 1, 2, 1, false, true>(params, stream);
+                        }
+                    }
+                    if (use_m48) {
+                        return run_flash_bwd<Arch, 128, 48, 128, T, Is_causal, false, false, false,
+                            Deterministic, GQA, 1, 2, false, false, false, 2, 1, 2, 1, false>(params, stream);
+                    }
+                }
+#endif
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });

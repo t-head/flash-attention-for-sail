@@ -1347,6 +1347,54 @@ def test_flash_attn_bwd_seqused(packed, causal):
 
 @pytest.mark.skipif(
     DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
+    reason="requires HD128 backward"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize(
+    "sq,sk,kv_heads,causal,deterministic",
+    [
+        (49, 128, 32, True, False),
+        (96, 128, 32, False, False),
+        (129, 129, 32, True, False),
+        (144, 257, 32, True, False),
+        (145, 257, 32, True, False),
+        (240, 128, 32, True, False),
+        (288, 384, 32, True, False),
+        (96, 2049, 32, True, True),
+        (144, 2048, 32, True, True),
+        (96, 2048, 8, True, False),
+    ],
+)
+def test_flash_attn_hd128_short_backward(
+    sq, sk, kv_heads, causal, deterministic, dtype
+):
+    # Include a partial last K tile, fully masked leading Q rows and a
+    # boundary where rounding Q to 48 rows would exceed the workspace.
+    torch.manual_seed(42)
+    inputs = [
+        torch.randn(
+            4, s, h, 128, device="cuda", dtype=dtype, requires_grad=True
+        )
+        for s, h in ((sq, 32), (sk, kv_heads), (sk, kv_heads))
+    ]
+    dout = torch.randn_like(inputs[0])
+    out = flash_attn_func(*inputs, causal=causal, deterministic=deterministic)
+    grads = torch.autograd.grad(out, inputs, dout, retain_graph=deterministic)
+    if deterministic:
+        repeated = torch.autograd.grad(out, inputs, dout)
+        for x, y in zip(grads, repeated):
+            assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+    refs = [x.detach().float().requires_grad_() for x in inputs]
+    out_ref, _ = attention_ref(*refs, causal=causal)
+    grads_ref = torch.autograd.grad(out_ref, refs, dout.float())
+    for grad, ref in zip(grads, grads_ref):
+        assert (grad.float() - ref).norm() < 0.01 * ref.norm()
+
+
+@pytest.mark.skipif(
+    DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
     reason="requires backward and HD128",
 )
 @pytest.mark.parametrize(
