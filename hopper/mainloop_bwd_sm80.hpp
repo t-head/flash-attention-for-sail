@@ -195,7 +195,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false>
+        bool V_in_regs=false, bool SplitDq=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -967,7 +967,17 @@ struct CollectiveMainloopBwdSm80 {
         Tensor mV = make_tensor(make_gmem_ptr(params.ptr_V), params.shape_V, params.stride_V)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
         Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, !is_varlen_q ? bidb : 0);
         Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.ptr_dQaccum)),
+        int const cut = SplitDq ? d256_causal_cut(cute::ceil_div(seqlen_info.seqlen_k, kBlockN)) : 0;
+        auto* dq_base = reinterpret_cast<ElementAccum*>(params.ptr_dQaccum);
+        if constexpr (SplitDq) {
+            // The second chain starts at Q row cut * kBlockN. Rebase so
+            // both chains use the original m_block coordinate.
+            if (n_block >= cut) {
+                dq_base += cursor_stride * get<1>(params.stride_dQaccum)
+                         - (dq_bh + 1) * cut * kBlockN * kHeadDim;
+            }
+        }
+        Tensor mdQaccum = make_tensor(make_gmem_ptr(dq_base),
                                       params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen_q ? bidb : 0);
 
         Tensor gQ = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
@@ -2039,7 +2049,7 @@ struct CollectiveMainloopBwdSm80 {
                     // the staggered region, so both halves have matching barriers.
                     // dQ still commits in exactly the original n_block order.
                     if constexpr (UseCursor) {
-                        if (thread_idx == 0 && n_block > 0) {
+                        if (thread_idx == 0 && n_block > 0 && n_block != cut) {
                             int const needed = m_block + 1;
                             if (covered_until < needed) {
                                 int const* pred = params.dq_semaphore + cursor_index - cursor_stride;

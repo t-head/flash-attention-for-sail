@@ -7,6 +7,10 @@
 #include <Python.h>
 #endif // FA3_HLLM_BUILD
 
+#include <charconv>
+#include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <ATen/EmptyTensor.h>
 
@@ -2556,8 +2560,39 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_lse_log2 = torch::empty({num_heads, total_q_padded_rounded}, opts.dtype(at::kFloat));
     }
     at::Tensor dq_accum, dk_accum, dv_accum;
+    int64_t split_stride = 0;
     if (!is_varlen) {
-        dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
+        int64_t const stride = int64_t(seqlen_q_rounded) * head_size_rounded;
+#ifdef USE_PPU
+        // Only split long dependency chains when independent (batch, KV head)
+        // groups cannot already keep the device busy. Do not expand dK/dV.
+        if (deterministic && is_causal && !has_softcap && arch == 89 && q_type == torch::kBFloat16
+            && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k >= 16 * kBlockN
+            && batch_size > 0 && num_heads > 0 && num_heads <= 65535 && num_heads_k > 0
+            && int64_t(batch_size) * num_heads_k * 8 <= int64_t(dprops->multiProcessorCount) - sm_margin
+            && stride * num_heads <= INT_MAX) {
+            // Invalid or insufficient budgets select the original single-chain allocation.
+            if (auto const* text = std::getenv("FLASH_ATTENTION_D256_BWD_WORKSPACE_MB")) {
+                uint32_t mib = 0;
+                auto const* end = text + std::strlen(text);
+                auto const parsed = std::from_chars(text, end, mib);
+                int const cut = d256_causal_cut((seqlen_k + kBlockN - 1) / kBlockN);
+                int64_t const tail = stride - int64_t(cut) * kBlockN * head_size;
+                if (parsed.ec == std::errc{} && parsed.ptr == end && tail > 0
+                    && tail <= (int64_t(mib) << 20) / int(sizeof(float)) / batch_size / num_heads) {
+                    split_stride = tail;
+                }
+            }
+        }
+#endif
+        if (split_stride) {
+            int64_t const groups = int64_t(batch_size) * num_heads;
+            auto storage = torch::empty({groups * (stride + split_stride)}, opts.dtype(at::kFloat));
+            storage.narrow(0, groups * stride, groups * split_stride).zero_();
+            dq_accum = storage.narrow(0, 0, groups * stride).view({batch_size, num_heads, stride});
+        } else {
+            dq_accum = torch::empty({batch_size, num_heads, stride}, opts.dtype(at::kFloat));
+        }
     } else {
         dq_accum = torch::empty({num_heads, total_q_padded_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     }
@@ -2614,6 +2649,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
         : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
+    params.dq_accum_split_stride = split_stride;
     at::Tensor dk_semaphore, dv_semaphore;
     if (num_heads_k != num_heads && params.deterministic) {
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,

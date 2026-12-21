@@ -249,6 +249,12 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
 template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA=false>
 void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream);
+// A cut at 30% of K splits an equal-length causal triangle about 51:49.
+#if defined(__HGGC__) || defined(__HGGC_ARCH__)
+__host__ __device__
+#endif
+constexpr int d256_causal_cut(int blocks) { return (3 * blocks + 9) / 10; }
+
 #ifdef USE_PPU
 // Resident blocks per CU for the hd256 decode instances (1, 4 and 8 warps).
 // For base <= slots, reserving eleven waves lets integer rounding lose

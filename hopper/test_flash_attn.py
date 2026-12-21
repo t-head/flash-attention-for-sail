@@ -1267,6 +1267,56 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256
+                    or not torch.cuda.get_device_name().startswith("ZW-"), reason="requires PPU SM89 HD256 backward")
+@pytest.mark.parametrize("heads,kv_heads", [(6, 1), (12, 2), (4, 4)])
+def test_hd256_deterministic_budget(monkeypatch, heads, kv_heads):
+    torch.manual_seed(93)
+    qkv = [torch.randn(1, 2049, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+           for h in (heads, kv_heads, kv_heads)]
+    dout = torch.randn_like(qkv[0])
+    key = "FLASH_ATTENTION_D256_BWD_WORKSPACE_MB"
+
+    def step(budget):
+        if budget is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, budget)
+        out = flash_attn_func(*qkv, causal=True, deterministic=True)
+        return torch.autograd.grad(out, qkv, dout)
+
+    ref = step(None)
+    for budget in ("0", "1", "-1", "64MiB"):
+        for x, y in zip(step(budget), ref):
+            assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+    for x, y, z in zip(step("64"), step("64"), ref):
+        assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+        assert (x.float() - z.float()).norm() <= 0.01 * z.float().norm()
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256
+                    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE"
+                    or not torch.cuda.get_device_name().startswith("ZW-"), reason="requires PPU SM89 HD256 varlen")
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("heads,kv_heads", [(12, 2), (4, 4)])
+def test_hd256_packed_tail(causal, heads, kv_heads):
+    torch.manual_seed(73)
+    # The long segment starts and ends inside a K tile. Include empty neighbours.
+    lengths = [0, 17, 128, 33] * 7 + [0, 2049, 0]
+    cu = torch.tensor(list(itertools.accumulate(lengths, initial=0)), device="cuda", dtype=torch.int32)
+    qkv = [torch.randn(sum(lengths), h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+           for h in (heads, kv_heads, kv_heads)]
+    dout = torch.randn_like(qkv[0])
+
+    def step(det):
+        out = flash_attn_varlen_func(*qkv, cu, cu, max(lengths), max(lengths), causal=causal, deterministic=det)
+        return torch.autograd.grad(out, qkv, dout)
+
+    for x, y, z in zip(step(True), step(True), step(False)):
+        assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+        assert (x.float() - z.float()).norm() <= 0.01 * z.float().norm()
+
+
 @pytest.mark.skipif(DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE" or 128 not in COMPILED_HDIMS, reason="requires backward and varlen")
 @pytest.mark.parametrize("packed", [(False, False, False), (True, False, False), (False, True, True)])
 @pytest.mark.parametrize("causal", [False, True])

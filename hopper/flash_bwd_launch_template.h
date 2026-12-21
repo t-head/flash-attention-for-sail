@@ -29,6 +29,14 @@
 #endif
 #include "flash_bwd_kernel_sm80.h"
 
+template<int HeadDim>
+__global__ void merge_causal_dq(float* dq, int64_t stride, int64_t tail) {
+    int64_t const bh = int64_t(blockIdx.z) * gridDim.y + blockIdx.y;
+    int64_t const i = int64_t(blockIdx.x) * HeadDim + threadIdx.x;
+    auto const* partial = dq + int64_t(gridDim.y) * gridDim.z * stride;
+    dq[bh * stride + stride - tail + i] += partial[bh * tail + i];
+}
+
 using namespace cute;
 
 template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
@@ -36,7 +44,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-          bool V_in_regs=false>
+          bool V_in_regs=false, bool SplitDq=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     using ElementAccum = float;
@@ -70,13 +78,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, SplitDq>
     >;
 #else
     using CollectiveMainloop =
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, SplitDq>;
 #endif
     constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
@@ -131,21 +139,26 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
         && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>,
         flash::SingleTileBwdGroupScheduler<Varlen, kBlockN>, DefaultScheduler>;
+    static constexpr bool PackedOrder = Deterministic && !Is_local && !Has_softcap && Varlen
+        && Arch == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+        && std::is_same_v<Element, cutlass::bfloat16_t>;
+    using TileScheduler = std::conditional_t<SplitDq, flash::CausalSplitScheduler<kBlockN>,
+        std::conditional_t<PackedOrder, flash::PackedBwdScheduler<kBlockN, Is_causal>, Scheduler>>;
 #ifndef FLASHATTENTION_DISABLE_SM90
     using AttnKernel = std::conditional_t<
         Arch >= 90,
-        flash::enable_sm90_or_later<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
-        flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+        flash::enable_sm90_or_later<flash::FlashAttnBwdSm90<CollectiveMainloop, CollectiveEpilogue, TileScheduler>>,
+        flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, TileScheduler>>
     >;
 #else
 #ifdef USE_PPU
     using AttnKernel = std::conditional_t<
         Arch >= 89,
-        flash::enable_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
-        flash::enable_sm80<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+        flash::enable_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, TileScheduler>>,
+        flash::enable_sm80<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, TileScheduler>>
     >;
 #else
-    using AttnKernel = flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+    using AttnKernel = flash::enable_sm80_to_sm89<flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, TileScheduler>>;
 #endif
 #endif
 
@@ -241,6 +254,15 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
     });
 
+    if constexpr (PackedOrder) {
+        // Keep the interleaved causal grid longer to preserve wave parallelism.
+        int64_t const slots = (int64_t(params.total_k) + kBlockN - 1) / kBlockN + params.b - 1;
+        if (params.cu_seqlens_k && params.cu_seqlens_q && !params.seqused_q && !params.seqused_k
+            && params.b > 1 && slots > 0 && slots * (Is_causal ? 8 : 4) <= int64_t(params.b) * num_blocks_n
+            && slots * params.h <= INT_MAX) {
+            kernel_params.scheduler.compact_blocks = int(slots);
+        }
+    }
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
     dim3 block_dims = AttnKernel::get_block_shape();
     int smem_size = AttnKernel::SharedStorageSize;
@@ -276,6 +298,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
+
+    if constexpr (SplitDq) {
+        dim3 const grid(params.dq_accum_split_stride / kHeadDim, params.h, params.b);
+        merge_causal_dq<kHeadDim><<<grid, kHeadDim, 0, stream>>>(
+            static_cast<float*>(params.dq_accum_ptr), int64_t(params.seqlen_q_rounded) * kHeadDim, params.dq_accum_split_stride);
+        CHECK_CUDA_KERNEL_LAUNCH();
+    }
 
     using PostprocessKernel = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
         AttnKernel::CollectiveMainloop::NumMmaThreads,
@@ -496,6 +525,15 @@ void run_mha_bwd_hdim256(Flash_bwd_params &params, hggcStream_t stream) {
         if constexpr (Arch == 80) {
             run_mha_bwd_dispatch<Arch, T, 64, 64, 256, Is_causal, Is_local, Has_softcap, 1, 1, false, false, false, 2, 4, 2, 2, false>(params, stream);
         } else {
+            if constexpr (Arch == 89 && Is_causal && !Has_softcap && std::is_same_v<T, cutlass::bfloat16_t>) {
+                if (params.dq_accum_split_stride > 0) {
+                    BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
+                        run_flash_bwd<Arch, 256, 64, 128, T, true, false, false, false, true, GQA,
+                                      1, 1, false, false, false, 4, 2, 2, 2, false, true>(params, stream);
+                    });
+                    return;
+                }
+            }
             // Same CVT headdim requirement as hdim128 above: the kBlockN=128 tile only works when
             // params.d == params.dv == kHeadDim, so fall back to the CVT-off tile otherwise
             // (e.g. headdim 64 with headdim_v 256).
