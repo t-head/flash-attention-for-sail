@@ -31,6 +31,38 @@
 
 using namespace cute;
 
+// Give each (K tile, query head within a KV group) a phase. Two
+// contributors to the same dQ tile or dK/dV tile must have distinct phases.
+template<bool Varlen, int kBlockN>
+struct LocalBwdScheduler : flash::SingleTileScheduler<Varlen, false, false, kBlockN> {
+    using Base = flash::SingleTileScheduler<Varlen, false, false, kBlockN>;
+    using Base::Base;
+    using WorkTileInfo = typename Base::WorkTileInfo;
+    struct Params : Base::Params { int phase = 0, phases = 1; };
+    static Params to_underlying_arguments(flash::TileSchedulerArguments const& a) {
+        return {Base::to_underlying_arguments(a)};
+    }
+    template<bool Producer>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        if (p.phases == 1) { return Base::template get_initial_work<Producer>(p); }
+        // Colour by (n - head_in_group) mod phases. If the group is
+        // wider than the window, enumerate K instead of query heads.
+        int const ratio = p.qhead_per_khead;
+        int const batch = blockIdx.z;
+        int n, head;
+        if (p.phases == ratio) {
+            n = blockIdx.x;
+            head = int(blockIdx.y) * ratio + (n + ratio - p.phase) % ratio;
+        } else {
+            head = blockIdx.y;
+            n = int(blockIdx.x) * p.phases + (p.phase + head % ratio) % p.phases;
+        }
+        int const length = !Varlen ? p.seqlen : p.seqused ? p.seqused[batch]
+            : p.cu_seqlens ? p.cu_seqlens[batch + 1] - p.cu_seqlens[batch] : p.seqlen;
+        return {n, head, n < cute::ceil_div(length, kBlockN) ? batch : -1, 0};
+    }
+};
+
 template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool Deterministic, bool GQA,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
@@ -122,11 +154,17 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     constexpr bool HeadInner = false;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen;
 #endif
-    using DefaultScheduler = std::conditional_t<
+    using StandardScheduler = std::conditional_t<
         UseLPTScheduler,
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadInner>
     >;
+#ifdef USE_PPU
+    static constexpr bool OrderWindow = Is_local && Arch == 89 && kHeadDim == 256;
+#else
+    static constexpr bool OrderWindow = false;
+#endif
+    using DefaultScheduler = std::conditional_t<OrderWindow, LocalBwdScheduler<Varlen, kBlockN>, StandardScheduler>;
     using Scheduler = std::conditional_t<
         Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
         && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>,
@@ -273,7 +311,24 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         if (smem_size >= 48 * 1024) {
             CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<AttnKernel>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         }
-        cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/);
+        int phases = 1;
+        if constexpr (OrderWindow) {
+            if (params.deterministic) {
+                // A Q tile spans at most this many K tiles, including both partial ends.
+                int const span = (int64_t(params.window_size_left) + params.window_size_right
+                                  + kBlockM + 2 * kBlockN - 2) / kBlockN;
+                int const ratio = params.h / params.h_k;
+                phases = std::max(ratio, std::min(num_blocks_n, span));
+                kernel_params.scheduler.phases = phases;
+                if (phases == ratio) { grid_dims.y = params.h_k; }
+                else { grid_dims.x = cutlass::ceil_div(num_blocks_n, phases); }
+            }
+        }
+        // The stream orders the phases. No CTA waits for a masked predecessor.
+        for (int phase = 0; phase < phases; ++phase) {
+            if constexpr (OrderWindow) { kernel_params.scheduler.phase = phase; }
+            cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/);
+        }
     }
     CHECK_CUDA_KERNEL_LAUNCH();
 
@@ -359,9 +414,7 @@ template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_c
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
     VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
         BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
-            // Sliding-window (local) tiles skip a different m_block range per n_block, which the
-            // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
-            // local attention non-deterministic until that is implemented.
+            // Local SM89 HD256 uses disjoint tiles per launch instead of n_block semaphores.
             BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });

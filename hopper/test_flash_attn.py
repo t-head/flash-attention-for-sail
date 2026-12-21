@@ -1384,3 +1384,33 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256 or DISABLE_LOCAL
+                    or not torch.cuda.get_device_name().startswith("ZW-"), reason="requires PPU SM89 HD256 local backward")
+@pytest.mark.parametrize("packed,heads,window", [(False, 16, (1024, 0)), (True, 12, (128, 64)), (True, 24, (0, 128))])
+def test_hd256_local_deterministic(packed, heads, window):
+    if packed and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE":
+        pytest.skip("varlen is disabled")
+    torch.manual_seed(0)
+    q_lengths = (273, 0, 719) if packed else (2048,)
+    k_lengths = (129, 0, 857) if heads == 24 else q_lengths
+
+    def offsets(lengths):
+        return torch.tensor(list(itertools.accumulate(lengths, initial=0)), dtype=torch.int32, device="cuda")
+
+    args = (offsets(q_lengths), offsets(k_lengths), max(q_lengths), max(k_lengths)) if packed else ()
+    qkv = tuple(torch.randn(*((n,) if packed else (1, n)), h, 256, device="cuda", dtype=torch.bfloat16,
+                            requires_grad=True) for n, h in ((sum(q_lengths), heads), (sum(k_lengths), 2), (sum(k_lengths), 2)))
+    dout = torch.randn_like(qkv[0])
+
+    def step(deterministic):
+        fn = flash_attn_varlen_func if packed else flash_attn_func
+        out, lse = fn(*qkv, *args, window_size=window, deterministic=deterministic, return_attn_probs=True)
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    result = step(True)
+    for _ in range(4):
+        for x, y in zip(result, step(True)):
+            assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+    for x, y in zip(result, step(False)):
+        torch.testing.assert_close(x, y, rtol=1e-2, atol=1e-3)
