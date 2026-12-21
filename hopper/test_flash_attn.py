@@ -1854,13 +1854,16 @@ def test_d256_fixed_sliding_window_ordered_stripes(seqlen, heads, kv_heads, wind
 
 
 @requires_sm89_d256_varlen_backward
-@pytest.mark.parametrize("seqlen", [1, 129, 32767, 32768, 32769, 131073])
+@pytest.mark.parametrize("seqlen,heads,kv_heads", [
+    *((s, 16, 2) for s in (1, 129, 32767, 32768, 32769, 131073)),
+    (4097, 12, 2), (4097, 24, 4),  # Above the single-sequence deterministic phase threshold.
+])
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_d256_varlen_training_numerics(seqlen, deterministic):
+def test_d256_varlen_training_numerics(seqlen, heads, kv_heads, deterministic):
     torch.random.manual_seed(0)
     qkv = tuple(
-        torch.randn(seqlen, heads, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        for heads in (16, 2, 2)
+        torch.randn(seqlen, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for h in (heads, kv_heads, kv_heads)
     )
     cu = torch.tensor([0, seqlen], device=qkv[0].device, dtype=torch.int32)
     dout = torch.randn_like(qkv[0])

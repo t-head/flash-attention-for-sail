@@ -2526,7 +2526,10 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // Check the two-stage tile budget before choosing its workspace layout.
     bool const d256_training_shape = Autograd && arch == 89 && q_type == torch::kBFloat16
         && std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024
-        && head_size == 256 && head_size_v == 256 && num_heads == 16 && num_heads_k == 2
+        && head_size == 256 && head_size_v == 256
+        // Six query heads per KV head cannot be split into deterministic phases of four.
+        && ((num_heads == 16 && num_heads_k == 2)
+            || (!deterministic && (num_heads_k == 2 || num_heads_k == 4) && num_heads == 6 * num_heads_k))
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
         && (d256_single_sequence || d256_batch)
         && total_q > 0 && total_k > 0 && (is_causal || d256_full_pack) && softcap == 0.0;

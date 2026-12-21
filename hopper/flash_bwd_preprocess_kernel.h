@@ -272,6 +272,7 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
 template <class Prepare, bool HeadFirst>
 struct FlashAttnBwdPreprocessKvGroup {
+    using ArchTag = typename Prepare::ArchTag;
     static constexpr int MaxThreadsPerBlock = Prepare::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Prepare::MinBlocksPerMultiprocessor;
     static constexpr int SharedStorageSize = Prepare::SharedStorageSize;

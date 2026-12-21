@@ -495,6 +495,7 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
 template <class Convert>
 struct FlashAttnBwdPostprocessKvPair {
+    using ArchTag = typename Convert::ArchTag;
     static constexpr int MaxThreadsPerBlock = Convert::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Convert::MinBlocksPerMultiprocessor;
     static constexpr int SharedStorageSize = Convert::SharedStorageSize;
