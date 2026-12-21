@@ -95,7 +95,6 @@ if not SKIP_KERNEL_BUILD:
     # hgcc flags
     hgcc_flags = [
         "-O3",
-        "-std=c++17",
         "-U__CUDA_NO_HALF_OPERATORS__",
         "-U__CUDA_NO_HALF_CONVERSIONS__",
         "-U__CUDA_NO_HALF2_OPERATORS__",
@@ -114,8 +113,7 @@ if not SKIP_KERNEL_BUILD:
         "-DUSE_AIU=1",
     ]
 
-    # cxx flags (same as original)
-    cxx_flags = ["-O3", "-std=c++17"]
+    cxx_flags = ["-O3"]
 
     cc_flag = []
     cc_flag.append("-arch=ppu_10")
