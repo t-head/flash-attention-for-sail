@@ -463,10 +463,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     }
 #endif
     if constexpr (PackedOrder) {
-        // Keep the interleaved causal grid longer to preserve wave parallelism.
+        // Full attention needs a larger reduction in empty tiles to amortize the prefix search.
         int64_t const slots = (int64_t(params.total_k) + kBlockN - 1) / kBlockN + params.b - 1;
         if (params.cu_seqlens_k && params.cu_seqlens_q && !params.seqused_q && !params.seqused_k
-            && params.b > 1 && slots > 0 && slots * (Is_causal ? 8 : 4) <= int64_t(params.b) * num_blocks_n
+            && params.b > 1 && slots > 0 && slots * (Is_causal ? 8 : 12) <= int64_t(params.b) * num_blocks_n
             && slots * params.h <= INT_MAX) {
             kernel_params.scheduler.compact_blocks = int(slots);
         }
