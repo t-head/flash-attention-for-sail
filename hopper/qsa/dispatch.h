@@ -12,6 +12,9 @@ struct QsaConfig {
     static constexpr bool NativeK = false, ShareKV = false;
     static constexpr bool FixedGroup = false, DirectIndex = false, SingleTile = false;
     static constexpr bool DirectGroupIndex = false;
+    static constexpr bool GroupPrefix = false;
+    static constexpr bool Bitmask = false;
+    static constexpr bool CombinePrivate = false;
     static constexpr bool PredicatedQ = true;
     static constexpr bool QueryFirst = false, ReuseTokenIndices = false;
 };
@@ -83,6 +86,15 @@ inline bool qsa_config_supported(Flash_fwd_params const& p) {
 #else
     return false;
 #endif
+}
+
+inline bool qsa_sm89_small_cache_wave(Flash_fwd_params const& p) {
+    return p.arch == 89 && qsa_small_decode_2048(p) && qsa_config_supported(p)
+        && p.h <= 16 * p.h_k && p.k_row_stride == p.v_row_stride
+        && p.k_row_stride == p.h_k * 256
+        && int64_t(p.num_pages) * p.page_size <= 256
+        && int64_t(p.total_q) * p.h_k <= int64_t(p.num_sm) * 4
+        && !p.seqused_q && !p.qsa_any_fallback_ptr;
 }
 
 inline bool qsa_uses_long_pipeline(Flash_fwd_params const& p) {

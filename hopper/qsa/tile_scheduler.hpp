@@ -30,9 +30,13 @@ public:
             return {uint32_t(params.num_blocks * VParts) * uint32_t(params.num_batch),
                     uint32_t(params.num_head), uint32_t(!Split ? 1 : params.num_splits)};
         } else if constexpr (QueryFirst) {
+            int batches = params.num_batch;
+            if constexpr (Varlen && !Split) {
+                if (params.seqused) { batches = std::min(batches, num_sm * 2); }
+            }
             // Keep the packed (split, KV head) coordinate intact, while
             // neighboring CTAs advance through queries first.
-            return {uint32_t(params.num_blocks * VParts), uint32_t(params.num_batch),
+            return {uint32_t(params.num_blocks * VParts), uint32_t(batches),
                     uint32_t((!Split ? 1 : params.num_splits) * params.num_head)};
         } else {
             auto grid = Base::get_grid_shape(params, num_sm);
@@ -45,6 +49,15 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
+        if constexpr (Varlen && !Split && QueryFirst && !FlattenBatch) {
+            if (params.seqused) {
+                int batch = int(blockIdx.y);
+                while (batch < params.num_batch && int(blockIdx.x / VParts) >= __ldg(params.seqused + batch)) {
+                    batch += int(gridDim.y);
+                }
+                return {int(blockIdx.x / VParts), int(blockIdx.z), batch < params.num_batch ? batch : -1, 0};
+            }
+        }
         WorkTileInfo work_info {int(blockIdx.x / VParts),
             int(QueryFirst ? blockIdx.z : blockIdx.y),
             int(QueryFirst ? blockIdx.y : blockIdx.z), 0};
@@ -91,5 +104,124 @@ public:
         return work_info;
     }
 
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE
+    WorkTileInfo
+    get_next_work(Params const& params, WorkTileInfo const& previous) const {
+        if constexpr (Varlen && !Split && QueryFirst && !FlattenBatch) {
+            if (params.seqused) {
+                int batch = previous.bidb + int(gridDim.y);
+                while (batch < params.num_batch && previous.block_idx >= __ldg(params.seqused + batch)) {
+                    batch += int(gridDim.y);
+                }
+                return {previous.block_idx, previous.bidh, batch < params.num_batch ? batch : -1, 0};
+            }
+        }
+        return {0, 0, -1, 0};
+    }
+
+};
+class QsaPrefixTileScheduler : public QsaSingleTileScheduler<true, false, false, true> {
+    using Base = QsaSingleTileScheduler<true, false, false, true>;
+public:
+    using Base::Base;
+    using typename Base::Params;
+    using typename Base::WorkTileInfo;
+    static dim3 get_grid_shape(Params const& p, int num_sm) {
+        int64_t const total = int64_t(p.num_batch) * p.num_head;
+        int64_t const cap = total > 16384 ? int64_t(num_sm) * 16 : int64_t(num_sm) * 4;
+        return {uint32_t(total < cap ? total : cap), 1, 1};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        int const count = __ldg(p.num_splits_dynamic_ptr);
+        int const linear = int(blockIdx.x);
+        if (count <= 0 || linear >= count * p.num_head) { return {0, 0, -1, 0}; }
+        int const head = linear / count;
+        int const group = linear - head * count;
+        return {0, head, group, 0};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& previous) const {
+        __syncthreads();
+        int const count = __ldg(p.num_splits_dynamic_ptr);
+        if (count <= 0) { return {0, p.num_head, -1, 0}; }
+        int const linear = previous.bidh * count + previous.bidb + int(gridDim.x);
+        if (linear >= count * p.num_head) { return {0, p.num_head, -1, 0}; }
+        int const head = linear / count;
+        int const group = linear - head * count;
+        return {0, head, group, 0};
+    }
+};
+template<int BlockM, bool Reverse=false>
+class QsaRunTileScheduler : public SingleTileScheduler<true, false, true, BlockM> {
+    using Base = SingleTileScheduler<true, false, true, BlockM>;
+    int* smem_sched;
+public:
+    using SharedStorage = int;
+    struct Params : Base::Params {
+        int* const tile_count_semaphore;
+    };
+    using typename Base::WorkTileInfo;
+    CUTLASS_DEVICE QsaRunTileScheduler(SharedStorage* const s) : Base(s), smem_sched(s) {}
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        return {Base::to_underlying_arguments(args), args.tile_count_semaphore};
+    }
+    static dim3 get_grid_shape(Params const& p, int num_sm) {
+        if (p.tile_count_semaphore) {
+            int64_t const total = int64_t(p.num_blocks + p.num_batch) * p.num_head;
+            int64_t const cap = int64_t(num_sm);
+            return {uint32_t(total < cap ? total : cap), 1, 1};
+        }
+        return {uint32_t(p.num_blocks + p.num_batch), uint32_t(p.num_head), 1};
+    }
+    CUTLASS_DEVICE WorkTileInfo decode_linear(Params const& p, int linear) const {
+        int const* prefix = p.num_splits_dynamic_ptr;
+        if (!prefix) { return {0, 0, -1, 0}; }
+        int const total_tiles = __ldg(prefix + p.num_batch);
+        if (total_tiles <= 0 || linear >= total_tiles * p.num_head) { return {0, 0, -1, 0}; }
+        int const head = linear / total_tiles;
+        int const tile = linear - head * total_tiles;
+        int first = 0, last = p.num_batch;
+        while (last - first > 1) {
+            int const middle = (first + last) / 2;
+            if (__ldg(prefix + middle) <= tile) { first = middle; }
+            else { last = middle; }
+        }
+        int const base = __ldg(prefix + first);
+        int const local = tile - base;
+        int const block = Reverse ? __ldg(prefix + first + 1) - base - 1 - local : local;
+        return {block, head, first, 0};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        if (p.tile_count_semaphore) {
+            return decode_linear(p, int(blockIdx.x));
+        }
+        int const tile = int(blockIdx.x);
+        int const* prefix = p.num_splits_dynamic_ptr;
+        if (!prefix || tile >= __ldg(prefix + p.num_batch)) { return {0, 0, -1, 0}; }
+        int first = 0, last = p.num_batch;
+        while (last - first > 1) {
+            int const middle = (first + last) / 2;
+            if (__ldg(prefix + middle) <= tile) { first = middle; }
+            else { last = middle; }
+        }
+        int const local = tile - __ldg(prefix + first);
+        int const block = Reverse ? __ldg(prefix + first + 1) - __ldg(prefix + first) - 1 - local : local;
+        return {block, int(blockIdx.y), first, 0};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const&) const {
+        if (!p.tile_count_semaphore) { return {0, 0, -1, 0}; }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            *smem_sched = atomicAdd(p.tile_count_semaphore, 1) + int(gridDim.x);
+        }
+        __syncthreads();
+        int const linear = *smem_sched;
+        __syncthreads();
+        return decode_linear(p, linear);
+    }
 };
 }  // namespace flash
