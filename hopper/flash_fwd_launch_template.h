@@ -6,6 +6,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 #include "cute/tensor.hpp"
 
@@ -188,6 +190,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             return tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV);
 #endif
         } else {
+            if constexpr (TeamPingPong && Arch == 80) { return std::tuple<int, int, int, int, bool>{128, 128, 4, 1, false}; }
             return tile_size_fwd_ppu(Arch, kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element),
                 PagedKVNonTMA, Varlen, Split, Has_softcap, AppendKV, PackGQA,
                 kBlockM128, kBlockM16, kBlockN16, PagedKVAiu, Is_QSA);
@@ -305,7 +308,7 @@ void run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using AttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,
-        flash::enable_sm80<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
+        flash::enable_sm80<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>
     >;
 #else
     static constexpr bool UsePersistentScheduler = (Is_causal && !Varlen) || (Varlen && Split);
@@ -502,6 +505,32 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static_assert(sizeof(T) == 2 || sizeof(T) == 1, "Only 16bit and 8bit are supported");
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) \
+    && defined(FLASHATTENTION_ENABLE_SM80_HD64_TEAM)
+    // Opt-in until broader shape/hardware coverage is available. Unsupported inputs
+    // retain the existing dispatch, including odd lengths and all other dtypes.
+    if constexpr (Arch == 80 && kHeadDim == 64 && kHeadDimV == 64
+                  && cute::is_same_v<T, cutlass::bfloat16_t>
+                  && !Is_QSA && !Split && !PagedKVNonTMA && !Has_softcap && !PackGQA) {
+        if (params.seqlen_q == 16384 && params.seqlen_k == 16384
+            && (params.b == 1 || params.b == 2 || params.b == 4)
+            && params.h == 16 && params.h_k == 8 && params.d == 64 && params.dv == 64
+            && params.scale_softmax == 0.125f  // Validated default scale for HD64.
+            && params.is_causal && !params.is_local && params.attention_chunk == 0
+            && !params.cu_seqlens_q && !params.cu_seqlens_k
+            && !params.seqused_q && !params.seqused_k && !params.leftpad_k
+            && !params.knew_ptr && !params.qv_ptr && !params.kv_batch_idx && !params.s_aux_ptr) {
+            char const* enabled = std::getenv("FLASHATTENTION_PPU_SM80_HD64_TEAM");
+            if (enabled && std::strcmp(enabled, "1") == 0) {
+                run_flash_fwd<80, 64, 64, 1, T, T_out,
+                    true, false, false, false, false, false, 1,
+                    false, false, false, false, false, true, false, false,
+                    false, flash::QsaConfig, false, true>(params, stream);
+                return;
+            }
+        }
+    }
+#endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
     if constexpr (Arch == 89 && cute::is_same_v<T, cutlass::bfloat16_t>
                   && !Is_QSA && !Split && !Has_softcap
