@@ -133,6 +133,8 @@ public:
             : int(sizeof(SharedStorage));
 #ifdef FLASHATTENTION_D256_BWD
 
+    // The GQA epilogue barrier must cover the CTA before the next K tile reuses shared Q/K.
+    static_assert(!CollectiveMainloop::OwnsDqPartition || CollectiveEpilogue::NumEpilogueThreads == NumThreads);
     static_assert(!CollectiveMainloop::DirectRowStats || SharedStorageSize <= 256 * 1024,
                   "D256 two-stage backward must fit in one PPU shared-memory allocation");
 #endif

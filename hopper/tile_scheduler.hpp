@@ -1060,7 +1060,10 @@ public:
     }
     template<bool IsProducerWarp = false>
     CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& tile) const {
-        return {tile.block + p.partitions, tile.end};
+        // Reverse every other group of K tiles so that early and late
+        // partitions receive complementary amounts of causal work.
+        int const slot = tile.block % p.partitions;
+        return {tile.block + 2 * (p.partitions - slot) - 1, tile.end};
     }
 };
 

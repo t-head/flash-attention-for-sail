@@ -1409,12 +1409,19 @@ requires_sm89_d256_varlen_backward = pytest.mark.skipif(
 
 @requires_sm89_d256_varlen_backward
 def test_d256_private_bwd_requires_gradients():
+    from flash_attn_interface import _flash_attn_backward
+
     qkv = tuple(torch.randn(1, 128, h, 256, device="cuda", dtype=torch.bfloat16) for h in (2, 1, 1))
     out, lse = flash_attn_func(*qkv, return_attn_probs=True)
     dout = torch.randn_like(out)
+    reference = _flash_attn_backward(dout, *qkv, out, lse, deterministic=True)
     for missing in range(3):
         buffers = [torch.empty_like(x) for x in qkv]
         buffers[missing] = None
+        actual = _flash_attn_backward(
+            dout, *qkv, out, lse, dq=buffers[0], dk=buffers[1], dv=buffers[2], deterministic=True,
+        )
+        assert torch.equal(actual, reference)
         with pytest.raises((TypeError, RuntimeError), match="Tensor|requires dq"):
             torch.ops.flash_attn_3._bwd_autograd(
                 dout, *qkv, out, lse, *buffers, None, None, None, None, None, None,
@@ -1423,24 +1430,26 @@ def test_d256_private_bwd_requires_gradients():
 
 
 @requires_sm89_d256_varlen_backward
-@pytest.mark.parametrize("lengths,capacity", [
-    ((127, 129), 8192),
-    ((127, 129), 65536),
-    ((0, 127, 0, 129), 8192),
-    ((4096, 8193), 8193),
+@pytest.mark.parametrize("lengths,capacity,heads,causal", [
+    ((127, 129), 8192, (16, 2), False),
+    ((127, 129), 65536, (16, 2), False),
+    ((0, 127, 0, 129), 8192, (16, 2), False),
+    ((4096, 8193), 8193, (16, 2), False),
+    ((32769, 0), 32769, (2, 1), False),
+    ((65536,), 65536, (4, 1), True),
 ])
-def test_d256_bidirectional_packed_workspace(lengths, capacity):
+def test_d256_packed_workspace(lengths, capacity, heads, causal):
     torch.manual_seed(0)
     cu = torch.tensor(list(itertools.accumulate(lengths, initial=0)), device="cuda", dtype=torch.int32)
     qkv = tuple(torch.randn(sum(lengths), h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-                for h in (16, 2, 2))
+                for h in (heads[0], heads[1], heads[1]))
     dout = torch.randn_like(qkv[0])
 
     def step(cu_k):
         torch.cuda.reset_peak_memory_stats()
         start = torch.cuda.memory_allocated()
         out, lse = flash_attn_varlen_func(
-            *qkv, cu, cu_k, capacity, capacity, causal=False, deterministic=True,
+            *qkv, cu, cu_k, capacity, capacity, causal=causal, deterministic=True,
             num_splits=1, return_attn_probs=True,
         )
         result = (out.detach(), lse, *torch.autograd.grad(out, qkv, dout))
@@ -1449,7 +1458,9 @@ def test_d256_bidirectional_packed_workspace(lengths, capacity):
     # Equal values in distinct buffers select the generic backward path.
     reference, baseline = step(cu.clone())
     actual, peak = step(cu)
-    assert peak <= baseline + 8 * 1024**2  # Allow allocator rounding.
+    # Keep the existing tighter check for short, high-ratio packs.
+    allowance_mib = 8 if heads == (16, 2) else 256
+    assert peak <= baseline + allowance_mib * 1024**2
     _assert_d256_bitwise(actual, step(cu)[0])
     for name, got, ref in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
         _assert_d256_close(got, ref, name)

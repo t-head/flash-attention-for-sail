@@ -1008,7 +1008,7 @@ struct CollectiveMainloopBwdSm80 {
             params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
 #ifdef FLASHATTENTION_D256_BWD
         if constexpr (StripedD256) {
-            static_assert(ParallelD256 && Is_causal);
+            static_assert(ParallelD256);
             get<0>(m_block_min_max) = std::max(get<0>(m_block_min_max), params.stripe.first_m);
             get<1>(m_block_min_max) = std::min(get<1>(m_block_min_max), params.stripe.end_m);
         }
