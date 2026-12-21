@@ -18,6 +18,9 @@
 #include "mask.h"
 #include "softmax.h"
 #include "utils.h"
+#if defined(USE_PPU) && USE_AIU
+#include "paired_kv_fwd_sm80.hpp"
+#endif
 
 // ============================================================================
 // Local override of PPU0015_TSM_LD_SWZL_CVT for rapid iteration without
@@ -232,14 +235,13 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool Has_cp_async = ArchTag::kMinComputeCapability >= 80;
 
     // The CVT + swizzled smem load fast path (8x64 AIU gmem tiles fed to PPU0015_TSM_LD_SWZL_CVT)
-    // is only implemented for kHeadDim == 128 on compute capability >= 89.
+    // supports HD128 and the two-stage HD256 GQA tile.
 #if defined(USE_PPU) && USE_AIU
     // The CVT + swizzled path requires kBlockN >= 128 because:
     //  1. PdS copy atoms (Trans=false) need BlockW >= 2*CUBE_W = 128
     //  2. Epilogue register permutation assumes 64 accumulator elements/thread (= kBlockN*kHeadDim/NumThreads with kBlockN=128)
-    // kHeadDim == 256 is excluded: the permuted accumulator layout is not undone correctly on the dQ
-    // path there (dQ comes out wrong by O(1) while dK/dV stay correct).
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && kBlockN >= 128
+        && (kHeadDim == 128 || (kHeadDim == 256 && AtomLayoutMSdP == 4));
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
@@ -252,10 +254,11 @@ struct CollectiveMainloopBwdSm80 {
 #else
     static constexpr bool AliasPdS = false;
 #endif
+    static constexpr bool DirectRowStats = AliasPdS || (Use_CVT_SWZL_LD && kHeadDim == 256 && kStages == 2);
     static_assert(!AliasPdS || (!SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
                                && (!Use_CVT_SWZL_LD || AtomLayoutMdQ == 2)));
     static constexpr bool CombineQdOCopy = AliasPdS && !Has_softcap && (!Varlen || !Use_CVT_SWZL_LD) && kStages == 2 && kStages_dO == 1;
-    static constexpr bool OverlapExpInDP = AliasPdS && !Has_softcap && kStages == 2 && kStages_dO == 1;
+    static constexpr bool OverlapExpInDP = DirectRowStats && !Has_softcap && kStages == 2 && kStages_dO == 1;
     static constexpr bool OverlapDSInDV = AliasPdS && !Use_CVT_SWZL_LD && !Has_softcap && kStages == 2 && kStages_dO == 1;
     static constexpr bool MoveQToDQ = OverlapDSInDV && !Is_causal && !Is_local;
     static constexpr bool TightDetLock = OverlapDSInDV && Deterministic;
@@ -754,8 +757,13 @@ struct CollectiveMainloopBwdSm80 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>> smem_ds;
     };
 
+    // With two Q stages the 256 KiB tile has room for P and dS but no row statistics.
+    struct TensorStorageDirect : TensorStorageAliasPdS {
+        SmemP_t smem_p;
+    };
     using TensorStorage = std::conditional_t<Share_QV_Smem, TensorStorageSharedQV,
-        std::conditional_t<AliasPdS, TensorStorageAliasPdS, TensorStorageSeparateQV>>;
+        std::conditional_t<AliasPdS, TensorStorageAliasPdS,
+        std::conditional_t<DirectRowStats, TensorStorageDirect, TensorStorageSeparateQV>>>;
 
     // Host side kernel arguments
     struct Arguments {
@@ -946,7 +954,7 @@ struct CollectiveMainloopBwdSm80 {
 #endif
         Tensor sdSt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdSt{});
         auto smem_stats = [&](auto is_lse, auto layout) {
-            if constexpr (AliasPdS) { return nullptr; }
+            if constexpr (DirectRowStats) { return nullptr; }
             else {
                 auto* ptr = decltype(is_lse)::value ? shared_storage.tensors.mainloop.smem_lse.data()
                                                    : shared_storage.tensors.mainloop.smem_dpsum.data();
@@ -977,7 +985,7 @@ struct CollectiveMainloopBwdSm80 {
         Tensor gLSE = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
         Tensor gdPsum = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
         auto stats_mma = [&](auto const& global, auto const& staged) {
-            if constexpr (AliasPdS) {
+            if constexpr (DirectRowStats) {
                 return make_tensor(global.data(), make_layout(
                     make_shape(Int<kBlockM>{}, Int<kBlockN>{}, size<1>(global)),
                     make_stride(stride<0>(global), _0{}, stride<1>(global))));
@@ -1007,7 +1015,7 @@ struct CollectiveMainloopBwdSm80 {
         Tensor tdOgdO = gmem_thr_copy_dO.partition_S(gdO);
         Tensor tdOsdO = gmem_thr_copy_dO.partition_D(sdO);
         auto partition_stats = [&](auto const& stats) {
-            if constexpr (AliasPdS) { return nullptr; }
+            if constexpr (DirectRowStats) { return nullptr; }
             else { return gmem_thr_copy_lse.partition_D(stats); }
         };
         Tensor tLSEgLSE = gmem_thr_copy_lse.partition_S(gLSE);
@@ -1323,10 +1331,8 @@ struct CollectiveMainloopBwdSm80 {
                             rows_left - n * kAiuTileH);
                     }
                 };
-                if constexpr (AliasPdS) {
-                    if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
-                    else { copy_pieces(cute::false_type{}); }
-                } else { copy_pieces(cute::false_type{}); }
+                if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
+                else { copy_pieces(cute::false_type{}); }
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_V, tVgV, tVsV, t0KVcKV, tVpV);
@@ -1379,10 +1385,8 @@ struct CollectiveMainloopBwdSm80 {
                             rows_left - n * kAiuTileH);
                     }
                 };
-                if constexpr (AliasPdS) {
-                    if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
-                    else { copy_pieces(cute::false_type{}); }
-                } else { copy_pieces(cute::false_type{}); }
+                if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
+                else { copy_pieces(cute::false_type{}); }
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_K, tKgK, tKsK, t0KVcKV, tKpK);
@@ -1415,6 +1419,18 @@ struct CollectiveMainloopBwdSm80 {
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
         static constexpr bool EvenM = kBlockM % CUTE_STATIC_V(shape<0>(GmemLayoutAtom{})) == 0;
 
+#if defined(USE_PPU) && USE_AIU
+        // The descriptor is relative to the current sequence, including the partial last stripe.
+        auto load_d256 = [&](auto& smem, auto const& input, auto const& stride, auto desc, int mb, int stage) {
+            using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
+            int const stripe = warp_idx / Loader::Bands;
+            desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(stride));
+            auto* dst = cute::raw_pointer_cast(smem.data()) + stage * Loader::StageElements;
+            auto const* head = input.data().get() + seqlen_info.offset_q * get<0>(stride);
+            Loader::copy_stripe(dst, head, desc, stripe, warp_idx % Loader::Bands,
+                                mb * kBlockM + stripe * Loader::StripeRows);
+        };
+#endif
         auto load_Q_LSE = [&] (int const m_block, int const smem_pipe_write) {
             // if (cute::thread0()) { printf("Inside load_Q_LSE, m_block = %d, smem_pipe_write = %d\n", m_block, smem_pipe_write); }
             Tensor tQsQ_cur = tQsQ(_, _, _, smem_pipe_write);
@@ -1429,7 +1445,9 @@ struct CollectiveMainloopBwdSm80 {
             //     gmem_tiled_copy_QKV, tQgQ(_, _, _, m_block), tQsQ_cur, t0QcQ, tQpQ, seqlenq_row_limit);
             int const seqlenq_row_limit = seqlen_info.seqlen_q - m_block * kBlockM - get<0>(tQcQ(_0{}, _0{}, _0{}));
 #if defined(USE_PPU) && USE_AIU
-            if constexpr (Use_CVT_SWZL_LD) {
+            if constexpr (Use_CVT_SWZL_LD && kHeadDim == 256) {
+                load_d256(sQ_AIU_COPY_CVT, mQ, params.stride_Q, gmem_tiled_copy_Q.desc_, m_block, smem_pipe_write);
+            } else if constexpr (Use_CVT_SWZL_LD) {
                 // Direct 8x64 tile-granularity AIU copy for Q.
                 // Hierarchical tiling: 8x64 -> 16x64 (vertical x2) -> 16x128 (horizontal x2)
                 //                      -> blockM x128 (vertical) -> blockM x headdim (horizontal)
@@ -1509,7 +1527,7 @@ struct CollectiveMainloopBwdSm80 {
                 }
             }
 #endif
-            if constexpr (!AliasPdS) {
+            if constexpr (!DirectRowStats) {
                 Tensor tLSEgLSE_cur = tLSEgLSE(_, _, m_block);
                 Tensor tLSEsLSE_cur = tLSEsLSE(_, _, smem_pipe_write);
                 #pragma unroll
@@ -1532,7 +1550,9 @@ struct CollectiveMainloopBwdSm80 {
             //     gmem_tiled_copy_QKV, tdOgdO(_, _, _, m_block), tdOsdO_cur, t0QcQ, tQpQ, seqlenq_row_limit);
             int const seqlenq_row_limit = seqlen_info.seqlen_q - m_block * kBlockM - get<0>(tQcQ(_0{}, _0{}, _0{}));
 #if defined(USE_PPU) && USE_AIU
-            if constexpr (Use_CVT_SWZL_LD) {
+            if constexpr (Use_CVT_SWZL_LD && kHeadDim == 256) {
+                load_d256(sdO_AIU_COPY_CVT, mdO, params.stride_dO, gmem_tiled_copy_dO.desc_, m_block, smem_pipe_write);
+            } else if constexpr (Use_CVT_SWZL_LD) {
                 // Direct 8x64 tile-granularity AIU copy for dO.
                 // Hierarchical tiling: 8x64 -> 16x64 (vertical x2) -> 16x128 (horizontal x2)
                 //                      -> blockM x128 (vertical) -> blockM x headdim (horizontal)
@@ -1611,7 +1631,7 @@ struct CollectiveMainloopBwdSm80 {
                 }
             }
 #endif
-            if constexpr (!AliasPdS) {
+            if constexpr (!DirectRowStats) {
                 Tensor tLSEgdPsum_cur = tLSEgdPsum(_, _, m_block);
                 Tensor tLSEsdPsum_cur = tLSEsdPsum(_, _, smem_pipe_write);
                 #pragma unroll
@@ -1706,7 +1726,7 @@ struct CollectiveMainloopBwdSm80 {
                 cute::copy(tSsLSE(_, m_block), tLSErLSE);
                 if constexpr (!OverlapDSInDV) { cute::copy(tSsdPsum(_, m_block), tLSErdPsum); }
             }
-            flash::cp_async_wait<(kStages > 1 && !CombineQdOCopy && !AliasPdS) ? 1 : 0>();
+            flash::cp_async_wait<(kStages > 1 && !CombineQdOCopy && !DirectRowStats) ? 1 : 0>();
 #if defined(USE_PPU) && USE_AIU
             if constexpr (AliasPdS && Use_CVT_SWZL_LD) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
             else
@@ -1727,7 +1747,7 @@ struct CollectiveMainloopBwdSm80 {
                 tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr) /*hook*/);
             if constexpr (!OverlapExpInDP && !ShuffleLSE) {
-                cute::copy(tSsLSE(_, AliasPdS ? m_block : (kStages > 1 ? smem_pipe_read : 0)), tLSErLSE);
+                cute::copy(tSsLSE(_, DirectRowStats ? m_block : (kStages > 1 ? smem_pipe_read : 0)), tLSErLSE);
             } else if constexpr (ShuffleLSE) {
                 #pragma unroll
                 for (int i = 0; i < kStatsPerThread; ++i) {
@@ -1777,7 +1797,7 @@ struct CollectiveMainloopBwdSm80 {
                 cute::copy(tSsdPsum(_, m_block), tLSErdPsum);
             }
             int smem_pipe_read_do_cur = Q_dO_same_stages ? smem_pipe_read : smem_pipe_read_do;
-            if constexpr (!CombineQdOCopy && !AliasPdS) {
+            if constexpr (!CombineQdOCopy && !DirectRowStats) {
                 flash::cp_async_wait<(kStages_dO > 1) ? 1 : 0>();
                 __syncthreads();
             }
@@ -1829,7 +1849,7 @@ struct CollectiveMainloopBwdSm80 {
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
             /** D=rowsum(dO) step1: reduce row data inside a warp range*/
             if constexpr (!OverlapExpInDP && !ShuffledPsum) {
-                cute::copy(tSsdPsum(_, AliasPdS ? m_block : (kStages_dO > 1 ? smem_pipe_read_do_cur : 0)), tLSErdPsum);
+                cute::copy(tSsdPsum(_, DirectRowStats ? m_block : (kStages_dO > 1 ? smem_pipe_read_do_cur : 0)), tLSErdPsum);
             } else if constexpr (ShuffledPsum) {
                 #pragma unroll
                 for (int i = 0; i < kStatsPerThread; ++i) {
@@ -1941,13 +1961,22 @@ struct CollectiveMainloopBwdSm80 {
                 static_assert(CUTE_STATIC_V(size(tdQrdQ_atomic)) == CUTE_STATIC_V(size(tdQgdQaccum(_, _, 0))));
                 if constexpr (InterleaveDQAtomics) {
                     return tdQrdQ;  // the caller issues the atomics from the dK gemm
+                } else if constexpr (Use_CVT_SWZL_LD && kHeadDim == 256) {
+                    // Swap the partner warp bit with the fragment bit in the flat dQ accumulator.
+                    static_assert(NumMmaThreads == 512);
+                    auto fragment = tdQgdQaccum(_, _, m_block);
+                    auto* dst = &fragment(0) + ((thread_idx & 256) ? 4 * NumMmaThreads - 256 : 0);
+                    #pragma unroll
+                    for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
+                        atomicAdd(dst + (i & ~4) * NumMmaThreads + ((i & 4) << 6), tdQrdQ_atomic(i));
+                    }
                 } else if constexpr (Use_CVT_SWZL_LD && !AliasPdS) {
                     // SHUFFLING_GAIT causes bit3<->bit6 headdim swap in K's SMEM load.
                     // MMA acc[0..3] (first half after retile_S) belongs to one 48x8 tile,
                     // acc[4..7] (second half) belongs to the partner warp's 48x8 tile.
                     // Use two thread_slices to write each half to its correct destination.
                     // Partner warp: XOR with 4 (warp 0<->4, 1<->5, 2<->6, 3<->7)
-                    constexpr int partner_warp_mask = kHeadDim == 256 ? 256 : 128;
+                    constexpr int partner_warp_mask = 128;
                     int partner_tid = thread_idx ^ partner_warp_mask;  // same lane, partner warp = warp^4
 
                     auto r2s_thr_copy_partner = r2s_tiled_copy_dQaccum.get_thread_slice(partner_tid);

@@ -2483,59 +2483,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     }
 
     auto opts = q.options();
-    // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
-    // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
-    // When seqlen is not divisible by kBlockM/kBlockN, the last tile reads past
-    // the end of the tensor, causing IMA. Padding ensures OOB reads land in
-    // valid (allocated) memory.
-    // Only enable on sm89 with hdim128/256 and when the CVT tiles are actually used (see
-    // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
-    // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
-    if (enable_bwd_seqlen_padding && total_q > 0) {
-        if (is_varlen_q) {
-            int const total_q_padded = total_q + kBlockM;
-            at::Tensor q_padded = torch::zeros({total_q_padded, num_heads, head_size}, opts);
-            q_padded.narrow(0, 0, total_q).copy_(q);
-            q = q_padded;
-            at::Tensor dout_padded = torch::zeros({total_q_padded, num_heads, head_size_v}, opts);
-            dout_padded.narrow(0, 0, total_q).copy_(dout);
-            dout = dout_padded;
-            at::Tensor out_padded = torch::zeros({total_q_padded, num_heads, head_size_v}, opts);
-            out_padded.narrow(0, 0, total_q).copy_(out);
-            out = out_padded;
-        } else if (seqlen_q % kBlockM != 0) {
-            int const seqlen_q_padded = seqlen_q + kBlockM;
-            at::Tensor q_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size}, opts);
-            q_padded.narrow(1, 0, seqlen_q).copy_(q);
-            q = q_padded;
-            at::Tensor dout_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
-            dout_padded.narrow(1, 0, seqlen_q).copy_(dout);
-            dout = dout_padded;
-            at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
-            out_padded.narrow(1, 0, seqlen_q).copy_(out);
-            out = out_padded;
-        }
-    }
-    if (enable_bwd_seqlen_padding && total_k > 0) {
-        if (is_varlen_k) {
-            int const total_k_padded = total_k + kBlockN;
-            at::Tensor k_padded = torch::zeros({total_k_padded, num_heads_k, head_size}, opts);
-            k_padded.narrow(0, 0, total_k).copy_(k);
-            k = k_padded;
-            at::Tensor v_padded = torch::zeros({total_k_padded, num_heads_k, head_size_v}, opts);
-            v_padded.narrow(0, 0, total_k).copy_(v);
-            v = v_padded;
-        } else if (seqlen_k % kBlockN != 0) {
-            int const seqlen_k_padded = seqlen_k + kBlockN;
-            at::Tensor k_padded = torch::zeros({batch_size, seqlen_k_padded, num_heads_k, head_size}, opts);
-            k_padded.narrow(1, 0, seqlen_k).copy_(k);
-            k = k_padded;
-            at::Tensor v_padded = torch::zeros({batch_size, seqlen_k_padded, num_heads_k, head_size_v}, opts);
-            v_padded.narrow(1, 0, seqlen_k).copy_(v);
-            v = v_padded;
-        }
+    // HD256 tail tiles are predicated in the loader. Only stage views whose
+    // base pointer or row strides cannot support 16-byte vector loads.
+    if (arch == 89 && use_cvt_tiles && head_size_rounded == 256) {
+        auto align_input = [](at::Tensor& x) {
+            if (reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 || x.stride(-2) % 8
+                || x.stride(-3) % 8 || (x.dim() == 4 && x.stride(0) % 8)) {
+                x = x.clone(at::MemoryFormat::Contiguous);
+            }
+        };
+        align_input(q);
+        align_input(k);
+        align_input(v);
+        align_input(out);
+        align_input(dout);
     }
 #endif
     // The kernels only write the used prefixes.
@@ -2601,6 +2563,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     params.total_k = total_k;
     params.softmax_lse_log2_ptr = softmax_lse_log2.data_ptr();
     params.dv = head_size_v;
+#if defined(USE_PPU) && USE_AIU
+    params.d256_two_stage_q = std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024;
+#endif
     params.dv_rounded = head_size_v_rounded;
 
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));

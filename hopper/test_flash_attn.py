@@ -1197,6 +1197,44 @@ def test_flash_attn_hd64_strided_kv(sq, kv_heads, dtype):
         )
 
 
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256
+                    or not torch.cuda.get_device_name().startswith("ZW-"), reason="requires PPU SM89 HD256 backward")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_hd256_cvt_boundary(packed, deterministic):
+    if packed and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE":
+        pytest.skip("varlen is disabled")
+    torch.manual_seed(31)
+    # The physical row stride includes a NaN guard head and the last tile is partial.
+    lengths = (129, 257) if packed else (257,)
+    qkv = []
+    for h in (12, 2, 2):
+        x = torch.randn(sum(lengths) + 128, h + 1, 256, device="cuda", dtype=torch.bfloat16)
+        x[:, -1].fill_(float("nan"))
+        x[sum(lengths):].fill_(float("nan"))
+        qkv.append(x[:sum(lengths), :h].requires_grad_())
+    dout = torch.randn(qkv[0].numel() + 1, device="cuda", dtype=torch.bfloat16)[1:].view_as(qkv[0])
+
+    def step():
+        if packed:
+            cu = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
+            out = flash_attn_varlen_func(*qkv, cu, cu, max(lengths), max(lengths), causal=True, deterministic=deterministic)
+        else:
+            out = flash_attn_func(*(x[None] for x in qkv), causal=True, deterministic=deterministic)[0]
+        return torch.autograd.grad(out, qkv, dout)
+
+    inputs = [x.detach().float().requires_grad_() for x in qkv]
+    ref = torch.cat([attention_ref(*(x[None] for x in seq), causal=True)[0][0]
+                     for seq in zip(*(x.split(lengths) for x in inputs))])
+    grads = step()
+    for x, y in zip(grads, torch.autograd.grad(ref, inputs, dout.float())):
+        assert (x.float() - y).norm() <= 0.01 * y.norm()
+    if deterministic:
+        for x, y in zip(grads, step()):
+            assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
+
+
+
 @pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
