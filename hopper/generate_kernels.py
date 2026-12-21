@@ -105,16 +105,16 @@ KERNEL_IMPL_TEMPLATE_BWD_SM8x = """#include "flash_bwd_launch_template.h"
 #ifndef FLASHATTENTION_DISABLE_SM8x
 #ifndef FLASHATTENTION_DISABLE_HDIM{HEAD_DIM}
 template<>
-void run_mha_bwd_<80, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, cudaStream_t stream) {{
+void run_mha_bwd_<80, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, hggcStream_t stream) {{
     run_mha_bwd_hdim{HEAD_DIM}<80, {DTYPE}, {SOFTCAP}>(params, stream);
 }}
 template<>
-void run_mha_bwd_<89, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, cudaStream_t stream) {{
+void run_mha_bwd_<89, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, hggcStream_t stream) {{
     run_mha_bwd_hdim{HEAD_DIM}<89, {DTYPE}, {SOFTCAP}>(params, stream);
 }}
 #ifndef FLASHATTENTION_DISABLE_SM86
 template<>
-void run_mha_bwd_<86, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, cudaStream_t stream) {{
+void run_mha_bwd_<86, {DTYPE}, {HEAD_DIM}, {SOFTCAP}>(Flash_bwd_params &params, hggcStream_t stream) {{
     run_mha_bwd_hdim{HEAD_DIM}<86, {DTYPE}, {SOFTCAP}>(params, stream);
 }}
 #endif
@@ -172,10 +172,16 @@ class Kernel:
                     SOFTCAP=str(self.softcap).lower()
                 )
             else:
-                return KERNEL_IMPL_TEMPLATE_BWD_SM8x.format(
+                kernel = KERNEL_IMPL_TEMPLATE_BWD_SM8x.format(
                     DTYPE=DTYPE_MAP[self.dtype], HEAD_DIM=self.head_dim,
                     SOFTCAP=str(self.softcap).lower()
                 )
+                if self.head_dim != 256:
+                    return kernel
+                defines = "#define FLASHATTENTION_BWD_HDIM256\n"
+                if self.dtype == "bf16" and not self.softcap:
+                    defines += "#define FLASHATTENTION_D256_BWD_IMPL\n"
+                return defines + kernel
 
     @property
     def filename(self) -> str:
@@ -240,6 +246,8 @@ def write_kernel(kernel: Kernel, autogen_dir: Path) -> None:
 // Splitting the different template instantiations to different files to speed up compilation.
 // This file is auto-generated. See "generate_kernels.py"\n
 """
+    if isinstance(kernel, Kernel) and kernel.sm == 80 and kernel.direction == "bwd" and kernel.head_dim == 256:
+        prelude = "// Copyright (c) 2022-2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.\n" + prelude
     (autogen_dir / kernel.filename).write_text(prelude + kernel.template)
 
 

@@ -1,6 +1,5 @@
 #pragma once
 #include "tile_scheduler.hpp"
-#include "flash.h"
 
 namespace flash {
 // Interleave independent (batch, KV-head) groups. Both ordered dependencies
@@ -58,24 +57,6 @@ public:
     CUTLASS_DEVICE void prefetch_next_work(Params const&, WorkTileInfo&) const {}
     template<bool IsProducerWarp=false>
     CUTLASS_DEVICE WorkTileInfo get_next_work(Params const&, WorkTileInfo const&) const { return {0,0,-1}; }
-};
-
-// The dense causal split has two independent dQ chains. Interleave their
-// starts within each (batch, KV head) wave, keeping n ordered in each chain.
-template<int kBlock>
-struct CausalSplitScheduler : SingleTileBwdGroupScheduler<false, kBlock> {
-    using Base = SingleTileBwdGroupScheduler<false, kBlock>;
-    using Base::Base;
-    using Params = typename Base::Params;
-    using WorkTileInfo = typename Base::WorkTileInfo;
-    template<bool Producer>
-    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
-        auto work = Base::template get_initial_work<Producer>(p);
-        int const cut = d256_causal_cut(p.num_blocks);
-        int& n = work.block_idx;
-        if (n < 2 * cut) { n = n / 2 + (n % 2) * cut; }
-        return work;
-    }
 };
 
 // Each sequence owns [floor(prefix / kBlock) + batch, next_start).
