@@ -550,9 +550,7 @@ void prepare_decode_dynamic_split(Flash_fwd_params const& p, hggcStream_t stream
 }
 #endif
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
-    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#ifdef FLASHATTENTION_HAS_D256_FWD
 #define FLASHATTENTION_D256_FWD_IMPL
 #include "flash_fwd_launch_template.h"
 #undef FLASHATTENTION_D256_FWD_IMPL

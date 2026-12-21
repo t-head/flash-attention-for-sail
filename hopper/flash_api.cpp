@@ -139,7 +139,7 @@ int adjust_num_splits(int num_splits_in, Flash_fwd_params const& params) {
 namespace hllm_fa3 {
 #endif // FA3_HLLM_BUILD
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
+#ifdef FLASHATTENTION_HAS_D256_FWD
 // AIU stores a signed 32-bit row stride and converts it to bytes before widening.
 // Both the team and regular kernels use this descriptor. Only copy unsafe views.
 static void normalize_d256_input(at::Tensor& t) {
@@ -1428,7 +1428,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         softmax_lse.fill_(-std::numeric_limits<float>::infinity());
     }
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
+#ifdef FLASHATTENTION_HAS_D256_FWD
     if (head_size == 256 && head_size_v == 256 && q.scalar_type() == at::kBFloat16
             && is_sm89 && !paged_KV && !k_new_ && !v_new_) {
         normalize_d256_input(q);
@@ -1900,9 +1900,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #else
     TORCH_CHECK(!prepare_only && !scheduler_workspace_.has_value(), "PPU scheduler options require PPU");
 #endif
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
-    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#ifdef FLASHATTENTION_HAS_D256_FWD
     defer_d256_batch_scheduler_zero = flash::is_d256_training_fwd_shape(params)
         && params.b > 1 && is_varlen_q == is_varlen_k
         && params.is_causal && params.num_splits == 1 && !use_dynamic_split && !params.is_qsa;
@@ -2164,9 +2162,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
         launched = launched || (num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream));
 #endif
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
-    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#ifdef FLASHATTENTION_HAS_D256_FWD
         // The four-team single-tile grid cannot honor a reduced CU budget.
         // Its unpacked layout takes precedence over automatic PackGQA selection.
         if (!launched && flash::is_d256_training_fwd_shape(params)

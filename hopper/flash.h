@@ -199,9 +199,10 @@ struct Flash_fwd_params : public Qkv_params {
 #endif
 };
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+#if defined(FLASHATTENTION_PPU_SM89) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#define FLASHATTENTION_HAS_D256_FWD
 namespace flash {
 
 inline bool is_d256_training_fwd_shape(Flash_fwd_params const& params) {

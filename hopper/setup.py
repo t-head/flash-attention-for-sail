@@ -71,11 +71,6 @@ ENABLE_QSA_FP8 = (
              or DISABLE_PAGEDKV or DISABLE_PACKGQA)
 )
 
-ENABLE_D256_TRAINING_FWD = (
-    os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "TRUE") == "TRUE"
-    and USE_PPU and not (DISABLE_SM8x or DISABLE_SM89 or DISABLE_HDIM256 or DISABLE_VARLEN)
-)
-
 
 # ============================================================================
 # Source file generation
@@ -153,11 +148,11 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_HDIM192"] if DISABLE_HDIM192 else [])
         + (["-DFLASHATTENTION_DISABLE_HDIM256"] if DISABLE_HDIM256 else [])
         + (["-DFLASHATTENTION_DISABLE_SM8x"] if DISABLE_SM8x else [])
+        + (["-DFLASHATTENTION_PPU_SM89"] if USE_PPU and not DISABLE_SM89 else [])
         + ["-DFLASHATTENTION_DISABLE_SM86"]
         + (["-DFLASHATTENTION_DISABLE_SM90"] if DISABLE_SM90 else [])
         + (["-DFLASHATTENTION_ENABLE_VCOLMAJOR"] if ENABLE_VCOLMAJOR else [])
         + ["-DUSE_PPU", "-DUSE_AIU=1"]
-        + (["-DFLASHATTENTION_ENABLE_D256_TRAINING_FWD"] if ENABLE_D256_TRAINING_FWD else [])
         + (["-DFA3_HOLMES_BUILD"] if FA3_HOLMES_WHEEL else [])
         + (["-DFA3_HLLM_BUILD"] if FA3_HLLM_BUILD else [])
         + (["-DFA3_HLLM_USE_ADDR"] if FA3_HLLM_USE_ADDR else [])

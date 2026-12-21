@@ -1348,7 +1348,6 @@ def test_flash_attn_bwd_seqused(packed, causal):
                 assert grad[batch, ls[batch]:].count_nonzero() == 0
 
 
-ENABLE_D256_TRAINING_FWD = os.getenv("FLASH_ATTENTION_ENABLE_D256_TRAINING_FWD", "TRUE") == "TRUE"
 requires_sm89_d256_forward = pytest.mark.skipif(
     not is_sm89_ppu
     or os.getenv("FLASH_ATTENTION_DISABLE_SM8x") == "TRUE" or os.getenv("FLASH_ATTENTION_DISABLE_SM89") == "TRUE"
@@ -1358,8 +1357,6 @@ requires_sm89_d256_forward = pytest.mark.skipif(
 
 
 def _d256_forward_with_dispatch_check(run, expected_team):
-    if not ENABLE_D256_TRAINING_FWD:
-        return run()
     with torch.profiler.profile() as profiler:
         result = run()
         torch.accelerator.synchronize()
@@ -1547,7 +1544,6 @@ def test_d256_causal_training_forward_dense_gqa(heads, kv_heads, causal, length,
 
 
 @requires_sm89_d256_forward
-@pytest.mark.skipif(not ENABLE_D256_TRAINING_FWD, reason="requires optimized D256 forward")
 def test_d256_training_fwd_large_stride():
     # A truncated descriptor sees the zero padding instead of row 1.
     opts = {"device": torch.accelerator.current_accelerator(), "dtype": torch.bfloat16}
