@@ -942,4 +942,80 @@ public:
 
 ///////////////////////////////////////////////////////////////////////////////
 
+#if defined(USE_PPU) && USE_AIU
+// Arrange independent query heads before K tiles to spread ordered dQ work.
+template<bool Varlen, int kBlock>
+class HeadFirstBwdTileScheduler : public SingleTileScheduler<Varlen, false, false, kBlock> {
+    using Base = SingleTileScheduler<Varlen, false, false, kBlock>;
+    static constexpr int MaxGridY = 65535;
+    static constexpr int HeadsPerGroup = 8;
+    static constexpr int KeysPerGroup = 4;
+    static constexpr int HeadGroups = 4;
+
+public:
+    static constexpr int GroupedHeadCount = HeadsPerGroup * HeadGroups;
+    static constexpr int MaxGroupedKeyTiles = (MaxGridY / HeadGroups) * KeysPerGroup;
+
+    struct Params : Base::Params {
+        int stripe_tiles = 0;
+        bool group_k_tiles = false;
+    };
+    using WorkTileInfo = typename Base::WorkTileInfo;
+    using Base::Base;
+
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        return {Base::to_underlying_arguments(args)};
+    }
+
+    static dim3 get_grid_shape(Params const& params, int num_sm) {
+        if constexpr (!Varlen) {
+            if (params.stripe_tiles > 1) {
+                int const stripes = cute::ceil_div(params.num_blocks, params.stripe_tiles);
+                return {uint32_t(params.num_head * stripes), uint32_t(params.stripe_tiles), uint32_t(params.num_batch)};
+            }
+            if (params.group_k_tiles) {
+                int const key_groups = cute::ceil_div(params.num_blocks, KeysPerGroup);
+                return {HeadsPerGroup * KeysPerGroup,
+                        uint32_t(key_groups * HeadGroups), uint32_t(params.num_batch)};
+            }
+        }
+        if (params.num_blocks > MaxGridY) { return Base::get_grid_shape(params, num_sm); }
+        return {uint32_t(params.num_head), uint32_t(params.num_blocks), uint32_t(params.num_batch)};
+    }
+
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& params) const {
+        if constexpr (!Varlen) {
+            if (params.stripe_tiles > 1) {
+                // Visit independent stripes of one head before moving to the
+                // next head in the KV group. Keep K order within each stripe.
+                int const linear = int(blockIdx.x);
+                int const stripes = gridDim.x / params.num_head;
+                int const tile = linear % stripes * params.stripe_tiles + int(blockIdx.y);
+                int const batch = tile < params.num_blocks ? int(blockIdx.z) : -1;
+                return {tile, linear / stripes, batch, 0};
+            }
+            if (params.group_k_tiles) {
+                // Reuse Q and dO in adjacent K tiles. For a given head, each
+                // earlier K tile still precedes its successors in the grid.
+                int const tile = (int(blockIdx.y) / HeadGroups) * KeysPerGroup + int(blockIdx.x) / HeadsPerGroup;
+                int const head = (int(blockIdx.y) % HeadGroups) * HeadsPerGroup + int(blockIdx.x) % HeadsPerGroup;
+                return {tile, head, tile < params.num_blocks ? int(blockIdx.z) : -1, 0};
+            }
+        }
+        if (params.num_blocks > MaxGridY) { return Base::template get_initial_work<IsProducerWarp>(params); }
+        WorkTileInfo work{int(blockIdx.y), int(blockIdx.x), int(blockIdx.z), 0};
+        if constexpr (Varlen) {
+            int const seq = work.bidb;
+            int const seqlen = params.seqused ? __ld_smem(params.seqused + seq)
+                : (params.cu_seqlens ? __ld_smem(params.cu_seqlens + seq + 1)
+                                     - __ld_smem(params.cu_seqlens + seq) : params.seqlen);
+            if (work.block_idx * kBlock >= seqlen) { work.bidb = -1; }
+        }
+        return work;
+    }
+};
+
+#endif
+
 } // flash

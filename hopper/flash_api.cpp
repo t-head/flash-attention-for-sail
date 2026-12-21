@@ -16,6 +16,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 #include <cutlass/numeric_types.h>
 #include "flash.h"
 #ifdef USE_PPU
@@ -2240,16 +2241,24 @@ void run_mha_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 // h: num_heads
 // h_k: num_heads_k
 // d: head_size
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
+using MhaBwdResult = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+
+// Only the public operator can return a gradient allocated by the callee.
+template <bool Autograd>
+using BwdGrad = std::conditional_t<Autograd, at::Tensor, std::optional<at::Tensor>>;
+
+template <bool Autograd>
+std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     at::Tensor dout,  // (b, s_q, h, dv) or (total_q, h, dv) if there is cu_seqlens_q
     at::Tensor q,     // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
     at::Tensor k,     // (b, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k
     at::Tensor v,     // (b, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k
     at::Tensor out,   // (b, s_q, h, dv) or (total_q, h, dv) if there is cu_seqlens_q
     at::Tensor softmax_lse,    // (b, h, s_q) or (h, total_q) if there is cu_seqlens_q
-    std::optional<at::Tensor> dq_,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
-    std::optional<at::Tensor> dk_,   // (b, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k
-    std::optional<at::Tensor> dv_,   // (b, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k
+    BwdGrad<Autograd> dq_,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
+    BwdGrad<Autograd> dk_,   // (b, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k
+    BwdGrad<Autograd> dv_,   // (b, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k
     std::optional<at::Tensor> cu_seqlens_q_,   // b+1
     std::optional<at::Tensor> cu_seqlens_k_,   // b+1
     std::optional<at::Tensor> seqused_q_, // b. If given, only this many elements of each batch element's queries and outputs are used.
@@ -2441,9 +2450,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         CHECK_SHAPE(seqused_k, batch_size);
     }
 
-    at::Tensor dq, dk, dv;
-    if (dq_.has_value()) {
-        dq = dq_.value();
+    auto gradient = [](BwdGrad<Autograd> const& buffer) {
+        if constexpr (Autograd) {
+            TORCH_CHECK(buffer.defined(), "_bwd_autograd requires dq, dk and dv");
+            return buffer;
+        } else {
+            return buffer.value_or(at::Tensor{});
+        }
+    };
+    at::Tensor dq = gradient(dq_), dk = gradient(dk_), dv = gradient(dv_);
+    if (dq.defined()) {
         TORCH_CHECK(dq.dtype() == q_type, "dq must have the same dtype as q");
         CHECK_DEVICE(dq);
         TORCH_CHECK(dq.stride(-1) == 1, "dq must have contiguous last dimension");
@@ -2455,8 +2471,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     } else {
         dq = torch::empty_like(q);
     }
-    if (dk_.has_value()) {
-        dk = dk_.value();
+    if (dk.defined()) {
         TORCH_CHECK(dk.dtype() == q_type, "dk must have the same dtype as q");
         CHECK_DEVICE(dk);
         TORCH_CHECK(dk.stride(-1) == 1, "dk must have contiguous last dimension");
@@ -2468,8 +2483,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     } else {
         dk = torch::empty_like(k);
     }
-    if (dv_.has_value()) {
-        dv = dv_.value();
+    if (dv.defined()) {
         TORCH_CHECK(dv.dtype() == q_type, "dv must have the same dtype as q");
         CHECK_DEVICE(dv);
         TORCH_CHECK(dv.stride(-1) == 1, "dv must have contiguous last dimension");
@@ -2516,6 +2530,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
             at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
             out_padded.narrow(1, 0, seqlen_q).copy_(out);
             out = out_padded;
+        } else if (head_size == 256 && q_type == torch::kBFloat16 && deterministic
+                   && !is_causal && (window_size_left >= 0 || window_size_right >= 0)
+                   && (reinterpret_cast<uintptr_t>(dout.data_ptr()) % 16 != 0
+                       || dout.stride(-2) % 8 || dout.stride(-3) % 8 || (batch_size > 1 && dout.stride(0) % 8))) {
+            // Full tiles read dO in 16-byte vectors. A contiguous view can
+            // still have an unaligned storage offset.
+            dout = dout.clone(at::MemoryFormat::Contiguous);
         }
     }
     if (enable_bwd_seqlen_padding && total_k > 0) {
@@ -2556,12 +2577,59 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_lse_log2 = torch::empty({num_heads, total_q_padded_rounded}, opts.dtype(at::kFloat));
     }
     at::Tensor dq_accum, dk_accum, dv_accum;
-    if (!is_varlen) {
+    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
+    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
+#if defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    // The fused epilogue retains only intermediate KV sums. Public bwd
+    // exposes the completed FP32 accumulators, so it needs the normal epilogue.
+    bool const fused_local_kv = Autograd && kBlockM == 64 && kBlockN == 128
+        && arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+        && deterministic && softcap == 0.0 && batch_size == 1
+        && (num_heads == 2 * num_heads_k || num_heads == 4 * num_heads_k)
+        && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
+        && !is_causal && (window_size_left >= 0 || window_size_right >= 0);
+    bool const short_local_replay = fused_local_kv && sm_margin == 0
+        && num_heads == 2 && seqlen_k >= 1024 && n_blocks <= 16
+        && window_size_left >= 0 && window_size_left <= 1024 && window_size_right == 0
+        && n_blocks <= (window_size_left + kBlockM - 1) / kBlockM;
+    bool const raw_local_dq = !short_local_replay && Autograd && arch == 89 && q_type == torch::kBFloat16 && !is_varlen
+        && deterministic && softcap == 0.0 && sm_margin == 0 && !is_causal
+        && batch_size == 1 && num_heads <= 2
+        && (num_heads == num_heads_k || (fused_local_kv && seqlen_k <= 2048))
+        && kBlockM == 64 && kBlockN == 128 && head_size == 256 && head_size_v == 256
+        && seqlen_q == seqlen_k && seqlen_k >= 1024 && seqlen_k <= 8192
+        && window_size_left >= 0 && window_size_right >= 0
+        && int64_t(window_size_left) + window_size_right <= 512;
+#else
+    constexpr bool fused_local_kv = false;
+    constexpr bool raw_local_dq = false;
+    constexpr bool short_local_replay = false;
+#endif
+    at::Tensor joined_kv_workspace;
+    uint8_t* joined_kv = nullptr;
+    int64_t const kv_plane_bytes = int64_t(seqlen_k_rounded) * head_size_rounded * num_heads_k * sizeof(float);
+    int64_t const kv_flag_bytes = int64_t(n_blocks) * num_heads_k * sizeof(int);
+    int raw_dq_slots = 0;
+    int const left_tiles = raw_local_dq ? (window_size_left + kBlockM - 1) / kBlockM : 0;
+    int const right_tiles = raw_local_dq ? (window_size_right + kBlockM - 1) / kBlockM : 0;
+    if (raw_local_dq) {
+        raw_dq_slots = D256LocalDqWorkspace::raw_tail_slots_before(n_blocks, m_blocks, left_tiles, right_tiles);
+        dq_accum = torch::empty({int64_t(m_blocks + raw_dq_slots) * num_heads * kBlockM * head_size}, opts.dtype(at::kFloat));
+    } else if (!is_varlen) {
         dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     } else {
         dq_accum = torch::empty({num_heads, total_q_padded_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     }
-    if (num_heads_k != num_heads) {  // MQA / GQA
+    if (fused_local_kv) {
+        // A single wave of short two-head groups needs only two FP32 additions
+        // per element. Otherwise, the first head initializes both tiles.
+        joined_kv_workspace = raw_local_dq
+            ? torch::zeros({2 * kv_plane_bytes}, opts.dtype(at::kByte))
+            : torch::empty({2 * kv_plane_bytes + kv_flag_bytes}, opts.dtype(at::kByte));
+        joined_kv = joined_kv_workspace.data_ptr<uint8_t>();
+    } else if (num_heads_k != num_heads) {  // MQA / GQA
         if (!is_varlen) {
             dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
@@ -2585,8 +2653,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                      seqused_q_.has_value() ? seqused_q_.value().data_ptr() : nullptr,
                      seqused_k_.has_value() ? seqused_k_.value().data_ptr() : nullptr,
                      dq_accum.data_ptr(),
-                     num_heads_k != num_heads ? dk_accum.data_ptr() : nullptr,
-                     num_heads_k != num_heads ? dv_accum.data_ptr() : nullptr,
+                     joined_kv ? joined_kv : (dk_accum.defined() ? dk_accum.data_ptr() : nullptr),
+                     joined_kv ? joined_kv + kv_plane_bytes : (dv_accum.defined() ? dv_accum.data_ptr() : nullptr),
                      softmax_lse.data_ptr(),
                      softmax_d.data_ptr(),
                      /*p_dropout=*/0.f,
@@ -2606,16 +2674,65 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     // params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
     // Will be zero'ed out in the backward preprocess kernel
-    int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
-    int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
     bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
         && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
     at::Tensor dq_semaphore = use_cursor
         ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
         : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
+#if defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    at::Tensor local_dq_partials;
+    if (raw_local_dq) {
+        auto* const tails = dq_accum.data_ptr<float>() + int64_t(m_blocks) * num_heads * kBlockM * head_size;
+        params.local_dq = {tails, D256LocalDqWorkspace::RawContributions, right_tiles, left_tiles, raw_dq_slots};
+    } else if (Autograd && arch == 89 && q_type == torch::kBFloat16 && head_size == 256 && head_size_v == 256
+        && params.is_local && kBlockM == 64 && kBlockN == 128 && deterministic && softcap == 0.0 && sm_margin == 0
+        && !is_varlen && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && batch_size == 1 && num_heads <= 8 && seqlen_q == seqlen_k
+        && seqlen_k >= 1024
+        && window_size_left >= 0 && window_size_left <= 1024
+        && window_size_right >= 0 && window_size_right <= 1024) {
+        int const before = (window_size_right + kBlockM - 1) / kBlockM;
+        int const crossing = before + (window_size_left + kBlockM - 1) / kBlockM;
+        // A short two-head group fits on a single wave with one CTA per K tile.
+        if (short_local_replay) {
+            int const slots = D256LocalDqWorkspace::short_slots_before(n_blocks, m_blocks, crossing);
+            local_dq_partials = torch::empty({int64_t(slots) * num_heads * kBlockM * head_size}, opts.dtype(at::kFloat));
+            params.local_dq = {local_dq_partials.data_ptr<float>(), 0, before, crossing, slots};
+        }
+        // Wider overlaps are worth replaying only for smaller head groups.
+        else if (seqlen_k >= 2048 && crossing > 0 && crossing <= 16 && n_blocks > crossing
+            && (num_heads <= 4 || crossing <= 8)) {
+            // For each pair of Q tiles crossing a boundary, the right stripe
+            // contributes one more K tile than for the preceding pair.
+            int const slots = ((crossing + 1) / 2) * (crossing / 2 + 1);
+            constexpr int64_t max_partial_elements = (64 * 1024 * 1024) / sizeof(float);
+            for (int shift = 2; shift <= 8; ++shift) {
+                int const stripe_tiles = 1 << shift;
+                // A Q tile can overlap at most one boundary.
+                if (crossing > 2 * stripe_tiles) { continue; }
+                int const boundaries = (n_blocks - 1) / stripe_tiles;
+                if (boundaries == 0) { break; }
+                int64_t const elements = int64_t(boundaries) * slots * num_heads * kBlockM * head_size;
+                if (elements > max_partial_elements) { continue; }
+                // With long narrow windows, sixteen independent stripes already
+                // cover the ordered writes. Favor fewer boundary fragments.
+                if (crossing <= 8 && n_blocks >= 128 && shift < 8
+                    && int64_t(n_blocks) * num_heads >= 32 * stripe_tiles) { continue; }
+                local_dq_partials = torch::empty({elements}, opts.dtype(at::kFloat));
+                params.local_dq = {local_dq_partials.data_ptr<float>(), shift, before, crossing, slots};
+                break;
+            }
+        }
+    }
+#endif
     at::Tensor dk_semaphore, dv_semaphore;
-    if (num_heads_k != num_heads && params.deterministic) {
+    params.d256_fused_local_kv = fused_local_kv;
+    if (joined_kv) {
+        if (!raw_local_dq) { params.dk_semaphore = reinterpret_cast<int*>(joined_kv + 2 * kv_plane_bytes); }
+    } else if (num_heads_k != num_heads && params.deterministic) {
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,
         // so these must start at zero. They also have to outlive this block because the kernel is
         // launched further below.
@@ -2645,7 +2762,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_d.zero_();
     }
 
-    return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
+    if constexpr (Autograd) {
+        return softmax_d;
+    } else {
+        return { dq, dk, dv, softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum };
+    }
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
@@ -3131,6 +3252,16 @@ TORCH_LIBRARY(flash_attn_3, m) {
         "float softcap = 0.0,"
         "bool deterministic = False,"
         "int sm_margin = 0) -> (Tensor(dq!), Tensor(dk!), Tensor(dv!), Tensor, Tensor, Tensor, Tensor, Tensor)");
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    // The autograd wrapper supplies gradient buffers and consumes only softmax_d.
+    m.def("_bwd_autograd("
+        "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
+        "Tensor(dq!) dq, Tensor(dk!) dk, Tensor(dv!) dv,"
+        "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? seqused_q, Tensor? seqused_k,"
+        "int? max_seqlen_q, int? max_seqlen_k, float? softmax_scale, bool is_causal,"
+        "int window_size_left, int window_size_right, float softcap, bool deterministic,"
+        "int sm_margin) -> Tensor");
+#endif
     m.def("qsa_bwd("
         "Tensor dout, Tensor q, Tensor k, Tensor v, Tensor out, Tensor softmax_lse,"
         "Tensor indices, Tensor cu_seqlens_q, int max_seqlen_q,"
@@ -3170,7 +3301,10 @@ TORCH_LIBRARY(flash_attn_3, m) {
 
 TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
     m.impl("fwd", &mha_fwd);
-    m.impl("bwd", &mha_bwd);
+    m.impl("bwd", &mha_bwd<false>);
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    m.impl("_bwd_autograd", &mha_bwd<true>);
+#endif
     m.impl("qsa_bwd", &mha_qsa_bwd);
     m.impl("fwd_combine", &mha_combine);
     m.impl("get_scheduler_metadata", &mha_fwd_get_scheduler_metadata);
