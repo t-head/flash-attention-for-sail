@@ -8,6 +8,35 @@
 namespace flash {
 
 struct QsaUnionWorkspaceLayout {
+    static constexpr int max_mask_rows = 8192;
+    static constexpr int csa_prefix = 2048;
+    __host__ __device__ static constexpr int default_mask_rows(int group) {
+        return group == 16 ? 3584 : group == 12 ? 5120 : group == 8 ? 7168 : max_mask_rows;
+    }
+    static bool can_extend_blocks(Flash_fwd_params const& p) {
+        // Only consider ratios whose default mask or split policy limits
+        // coverage. Sample after the dense prefix in the second half of Q.
+        int const group = p.h / p.h_k;
+        return default_mask_rows(group) < max_mask_rows && p.seqlen_q == 1 &&
+               p.total_q >= 2 * csa_prefix && p.total_q <= max_mask_rows &&
+               int64_t(p.num_pages) * p.page_size == p.total_q &&
+               (group != 8 || p.total_q > 5120);
+    }
+    static int mask_words(Flash_fwd_params const& p) {
+        // Keep room for the default route on graph replays. Two adjacent
+        // 16-bit mask words are written together, so align every row.
+        int const base = default_mask_rows(p.h / p.h_k) / 64;
+        return can_extend_blocks(p) ? std::max(base, ((p.total_q + 127) / 128) * 2) : base;
+    }
+    static int64_t mask_storage_end(Flash_fwd_params const& p, int requests, int64_t keys_offset) {
+        // Offsets are in int32s. Keep the original reservation unless aligning
+        // the bitmap's absolute address to 8 bytes needs an extra int32.
+        int const segments = std::max(requests, std::min(p.total_q, 256));
+        int64_t const metadata = int64_t(p.total_q) + 5LL * segments + 3;
+        int64_t const reserved = keys_offset + (metadata + 1) / 2 * 2;
+        int64_t const aligned = (keys_offset + metadata + 1) / 2 * 2;
+        return std::max(reserved, aligned) + (int64_t(p.total_q) * mask_words(p) + 1) / 2;
+    }
     static constexpr int chunk_queries = 256;
     static constexpr int set_splits = 4;
     int kv_width, hash_size, num_chunks, max_set_chunks, max_kv_slots, max_priv_rows, private_width;
@@ -53,8 +82,7 @@ struct QsaUnionWorkspaceLayout {
         , chunk_keys_offset(set_bits_offset + int64_t(max_set_chunks) * set_splits * (kv_width / 32 + 2))
         , chunk_indices_offset(chunk_keys_offset + int64_t(max_set_chunks) * hash_size)
         , private_table_offset(std::max<int64_t>(chunk_indices_offset + int64_t(max_set_chunks) * hash_size,
-              chunk_keys_offset + ((int64_t(p.total_q) + 5LL * std::max(requests, std::min(p.total_q, 256)) + 4) / 2 * 2)
-              + (int64_t(p.total_q) * ((p.h / p.h_k == 16 ? 3584 : p.h / p.h_k == 12 ? 5120 : p.h / p.h_k == 8 ? 7168 : 8192) / 64) + 1) / 2))
+              mask_storage_end(p, requests, chunk_keys_offset)))
         , kv_offset(((private_table_offset + int64_t(max_priv_rows) * private_width) * 4 + 15) / 16 * 16)
         , kv_bytes(int64_t(max_kv_slots) * kv_width * p.h_k * 256 * 2)
         , private_offset(kv_offset + 2 * kv_bytes)

@@ -20,13 +20,11 @@
 #include <cutlass/numeric_types.h>
 #include "flash.h"
 #ifdef USE_PPU
-#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include "qsa/dispatch.h"
 #include "qsa/union_launch.h"
 #include "flash_fwd_dispatch.h"
 #include "decode_scratch.h"
-#include "qsa/physical_backward.h"
-#include "qsa/physical_forward.h"
+#include "qsa/grouped_backward.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
@@ -2122,64 +2120,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
-        bool forward_done = false;
+        bool launched_union = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
-        bool const use_union = can_union && run_qsa_union_supported(params);
-#endif
-#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FA3_HLLM_BUILD)
-#if !defined(FLASHATTENTION_DISABLE_LOCAL) && !defined(FLASHATTENTION_DISABLE_VARLEN)
-        // Re-enter the ordinary local forward without a page table. Autograd
-        // keeps the original sparse inputs for the QSA backward.
-        if (params.is_qsa && qsa_union_window && params.arch == 89 && params.is_bf16 &&
-            params.d == 256 && params.dv == 256 && params.h == 12 && params.h_k == 1 &&
-            params.b == 1 && params.seqlen_q == params.total_q && params.seqlen_k == 2048 &&
-            params.total_q >= 8192 && params.total_q <= 65536 && page_size == 64 &&
-            int64_t(num_pages) * page_size == params.total_q && params.num_splits == 1 &&
-            params.pack_gqa && !qsa_allow_aiu && !qsa_query_loc_ && !seqused_q_ && seqused_k_ &&
-            !prepare_only && !decode && !scheduler_workspace_ && !scheduler_metadata_ && !out_ &&
-            !q_v_ && !s_aux_ && !rotary_cos_ && !rotary_sin_ && !k_new_ && !v_new_ &&
-            !kv_batch_idx_ && !leftpad_k_ && !q_descale_ && !k_descale_ && !v_descale_ &&
-            sm_margin == 0 && softmax_scale == 0.0625f && aligned && q.is_contiguous() &&
-            k.is_contiguous() && v.is_contiguous() && page_table.is_contiguous() &&
-            k.device() == q.device() && v.device() == q.device() && page_table.device() == q.device() &&
-            cu_seqlens_q.device() == q.device() && seqused_k_->device() == q.device() &&
-            c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None) {
-            auto mismatch = at::zeros({}, q.options().dtype(at::kInt));
-            qsa::check_causal_band(params, mismatch.data_ptr<int>(), stream);
-            if (!mismatch.item<int>()) {
-                return mha_fwd(q, k.view({total_q, 1, 256}), v.view({total_q, 1, 256}),
-                               {}, {}, {}, out, cu_seqlens_q_, cu_seqlens_q_, {}, {}, {},
-                               total_q, total_q, {}, {}, {}, {}, {}, {}, {}, {}, {},
-                               softmax_scale_, true, params.seqlen_k - 1, 0, 0, 0., true, {}, 1, true, 0);
-            }
-        }
-#endif
-        // Union wins for one KV head. For multiple KV heads the training
-        // layout can amortize the band mask across all of the heads.
-        bool const training_gqa8 = params.is_qsa && qsa::training_gqa8(
-            total_q, int64_t(num_pages) * page_size, max_num_pages_per_seq, num_heads, num_heads_k);
-        if (params.is_qsa && !qsa_query_loc_ && (!use_union || (training_gqa8 && num_heads_k > 1)) &&
-            qsa::physical_forward_geometry(total_q, num_heads, num_heads_k, num_pages,
-                                           page_size, max_num_pages_per_seq) &&
-            params.arch == 89 && params.is_bf16 && params.is_causal &&
-            params.num_splits == 1 && params.seqlen_q == 1 &&
-            params.pack_gqa && !qsa_allow_aiu && !seqused_q_ && seqused_k_ &&
-            (!deterministic_qsa || training_gqa8) &&
-            window_size_left == -1 && attention_chunk == 0 &&
-            !scheduler_metadata_ && !q_v_ && !s_aux_ && !rotary_cos_ && !rotary_sin_ &&
-            !q_descale_ && !k_descale_ && !v_descale_ && sm_margin == 0 &&
-            softcap == 0.0 && softmax_scale == 0.0625f) {
-            try {
-                forward_done = qsa::try_physical_forward(q, k, v, page_table, *seqused_k_, cu_seqlens_q,
-                                                         out, softmax_lse);
-            } catch (const c10::OutOfMemoryError&) {
-                // Switching reduction order on OOM would make results depend on free memory.
-                if (deterministic_qsa) { throw; }
-            }
-        }
-#endif
-#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
-        if (!forward_done && use_union) {
+        if (can_union && run_qsa_union_supported(params)) {
             int const requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
                 : (params.seqlen_q == 1 ? 1 : params.b);
             int32_t const* loc = qsa_query_loc_ ? qsa_query_loc_->data_ptr<int32_t>()
@@ -2187,15 +2130,14 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             flash::QsaUnionWorkspaceLayout layout(params, requests);
             auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
             run_qsa_union_pipeline(params, loc, requests, workspace.data_ptr(), layout, stream);
-            forward_done = true;
+            launched_union = true;
         }
 #endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-        if (!forward_done && num_splits <= 0) {
-            forward_done = run_qsa_sm80_split_tail(params, softmax_lse, stream);
-        }
+        bool const launched_tail = !launched_union && num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
+        if (!launched_tail)
 #endif
-        if (!forward_done) { run_mha_fwd(params, stream); }
+        { if (!launched_union) { run_mha_fwd(params, stream); } }
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
@@ -2768,18 +2710,6 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     TORCH_CHECK(std::isfinite(scale) && std::abs(scale) <= std::numeric_limits<float>::max(),
                 "QSA backward softmax_scale must be finite and representable in FP32");
 
-    const bool deterministic_qsa = deterministic || at::globalContext().deterministicAlgorithms();
-    int indexed_width = indices.size(2);
-    // Ordered stripes avoid the deterministic tile sort. The upstream
-    // grouped MMA is faster for atomic backward, including the 8:1 layout.
-    if (arch == 89 && causal && max_seqlen_q == 1 && seqused_k &&
-        (deterministic_qsa || k.size(2) > qsa::kKVHeadsPerBatch)) {
-        auto gradients = qsa::try_physical_backward(dout, q, k, v, out, softmax_lse, indices,
-                                                    cu_seqlens_q, *seqused_k, static_cast<float>(scale),
-                                                    deterministic_qsa, indexed_width);
-        if (gradients) { return std::move(*gradients); }
-    }
-
     auto dq = at::empty(q.sizes(), q.options());
     auto dk = at::empty(k.sizes(), k.options());
     auto dv = at::empty(v.sizes(), v.options());
@@ -2815,7 +2745,7 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     params.b = batch;
     params.total_q = q.size(0);
     params.seqlen_q = max_seqlen_q;
-    params.seqlen_k = indexed_width;
+    params.seqlen_k = indices.size(2);
     params.page_size = k.size(1);
     params.num_pages = k.size(0);
     params.h = q.size(1);
@@ -2824,91 +2754,18 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     params.scale_softmax = scale;
     params.is_bf16 = dtype == at::kBFloat16;
     params.is_qsa = true;
-    params.deterministic = deterministic_qsa;
+    params.deterministic = deterministic || at::globalContext().deterministicAlgorithms();
     params.arch = arch;
     params.num_sm = dprops->multiProcessorCount;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    // The caller supplies valid sparse indices and sequence metadata.
-    // Grouped MMA assumes finite operands, and deterministic 10Q requires unique active indices per query.
-    int rows = 0;
-    int planes = params.deterministic ? qsa_deterministic_kv_planes(params, rows) : 0;
-    const int64_t pool_rows = k.size(0) * k.size(1);
-    at::Tensor kv_bounds;
-    bool const atomic_sequence = qsa_atomic_sequence_candidate(params);
-    bool const atomic_candidate = atomic_sequence && pool_rows > QsaKVWindow::kRows;
-    bool atomic_band = false;
-    if (atomic_candidate) { rows = QsaKVWindow::kRows; planes = 1; }
-    if (planes > 0 && QsaKVWindow::supports(params)) {
-        // Validate once before launching any windows. Keep graph capture and
-        // strided inputs on the tile path without a host synchronization.
-        if (!q.is_contiguous() || !out.is_contiguous() || !dout.is_contiguous() ||
-            c10::cuda::currentStreamCaptureStatusMayInitCtx() != c10::cuda::CaptureStatus::None) {
-            planes = 0;
-        } else {
-            auto invalid = at::zeros({}, q.options().dtype(at::kInt));
-            if (pool_rows > rows) {
-                kv_bounds = at::empty({params.total_q, 2}, q.options().dtype(at::kInt));
-            }
-            qsa::validate_grouped_sequence(params, invalid.data_ptr<int>(),
-                                           kv_bounds.defined() ? kv_bounds.data_ptr<int>() : nullptr, stream);
-            int const flags = invalid.item<int>();
-            if (flags & 1) { planes = 0; }
-            atomic_band = atomic_candidate && flags == 0;
-        }
-    }
-    if (planes > 0 && atomic_candidate) {
-        at::Tensor partial_dq;
-        auto partial_k = at::zeros(k.sizes(), k.options().dtype(at::kFloat));
-        auto partial_v = at::zeros(v.sizes(), v.options().dtype(at::kFloat));
-        params.dk_accum_ptr = partial_k.data_ptr();
-        params.dv_accum_ptr = partial_v.data_ptr();
-        if (atomic_band) {
-            dq.zero_();
-            params.dq_accum_ptr = nullptr;
-            auto counter = at::zeros({}, q.options().dtype(at::kInt));
-            params.tile_count_semaphore = counter.data_ptr<int>();
-            run_qsa_atomic_long(params, {}, true, stream);
-        } else {
-            partial_dq = at::zeros(q.sizes(), q.options().dtype(at::kFloat));
-            params.dq_accum_ptr = partial_dq.data_ptr();
-            params.tile_count_semaphore = nullptr;
-            for (int first = 0; first < pool_rows; first += rows) {
-                QsaKVWindow win{first, std::min(rows, int(pool_rows)-first), kv_bounds.data_ptr<int>()};
-                run_qsa_atomic_long(params, win, false, stream);
-            }
-        }
-        convert_qsa_bwd(params, stream);
-        return {dq,dk,dv};
-    }
-    if (planes > 0) {
-        // Reuse the same bounded FP32 workspace in stream order. Each KV
-        // row belongs to one window; only dQ needs a cross-window reduction.
-        at::Tensor partial_dq;
-        if (pool_rows > rows) {
-            partial_dq = at::zeros(q.sizes(), q.options().dtype(at::kFloat));
-            params.dq_accum_ptr = partial_dq.data_ptr();
-        } else {
-            dq.zero_();  // Empty and singleton rows have zero dQ.
-        }
-        auto dk_planes = at::empty({planes, rows, k.size(2), 256}, q.options().dtype(at::kFloat));
-        auto dv_planes = at::empty_like(dk_planes);
-        for (int first = 0; first < pool_rows; first += rows) {
-            QsaKVWindow window{first, std::min(rows, int(pool_rows) - first),
-                               kv_bounds.defined() ? kv_bounds.data_ptr<int>() : nullptr};
-            dk_planes.zero_();
-            dv_planes.zero_();
-            run_qsa_bwd_planes(params, window, planes, dk_planes.data_ptr<float>(), dv_planes.data_ptr<float>(), stream);
-        }
+    if (qsa::try_grouped_backward(params, q, k, out, dout, dq, stream)) {
         return {dq, dk, dv};
     }
-    // A single 10Q group owns the entire reduction for each dQ element.
-    bool const direct_dq = atomic_sequence && pool_rows <= QsaKVWindow::kRows;
-    at::Tensor dq_accum;
-    if (direct_dq) { dq.zero_(); }
-    else { dq_accum = at::zeros(q.sizes(), q.options().dtype(at::kFloat)); }
+
+    auto dq_accum = at::zeros(q.sizes(), q.options().dtype(at::kFloat));
     auto dk_accum = at::zeros(k.sizes(), k.options().dtype(at::kFloat));
     auto dv_accum = at::zeros(v.sizes(), v.options().dtype(at::kFloat));
-    params.dq_accum_ptr = direct_dq ? nullptr : dq_accum.data_ptr();
+    params.dq_accum_ptr = dq_accum.data_ptr();
     params.dk_accum_ptr = dk_accum.data_ptr();
     params.dv_accum_ptr = dv_accum.data_ptr();
     if (params.deterministic) {

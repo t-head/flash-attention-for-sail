@@ -1795,8 +1795,71 @@ def test_qsa_backward_windowed_groups(monkeypatch, group, kv_heads, pool):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
-@pytest.mark.parametrize("rows,variant", [(8192, "band"), (8256, "band"), (8256, "hole"), (8256, "repeat")])
-def test_qsa_group12_causal_band(rows, variant):
+@pytest.mark.parametrize("pool,kv_heads,ratio", [
+    *((8208, 1, g) for g in range(1, 17)), (65536, 2, 12),
+])
+def test_qsa_deterministic_paged_prefixes(monkeypatch, pool, kv_heads, ratio):
+    """History and page padding can put valid KV ids far beyond the query count."""
+    monkeypatch.delenv("FA3_QSA_BWD_2Q", raising=False)
+    monkeypatch.delenv("FA3_QSA_BWD_QUERY_GROUP", raising=False)
+    rows, width = 513, 128
+    gen = torch.Generator(device="cuda").manual_seed(256)
+
+    def normal(shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    q, dout = (normal((rows, ratio * kv_heads, 256)) for _ in range(2))
+    k, v = (normal((pool // 16, 16, kv_heads, 256)) for _ in range(2))
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    lengths = cu[:-1] % width + 1
+    lengths[-1] = width
+    # Mix windows, leave padding inactive and put the last query entirely
+    # in the tail of the physical pool. The last query group is incomplete.
+    ids = (cu[:rows, None] * 17 + cu[None, :width] * 67) % (pool - 1)
+    ids[:, 0] = pool - 1
+    ids[-1] = pool - 1 - cu[:width]
+    ids.masked_fill_(cu[None, :width] >= lengths[:, None], 0)
+    table = ids.unsqueeze(1)
+
+    def backward():
+        return _qsa_native_backward(dout, q, k, v, out, lse, table, cu, 1,
+                                    cache=lengths, causal=True, deterministic=True)
+
+    with _qsa_full_precision_matmul():
+        refs = [x.float().requires_grad_() for x in (q, k, v)]
+        ref, logsum, _ = _qsa_differentiable_sparse_ref(*refs, table, cu, lengths, causal=True)
+        expected = torch.autograd.grad(ref, refs, dout.float())
+    out, lse = ref.detach().to(q.dtype), logsum.detach().contiguous()
+    actual = backward()
+    for grad, repeat, fp32 in zip(actual, backward(), expected):
+        _assert_bitwise_equal(grad, repeat)
+        assert (grad.float() - fp32).norm() < 0.02 * fp32.norm()
+    # The bitmap enumerates physical keys in the same order even when
+    # O/LSE stay fixed and the live prefixes are permuted.
+    col = cu[None, :width]
+    reverse = torch.where(col < lengths[:, None], lengths[:, None] - 1 - col, col)
+    ids.copy_(ids.gather(1, reverse.long()))
+    for grad, permuted in zip(actual, backward()):
+        _assert_bitwise_equal(grad, permuted)
+
+    # Duplicate high ids must retain their multiplicity on the indexed path.
+    ids[-1, 0] = ids[-1, -1]
+    with _qsa_full_precision_matmul():
+        ref, logsum, _ = _qsa_differentiable_sparse_ref(*refs, table, cu, lengths, causal=True)
+    out, lse = ref.detach().to(q.dtype), logsum.detach().contiguous()
+    actual = backward()
+    monkeypatch.setenv("FA3_QSA_BWD_2Q", "0")
+    for grad, indexed in zip(actual, backward()):
+        _assert_bitwise_equal(grad, indexed)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("rows,ratio,kv_heads,variant", [
+    (8192, 12, 1, "band"), (8256, 12, 1, "band"), (8256, 12, 1, "hole"), (8256, 12, 1, "repeat"),
+    (8192, 8, 2, "band"), (8256, 1, 1, "band"), (8256, 6, 1, "hole"), (8256, 9, 2, "band"),
+    (8256, 13, 1, "band"), (8256, 16, 2, "hole"), (8256, 16, 1, "repeat"),
+])
+def test_qsa_causal_band(rows, ratio, kv_heads, variant):
     """Compare the active gradients against the actual sparse selection, including the last window."""
     interface = _qsa_training_interface()
     width = 2048
@@ -1805,8 +1868,9 @@ def test_qsa_group12_causal_band(rows, variant):
     def normal(*shape):
         return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
 
-    q = normal(rows, 12, 256)
-    k, v = (normal(rows // 64, 64, 1, 256) for _ in range(2))
+    heads = ratio * kv_heads
+    q = normal(rows, heads, 256)
+    k, v = (normal(rows // 64, 64, kv_heads, 256) for _ in range(2))
     cu = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     r = torch.arange(rows, device="cuda", dtype=torch.int32)
     lengths = (r + 1).clamp(max=width)
@@ -1820,7 +1884,7 @@ def test_qsa_group12_causal_band(rows, variant):
     table = ids.unsqueeze(1)
     active = [0, 2046, 2047, 2048, 8191, rows - 1] if rows > 8192 else [0, 2046, 2047, 2048, 8191]
     dout = torch.zeros_like(q)
-    dout[active] = normal(len(active), 12, 256)
+    dout[active] = normal(len(active), heads, 256)
     with _qsa_full_precision_matmul(), _qsa_deterministic_algorithms(False):
         refs = [x.float().requires_grad_() for x in (q[active], k, v)]
         ref, ref_lse, _ = _qsa_differentiable_sparse_ref(
@@ -1833,8 +1897,67 @@ def test_qsa_group12_causal_band(rows, variant):
                 return_softmax_lse=True, deterministic=det)[:2]
             dq, dk, dv = _qsa_native_backward(
                 dout, q, k, v, out, lse, table, cu, rows, cache=cu[1:], causal=True, deterministic=det)
+            if det:
+                repeated = _qsa_native_backward(
+                    dout, q, k, v, out, lse, table, cu, rows, cache=cu[1:], causal=True, deterministic=True)
+                for grad, other in zip((dq, dk, dv), repeated):
+                    _assert_bitwise_equal(grad, other)
             for actual, expected in zip((out[active], lse[:, active], dq[active], dk, dv), (ref, ref_lse, *grads)):
                 assert (actual.float() - expected).norm() < 0.01 * expected.norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("split", [731, 2048])
+def test_qsa_gathered_kv_backward(monkeypatch, split):
+    """Local queries see gathered history, then start a new document at the split."""
+    monkeypatch.delenv("FA3_QSA_BWD_2Q", raising=False)
+    monkeypatch.delenv("FA3_QSA_BWD_QUERY_GROUP", raising=False)
+    interface = _qsa_training_interface()
+    rows, width, pool = 2048, 2048, 32768
+    gen = torch.Generator(device="cuda").manual_seed(628)
+
+    def normal(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    q = normal(rows, 12, 256)
+    k, v = (normal(pool // 64, 64, 1, 256) for _ in range(2))
+    cu = torch.tensor([0, split] + ([rows] if split < rows else []), device="cuda", dtype=torch.int32)
+    cache = cu.diff()
+    cache[0] += 4096
+    maximum = max(split, rows - split)
+    r = torch.arange(rows, device="cuda", dtype=torch.int32)
+    counts = torch.where(r < split, width, r - split + 1)
+    # The first segment has sparse history and the second has no history.
+    # Both ends of the KV pool are unused. Only the live prefix participates.
+    ids = torch.where((r < split)[:, None], 8192 + 2 * r.flip(0), 16384 + r)
+    ids.masked_fill_(r >= counts[:, None], -1)
+    table = ids[:, None]
+    active = sorted({0, split - 1, min(split, rows - 1), min(split + 1, rows - 1), rows - 1})
+    dout = torch.zeros_like(q)
+    dout[active] = normal(len(active), 12, 256)
+    with _qsa_full_precision_matmul(), _qsa_deterministic_algorithms(False):
+        refs = [x.float().requires_grad_() for x in (q[active], k, v)]
+        ref, _, _ = _qsa_differentiable_sparse_ref(
+            *refs, table[active], r[:len(active) + 1], counts[active], causal=True)
+        grads = torch.autograd.grad(ref, refs, dout[active].float())
+        out, lse = interface.flash_attn_with_kvcache(
+            q, k, v, page_table=table, cache_seqlens=cache, cu_seqlens_q=cu, max_seqlen_q=maximum,
+            causal=True, pack_gqa=True, num_splits=1, return_softmax_lse=True)[:2]
+
+        def backward(det):
+            return _qsa_native_backward(dout, q, k, v, out, lse, table, cu, maximum,
+                                        cache=cache, causal=True, deterministic=det)
+
+        for det in (False, True):
+            dq, dk, dv = backward(det)
+            for actual, expected in zip((dq[active], dk, dv), grads):
+                assert (actual.float() - expected).norm() < 0.01 * expected.norm()
+            for grad in (dk, dv):
+                assert not grad[:8192 // 64].count_nonzero()
+                assert not grad[24576 // 64:].count_nonzero()
+        with _qsa_deterministic_algorithms(True):
+            for actual, repeated in zip((dq, dk, dv), backward(False)):
+                _assert_bitwise_equal(actual, repeated)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
@@ -1927,9 +2050,9 @@ def test_qsa_deterministic_grouped_single_sequence(monkeypatch, rows, kv_heads):
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("membership", ["unique", "duplicate", "future"])
 @pytest.mark.parametrize("kv_heads", [1, 2, 3, 4])
-def test_qsa_backward_physical_stripes(membership, kv_heads, deterministic):
+def test_qsa_backward_sparse_prefixes(membership, kv_heads, deterministic):
     # Exercise the training geometry, including empty and singleton rows, keys
-    # on opposite sides of a stripe boundary, and legal indexed fallback cases.
+    # on opposite sides of a tile boundary, and legal indexed fallback cases.
     device, dtype = "cuda", torch.bfloat16
     rows, heads, dim, width = 8192, 8 * kv_heads, 256, 2051
     active = [1, 1024, 3073, rows - 1]
@@ -1963,22 +2086,10 @@ def test_qsa_backward_physical_stripes(membership, kv_heads, deterministic):
     out[active] = out_ref.detach().to(dtype)
     lse = torch.full((heads, rows), -torch.inf, device=device)
     lse[:, active] = lse_ref.detach()
-    if kv_heads > 2 and membership == "unique":
-        # Give the additional head batches enough selected keys to reach the
-        # stripe path. Zero upstream gradients keep the small oracle exact.
-        filler = (lengths == 0) & (cu[:-1] >= 256)
-        q[filler] = 0
-        dout[filler] = 0
-        indices[filler, 0, :256] = cu[:256]
-        lengths[filler] = 256
-        out[filler] = v[:256, 0].float().mean(0).repeat_interleave(8, dim=0).to(dtype)
-        lse[:, filler] = math.log(256)
     with _qsa_deterministic_algorithms(False):
         dq, dk, dv = _qsa_native_backward(
             dout, q, k, v, out, lse, indices, cu, 1, cache=lengths, causal=True, deterministic=deterministic)
     assert torch.count_nonzero(dq[lengths <= 1]).item() == 0
-    if kv_heads > 2 and membership == "unique":
-        assert torch.count_nonzero(dq[filler]).item() == 0
     for actual, reference in zip((dq[active], dk, dv), expected):
         assert torch.isfinite(actual).all()
         assert (actual.float() - reference).norm() < 0.02 * reference.norm()
@@ -1990,7 +2101,7 @@ def test_qsa_backward_physical_stripes(membership, kv_heads, deterministic):
     ("unused_nan", 3, 1), ("aliased_output", 3, 1),
     ("unique", 24, 3), ("aliased_output", 32, 4),
 ])
-def test_qsa_forward_physical_bands(membership, heads, kv_heads):
+def test_qsa_forward_paged_prefixes(membership, heads, kv_heads):
     rows, dim = 3294, 256
     pages = (rows + 15) // 16
     gen = torch.Generator(device="cuda").manual_seed(546)
@@ -2034,7 +2145,7 @@ def test_qsa_forward_physical_bands(membership, heads, kv_heads):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
 @pytest.mark.parametrize("kv_heads", [1, 2, 3])
-def test_qsa_deterministic_physical_gqa8(kv_heads):
+def test_qsa_deterministic_paged_gqa8(kv_heads):
     """Compare the two determinism entry points, including an odd KV-head tail."""
     interface = _qsa_training_interface()
     rows, width, heads = 8192, 2051, 8 * kv_heads
@@ -2046,7 +2157,7 @@ def test_qsa_deterministic_physical_gqa8(kv_heads):
     k, v = (normal((128, 64, kv_heads, 256)) for _ in range(2))
     cu = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
     lengths = cu[1:].clamp(max=width)
-    # Reversed, overlapping prefixes exercise both band and stripe boundaries.
+    # Reversed, overlapping prefixes exercise the grouped reduction.
     cols = torch.arange(width, dtype=torch.int32, device="cuda")
     indices = (cu[:-1, None] - cols).clamp_min_(0).unsqueeze(1)
     active = [0, 513, 1024, 2049, 2051, 3073, rows - 1]

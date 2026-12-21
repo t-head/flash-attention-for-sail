@@ -23,6 +23,7 @@ constexpr int kPairTokenBits = QsaKVWindow::kRowBits;
 constexpr int kPairPool = QsaKVWindow::kRows;
 constexpr int kPairWords = kPairPool / 32;
 constexpr int kMaxGroupWindows = 8;
+constexpr int kMaxPackedRows = 1 << 18;  // Up to 32 KiB of uniqueness bits per query.
 
 // Block-sparse causal rows share full blocks while floor((q + 1) / block_size)
 // is constant. Align power-of-two groups on the visible length, not the row
@@ -64,13 +65,15 @@ bool query_group_enabled() {
 }
 
 bool supports_query_group(Flash_bwd_params const& p, bool extended = false) {
+    int const max_pool = !extended ? kPairPool :
+        (QsaKVWindow::packed(p) ? kMaxPackedRows : kMaxGroupWindows * kPairPool);
     // Shorter singleton batches also amortize grouping and bitmap construction.
     bool const enough_work = (p.total_q >= 2048 && p.seqlen_k > 15 * kTileCols)
         || (p.b == p.total_q && p.seqlen_q == 1 && p.total_q >= 512 && p.seqlen_k >= 128);
     return p.is_bf16 && p.arch >= 89 && p.h_k > 0 && (extended ? p.h <= 16LL * p.h_k : p.h == 12LL * p.h_k)
         && enough_work
         && 2LL * p.seqlen_k <= kPairPool && p.num_pages > 0
-        && int64_t(p.num_pages) * p.page_size <= (extended ? kMaxGroupWindows : 1) * kPairPool
+        && int64_t(p.num_pages) * p.page_size <= max_pool
         && int64_t(p.num_pages) * p.page_size <= INT_MAX / (int64_t(p.h_k) * kHeadDim)
         && p.k_head_stride == kHeadDim && p.v_head_stride == kHeadDim
         && p.k_row_stride == int64_t(p.h_k) * kHeadDim && p.v_row_stride == p.k_row_stride
@@ -78,16 +81,31 @@ bool supports_query_group(Flash_bwd_params const& p, bool extended = false) {
         && (reinterpret_cast<uintptr_t>(p.k_ptr) | reinterpret_cast<uintptr_t>(p.v_ptr)) % 16 == 0;
 }
 
+// A 128-row MMA holds 16 x 8, 10 x 12 (8 padding rows), or 8 x 16.
+// Use the same layout for sizing the grid, assigning planes and launching.
+template <typename Fn>
+auto dispatch_query_group(Flash_bwd_params const& p, Fn fn) {
+    const int ratio = p.h / p.h_k;
+    if (ratio <= 8) { return fn(Int<16>{}); }
+    if (ratio <= 12) { return fn(Int<10>{}); }
+    return fn(Int<8>{});
+}
+
+template <int Queries>
+int64_t query_groups(Flash_bwd_params const& p) {
+    return (int64_t(p.total_q) + kQueryPad<Queries> + Queries - 1) / Queries;
+}
+
 bool deterministic_group_candidate(Flash_bwd_params const& p) {
     char const* group = std::getenv("FA3_QSA_BWD_QUERY_GROUP");
     bool const singletons = p.seqlen_q == 1 && p.b == p.total_q;
-    // Long singleton tables may encode a different valid prefix per row.
-    // The operand and prefix check requires one physical KV row per query.
+    // Only extend the ratios where the caller can validate the physical KV
+    // indices before launching. Keep the legacy small-pool fallback otherwise.
     bool const windowable = QsaKVWindow::supports(p);
     bool const single_sequence = windowable && p.b == 1 && p.seqlen_q == p.total_q;
-    return p.deterministic && (singletons || single_sequence)
-        && p.h == 12LL * p.h_k && supports_query_group(p, windowable) && query_group_enabled()
-        && (group == nullptr || std::strcmp(group, "10") == 0);
+    return p.deterministic && (singletons || single_sequence || QsaKVWindow::packed(p))
+        && supports_query_group(p, windowable) && query_group_enabled()
+        && (!group || (p.h == 12LL * p.h_k && std::strcmp(group, "10") == 0));
 }
 
 template <typename T, int Arch, int M, int N = kTileCols, int Queries = 1>
@@ -148,7 +166,9 @@ struct BackwardMma {
         };
         SoftmaxRow softmax_rows[M];
         Entry entries[kPairPool];
-        int counts[Queries], warp_prefix[kPairWords / 32], duplicates;
+        int counts[Queries], warp_prefix[kPairWords / 32];
+        // Validated groups have already passed the duplicate check.
+        union { int duplicates; int has_overlap; };
         int members[N], previous_row[N];
     };
 };
@@ -196,14 +216,14 @@ __device__ __forceinline__ void shared_gemm(Mma mma, Acc& acc,
 
 // Compact the query group into (token, membership) entries. Duplicate rows
 // keep each occurrence to preserve its separate softmax contribution.
-template <int Queries, bool Windowed, class Storage>
+template <int Queries, bool Validated, class Storage>
 __device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t query,
                                   int first_token, int window_rows) {
     int const tid = threadIdx.x;
     for (int w = tid; w < kPairWords; w += blockDim.x) {
         for (int q = 0; q < Queries; ++q) { s.selected[q][w] = 0; }
     }
-    if constexpr (!Windowed) { if (tid == 0) { s.duplicates = 0; } }
+    if constexpr (!Validated) { if (tid == 0) { s.duplicates = 0; } }
     __syncthreads();
     if constexpr (Queries > 2) {
         // Read a batch of independent page-table rows before consuming any token ID.
@@ -231,7 +251,7 @@ __device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t
                     if (unsigned(token) < unsigned(window_rows)) {
                         unsigned const bit = 1u << (token % 32);
                         unsigned const prev = atomicOr(&s.selected[first + q][token / 32], bit);
-                        if (!Windowed && (prev & bit)) {
+                        if (!Validated && (prev & bit)) {
                             atomicExch(&s.duplicates, 1);
                         }
                     }
@@ -248,7 +268,7 @@ __device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t
         }
     }
     __syncthreads();
-    if (!Windowed && s.duplicates) {
+    if (!Validated && s.duplicates) {
         if constexpr (Queries == 2) {
             // Two prefixes fit side by side in entries under the dispatch bound.
             for (int q = 0; q < Queries; ++q) {
@@ -314,7 +334,8 @@ __device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t
 }
 
 template <typename T, int Arch, int M, int N, bool PrefetchKV, bool CacheOffsets,
-          int Queries = 1, bool Deterministic = false, bool PrivateKV = false, bool Windowed = false, bool CausalBand = false>
+          int Queries = 1, bool Deterministic = false, bool PrivateKV = false, bool Windowed = false,
+          bool DirectDQ = false, bool Validated = Windowed>
 __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups, int tile_group, int64_t work_count,
                                  std::conditional_t<Windowed, QsaKVWindow, QsaBackwardTileBatch> batch) {
     // The backward API rejects PPU 1.0 before launching kernels.
@@ -322,9 +343,8 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups, int ti
     constexpr bool GroupQueries = Queries > 1;
     static_assert(!Deterministic || (!GroupQueries && !PrefetchKV && !CacheOffsets
                                      && N == QsaBackwardTileBatch::kCols));
-    static_assert(!PrivateKV || Queries == 10);
-    static_assert(!Windowed || Queries == 10);
-    static_assert(!CausalBand || (Queries == 10 && !Windowed && !PrivateKV));
+    static_assert(!(PrivateKV || Windowed) || Queries == 8 || Queries == 10 || Queries == 16);
+    static_assert(!DirectDQ || (GroupQueries && !Windowed && !PrivateKV));
     using Config = BackwardMma<T, Arch, M, N, Queries>;
     extern __shared__ __align__(128) unsigned char shared_bytes[];
     constexpr int kStripeDim = GroupQueries ? 256 : 64;
@@ -442,15 +462,8 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups, int ti
     int const token_col = warp * RowsPerWarp + lane % RowsPerWarp;
     auto load_offset = [&](int64_t query, int head, int begin, int count) {
         if (token_col >= count - begin) { return 0; }
-        if constexpr (CausalBand) {
-            int const local = begin + token_col;
-            int const tok = first_token + local;
-            int const first = max(0, tok - int(query));
-            int const end = min(min(Queries, int(p.total_q - query)), tok + p.seqlen_k - int(query));
-            return local | (((1 << end) - (1 << first)) << kPairTokenBits);
-        }
         if constexpr (GroupQueries) {
-            if constexpr (Queries > 2 && !Windowed) {
+            if constexpr (Queries > 2 && !Validated) {
                 // A concatenation with duplicate rows can exceed the physical pool.
                 // In that case, read each occurrence from its original query.
                 if (shared.duplicates) {
@@ -516,7 +529,15 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups, int ti
             }
         }
         if constexpr (Windowed) {
-            if (!__syncthreads_or(overlaps)) {
+            // Only the first Queries lanes inspect bounds. Broadcast their vote to the CTA.
+            static_assert(Queries <= 32);
+            if (threadIdx.x < 32) {
+                unsigned const active = __ballot_sync(0xffffffffu, overlaps);
+                if (threadIdx.x == 0) { shared.has_overlap = int(active != 0); }
+            }
+            __syncthreads();
+            if (!shared.has_overlap) {
+                __syncthreads();  // Finish reading the vote before the next job can replace it.
                 next_ordinal = ordinal + int64_t(gridDim.x);
                 continue;
             }
@@ -524,23 +545,11 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups, int ti
         next_ordinal = PrefetchKV && p.tile_count_semaphore ? shared.next_job : ordinal + int64_t(gridDim.x);
         // Keep the full counts for the singleton rule and the original LSE
         // and delta. A one-token intersection can still have a nonzero dQ.
-        if constexpr (CausalBand) {
-            first_token = max(0, int(query) + 1 - p.seqlen_k);
-            k = static_cast<T const*>(p.k_ptr) + int64_t(first_token) * p.k_row_stride;
-            v = static_cast<T const*>(p.v_ptr) + int64_t(first_token) * p.v_row_stride;
-            dk_accum = static_cast<float*>(p.dk_accum_ptr) + int64_t(first_token) * p.h_k * kHeadDim;
-            dv_accum = static_cast<float*>(p.dv_accum_ptr) + int64_t(first_token) * p.h_k * kHeadDim;
-            if (threadIdx.x == 0) {
-                shared.duplicates = 0;
-                shared.valid_count = int(query) + min(Queries, int(p.total_q - query)) - first_token;
-            }
-            __syncthreads();
-        } else if constexpr (GroupQueries) {
-            build_query_group<Queries, Windowed>(shared, p, query, first_token, window_rows);
+        if constexpr (GroupQueries) {
+            build_query_group<Queries, Validated>(shared, p, query, first_token, window_rows);
         }
-        // Explicit windows and bands already moved their pointers. Only the
-        // dynamic multi-window scheduler uses absolute KV offsets here.
-        int const kv_base = Windowed || CausalBand ? 0 : first_token;
+        // Explicit windows use offsets relative to their KV slice.
+        int const kv_base = Windowed ? 0 : first_token;
         if constexpr (Deterministic) {
             if (threadIdx.x < N) {
                 int64_t const col = group_begin + threadIdx.x;
@@ -1078,14 +1087,17 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups, int ti
                 for (int i = 0; i < size(dq_stripes[stripe]); ++i) {
                     int const row = get<0>(coords(i)), dim = stripe * kStripeDim + get<1>(coords(i));
                     if ((dq_row_masks[row / 32] >> (row % 32)) & 1u) {
-                        int64_t const idx = ((query + row_query(row)) * p.h + head_begin + row_head(row)) * kHeadDim + dim;
-                        // One writer per element per window. Only the multi-window
-                        // path needs to persist partial dQ between launches.
-                        if constexpr (Windowed) { dq_accum[idx] += dq_stripes[stripe](i); }
-                        else if constexpr (PrivateKV || CausalBand) { static_cast<T*>(p.dq_ptr)[idx] = T(dq_stripes[stripe](i)); }
-                        else if (GroupQueries && tile_groups > 1) { atomicAdd(dq_accum + idx, dq_stripes[stripe](i)); }
-                        else if (Queries == 10 && !dq_accum) { static_cast<T*>(p.dq_ptr)[idx] = T(dq_stripes[stripe](i)); }
-                        else { dq_accum[idx] = dq_stripes[stripe](i); }
+                        if constexpr (Windowed || PrivateKV || DirectDQ) {
+                            int64_t const idx = ((query + row_query(row)) * p.h + head_begin + row_head(row)) * kHeadDim + dim;
+                            if constexpr (Windowed) { dq_accum[idx] += dq_stripes[stripe](i); }
+                            else { static_cast<T*>(p.dq_ptr)[idx] = T(dq_stripes[stripe](i)); }
+                        } else {
+                            // Keep the paged FP32 destination in pointer form so the
+                            // compiler can fold the element stride into the address.
+                            auto* dst = dq_accum + ((query + row_query(row)) * p.h + head_begin + row_head(row)) * kHeadDim + dim;
+                            if (GroupQueries && tile_groups > 1) { atomicAdd(dst, dq_stripes[stripe](i)); }
+                            else { *dst = dq_stripes[stripe](i); }
+                        }
                     }
                 }
             }
@@ -1159,18 +1171,24 @@ __global__ void qsa_backward_reduce_dkv_tiles(Flash_bwd_params p, QsaBackwardTil
 
 __global__ void qsa_backward_sum_kv_planes(Flash_bwd_params p, int planes, int64_t elements,
                                            float const* dk, float const* dv) {
+    // Planes have full 256-element rows and aligned FP32 storage. Load four
+    // channels at once without changing the order of additions in any lane.
     for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < elements; i += int64_t(gridDim.x) * blockDim.x) {
-        float k = 0.f, v = 0.f;
+         i < elements / 4; i += int64_t(gridDim.x) * blockDim.x) {
+        float4 k{}, v{};
+#pragma unroll 4
         for (int plane = 0; plane < planes; ++plane) {
-            k += dk[plane * elements + i];
-            v += dv[plane * elements + i];
+            int64_t const idx = plane * (elements / 4) + i;
+            float4 const a = reinterpret_cast<float4 const*>(dk)[idx];
+            float4 const b = reinterpret_cast<float4 const*>(dv)[idx];
+            k.x += a.x; k.y += a.y; k.z += a.z; k.w += a.w;
+            v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
         }
-        // A physical KV row belongs to exactly one window. The ordered FP32
-        // sum is complete here, so no full-size FP32 KV buffer is needed.
         using T = cutlass::bfloat16_t;
-        static_cast<T*>(p.dk_ptr)[i] = T(k);
-        static_cast<T*>(p.dv_ptr)[i] = T(v);
+        T const dst_k[4]{T(k.x), T(k.y), T(k.z), T(k.w)};
+        T const dst_v[4]{T(v.x), T(v.y), T(v.z), T(v.w)};
+        __builtin_memcpy(static_cast<T*>(p.dk_ptr) + i * 4, dst_k, sizeof(dst_k));
+        __builtin_memcpy(static_cast<T*>(p.dv_ptr) + i * 4, dst_v, sizeof(dst_v));
     }
 }
 
@@ -1292,48 +1310,61 @@ void launch_convert(Flash_bwd_params const& p, hggcStream_t stream) {
 }
 }  // namespace
 
-bool qsa_atomic_sequence_candidate(Flash_bwd_params const& p) {
-    // Keep singleton requests on the upstream dynamic window scheduler.
-    if (p.deterministic || p.b != 1 || p.seqlen_q != p.total_q || !QsaKVWindow::supports(p)
-        || p.h != 12LL * p.h_k || !query_group_enabled() || !supports_query_group(p, true)) { return false; }
-    char const* group = std::getenv("FA3_QSA_BWD_QUERY_GROUP");
-    if (group && std::strcmp(group, "10")) { return false; }
-    using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, 10>;
+static bool fits_query_group(Flash_bwd_params const& p) {
     int device, max_shared;
     CHECK_CUDA(hggcGetDevice(&device));
     CHECK_CUDA(hggcDeviceGetAttribute(&max_shared, hggcDevAttrMaxSharedMemoryPerBlockOptin, device));
-    return sizeof(typename Config::GroupStorage) <= static_cast<size_t>(max_shared);
+    return dispatch_query_group(p, [&](auto q) {
+        using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, decltype(q)::value>;
+        return sizeof(typename Config::GroupStorage) <= static_cast<size_t>(max_shared);
+    });
 }
 
-template <bool Band>
-static void launch_atomic_long(Flash_bwd_params const& p, QsaKVWindow window, hggcStream_t stream) {
-    using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, 10>;
-    auto kernel = qsa_backward_mma<cutlass::bfloat16_t, 89, 128, kTileCols, true, true, 10, false, false, !Band, Band>;
+bool qsa_atomic_sequence_candidate(Flash_bwd_params const& p) {
+    // Keep singleton requests on the upstream dynamic window scheduler.
+    bool const single_sequence = p.b == 1 && p.seqlen_q == p.total_q;
+    if (p.deterministic || (!single_sequence && !QsaKVWindow::packed(p)) || !QsaKVWindow::supports(p)
+        || !query_group_enabled() || !supports_query_group(p, true)) { return false; }
+    char const* group = std::getenv("FA3_QSA_BWD_QUERY_GROUP");
+    if (group && (p.h != 12LL * p.h_k || std::strcmp(group, "10"))) { return false; }
+    return fits_query_group(p);
+}
+
+template <int Queries, bool Windowed>
+static void launch_atomic_sequence(Flash_bwd_params const& p, QsaKVWindow window, hggcStream_t stream) {
+    using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, Queries>;
+    // Only the single-window instance writes dQ directly.
+    auto kernel = qsa_backward_mma<cutlass::bfloat16_t, 89, 128, kTileCols, true, true, Queries,
+                                   false, false, Windowed, !Windowed>;
     constexpr int bytes = sizeof(typename Config::GroupStorage);
     CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    int64_t const jobs = ((int64_t(p.total_q) + 9) / 10) * p.h_k;
-    int const group_tiles = (10 * p.seqlen_k + kTileCols - 1) / kTileCols;
-    std::conditional_t<Band, QsaBackwardTileBatch, QsaKVWindow> batch{};
-    if constexpr (!Band) { batch = window; }
+    int64_t const jobs = query_groups<Queries>(p) * p.h_k;
+    int const group_tiles = (Queries * p.seqlen_k + kTileCols - 1) / kTileCols;
+    std::conditional_t<Windowed, QsaKVWindow, QsaBackwardTileBatch> batch{};
+    if constexpr (Windowed) { batch = window; }
     kernel<<<std::max(p.num_sm, 1), Config::kMmaThreads, bytes, stream>>>(p, 1, group_tiles, jobs, batch);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
-void run_qsa_atomic_long(Flash_bwd_params const& p, QsaKVWindow window, bool band, hggcStream_t stream) {
-    if (band) { launch_atomic_long<true>(p, window, stream); }
-    else { launch_atomic_long<false>(p, window, stream); }
+void run_qsa_atomic_sequence(Flash_bwd_params const& p, QsaKVWindow window, hggcStream_t stream) {
+    dispatch_query_group(p, [&](auto q) {
+        constexpr int Q = decltype(q)::value;
+        if (p.dq_accum_ptr) { launch_atomic_sequence<Q, true>(p, window, stream); }
+        else { launch_atomic_sequence<Q, false>(p, window, stream); }
+    });
 }
 
 int qsa_deterministic_kv_planes(Flash_bwd_params const& p, int& rows) {
-    if (!deterministic_group_candidate(p)) { return 0; }
-    using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, 10>;
-    int device, max_shared;
-    CHECK_CUDA(hggcGetDevice(&device));
-    CHECK_CUDA(hggcDeviceGetAttribute(&max_shared, hggcDevAttrMaxSharedMemoryPerBlockOptin, device));
-    if (sizeof(typename Config::GroupStorage) > static_cast<size_t>(max_shared)) { return 0; }
-    constexpr int64_t max_bytes = 512LL << 20;
+    if (!deterministic_group_candidate(p) || !fits_query_group(p)) { return 0; }
     int64_t const row_bytes = 2LL * sizeof(float) * p.h_k * kHeadDim;
-    int64_t const groups = (int64_t(p.total_q) + 9) / 10;
+    // For packed inputs also bound the planes by one FP32 dK/dV pair plus
+    // the indexed path's 64 MiB budget for partial dK/dV tiles.
+    constexpr int64_t cap = 512LL << 20;
+    int64_t const max_bytes = QsaKVWindow::packed(p)
+        ? std::min<int64_t>(cap, row_bytes * p.num_pages * p.page_size + (64LL << 20)) : cap;
+    int64_t const groups = dispatch_query_group(p, [&](auto q) {
+        return query_groups<decltype(q)::value>(p);
+    });
     int64_t const target = std::min(groups, int64_t(std::max(1, p.num_sm / p.h_k)));
     rows = p.num_pages * p.page_size;  // Bounded by the dispatch check above.
     if (rows > kPairPool) {
@@ -1346,11 +1377,11 @@ int qsa_deterministic_kv_planes(Flash_bwd_params const& p, int& rows) {
     return std::min<int64_t>(target, max_bytes / (row_bytes * rows));
 }
 
-template <bool Windowed>
+template <int Queries, bool Windowed, bool Validated = true>
 static void launch_qsa_planes(Flash_bwd_params const& p, QsaKVWindow window, int planes, float* dk, float* dv,
                               hggcStream_t stream) {
-    using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, 10>;
-    auto kernel = qsa_backward_mma<cutlass::bfloat16_t, 89, 128, kTileCols, true, true, 10, false, true, Windowed>;
+    using Config = BackwardMma<cutlass::bfloat16_t, 89, 128, kTileCols, Queries>;
+    auto kernel = qsa_backward_mma<cutlass::bfloat16_t, 89, 128, kTileCols, true, true, Queries, false, true, Windowed, false, Validated>;
     constexpr int bytes = sizeof(typename Config::GroupStorage);
     CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
     // Both the number of jobs and the static grid stride are multiples of Hkv:
@@ -1359,8 +1390,8 @@ static void launch_qsa_planes(Flash_bwd_params const& p, QsaKVWindow window, int
     private_params.dk_accum_ptr = dk;
     private_params.dv_accum_ptr = dv;
     private_params.tile_count_semaphore = nullptr;
-    int64_t const jobs = ((int64_t(p.total_q) + 9) / 10) * p.h_k;
-    int const group_tiles = (10 * p.seqlen_k + kTileCols - 1) / kTileCols;
+    int64_t const jobs = query_groups<Queries>(p) * p.h_k;
+    int const group_tiles = (Queries * p.seqlen_k + kTileCols - 1) / kTileCols;
     std::conditional_t<Windowed, QsaKVWindow, QsaBackwardTileBatch> batch{};
     if constexpr (Windowed) { batch = window; }
     kernel<<<planes * p.h_k, Config::kMmaThreads, bytes, stream>>>(private_params, 1, group_tiles, jobs, batch);
@@ -1369,22 +1400,30 @@ static void launch_qsa_planes(Flash_bwd_params const& p, QsaKVWindow window, int
     int64_t const start = int64_t(window.first) * p.h_k * kHeadDim;
     private_params.dk_ptr = static_cast<cutlass::bfloat16_t*>(p.dk_ptr) + start;
     private_params.dv_ptr = static_cast<cutlass::bfloat16_t*>(p.dv_ptr) + start;
-    qsa_backward_sum_kv_planes<<<launch_blocks(elements), kThreads, 0, stream>>>(private_params, planes, elements, dk, dv);
+    qsa_backward_sum_kv_planes<<<launch_blocks(elements / 4), kThreads, 0, stream>>>(private_params, planes, elements, dk, dv);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
-void run_qsa_bwd_planes(Flash_bwd_params const& p, QsaKVWindow window, int planes, float* dk, float* dv,
-                        hggcStream_t stream) {
-    if (int64_t(p.num_pages) * p.page_size > kPairPool) {
-        launch_qsa_planes<true>(p, window, planes, dk, dv, stream);
-        if (window.first + window.rows == p.total_q) {
-            int64_t const count = int64_t(p.total_q) * p.h * kHeadDim;
-            qsa_backward_convert_accumulators<cutlass::bfloat16_t><<<launch_blocks(count), kThreads, 0, stream>>>(
-                p, count, 0, count);
-            CHECK_CUDA_KERNEL_LAUNCH();
-        }
-    } else {
-        launch_qsa_planes<false>(p, window, planes, dk, dv, stream);
+void run_qsa_bwd_planes(Flash_bwd_params const& p, QsaKVWindow window, int planes,
+                        float* dk, float* dv, bool last, hggcStream_t stream) {
+    bool const windowed = int64_t(p.num_pages) * p.page_size > kPairPool;
+    // Only the original 10-query path can enter without prefix validation.
+    // Keep its per-tile duplicate handling for those inputs.
+    if (!QsaKVWindow::supports(p)) {
+        launch_qsa_planes<10, false, false>(p, window, planes, dk, dv, stream);
+        return;
+    }
+    dispatch_query_group(p, [&](auto q) {
+        constexpr int Q = decltype(q)::value;
+        if (windowed) { launch_qsa_planes<Q, true>(p, window, planes, dk, dv, stream); }
+        else { launch_qsa_planes<Q, false>(p, window, planes, dk, dv, stream); }
+    });
+    // The last active window need not be at the end of the physical pool.
+    if (windowed && last) {
+        int64_t const count = int64_t(p.total_q) * p.h * kHeadDim;
+        qsa_backward_convert_accumulators<cutlass::bfloat16_t><<<launch_blocks(count), kThreads, 0, stream>>>(
+            p, count, 0, count);
+        CHECK_CUDA_KERNEL_LAUNCH();
     }
 }
 

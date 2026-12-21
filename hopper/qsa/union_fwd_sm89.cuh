@@ -14,6 +14,9 @@ constexpr int PrefixRows = 64;
 constexpr int Warps = Threads / 32;
 constexpr int SetWarps = Warps;
 constexpr int Chunk = flash::QsaUnionWorkspaceLayout::chunk_queries;
+constexpr int PrefixSubtileRows = 16;
+constexpr int PrefixSubtiles = Chunk / PrefixSubtileRows;
+static_assert(Chunk % PrefixSubtileRows == 0);
 constexpr int SetSplits = flash::QsaUnionWorkspaceLayout::set_splits;
 constexpr int SetRows = Chunk / SetSplits;
 constexpr int Descriptor = 7;
@@ -38,6 +41,7 @@ struct MaskedPreparation {
     int *chunks, *sources, *shared;
     void *k, *v;
     int width, mask_stride, max_mask_words;
+    bool extend_mask;
     union {
         __align__(16) uint8_t seen[Warps][2048];
         unsigned dense[Warps][64];
@@ -71,6 +75,7 @@ struct Workspace {
     void *k, *v, *priv;
     float* priv_lse;
     int mask_stride, max_mask_words;
+    bool can_extend_blocks;
     Workspace(void* buffer, flash::QsaUnionWorkspaceLayout const& l, Flash_fwd_params const& params, int segments) {
         auto* p = static_cast<int*>(buffer);
         auto* b = static_cast<char*>(buffer);
@@ -104,8 +109,8 @@ struct Workspace {
         priv = b + l.private_offset;
         priv_lse = reinterpret_cast<float*>(b + l.private_lse_offset);
         int const gqa = params.h / params.h_k;
-        int const limit = gqa == 16 ? 3584 : gqa == 12 ? 5120 : gqa == 8 ? 7168 : 8192;
-        mask_stride = (limit + 63) / 64;
+        can_extend_blocks = flash::QsaUnionWorkspaceLayout::can_extend_blocks(params);
+        mask_stride = flash::QsaUnionWorkspaceLayout::mask_words(params);
         auto const start = (reinterpret_cast<uintptr_t>(chunk_keys + params.total_q + 5LL * segments + 3) + 7) / 8 * 8;
         int64_t const available = reinterpret_cast<uintptr_t>(private_table) - start;
         bool const short_mask = params.h <= 12 * params.h_k
@@ -165,6 +170,32 @@ __device__ __forceinline__ int row_selected_count(Flash_fwd_params const& p, int
     return int(max(int64_t(0), min(int64_t(p.seqlen_k), min(count, count - (end - begin) + row - begin + 1))));
 }
 
+// Reserved after the three tile counters in the 80-word flag region.
+constexpr int ExtendBlocks = 77, InvalidKV = 78;
+
+// A masked PV tile still reads unselected values. In particular, 0 * NaN
+// would contaminate every query in the tile. Check both BF16 lanes per word.
+__device__ __forceinline__ bool nonfinite_bf16(uint4 x) {
+    auto const exponent = [] __device__(unsigned u) {
+        return (u & 0x7f80U) == 0x7f80U || (u & 0x7f800000U) == 0x7f800000U;
+    };
+    return exponent(x.x) | exponent(x.y) | exponent(x.z) | exponent(x.w);
+}
+
+__device__ __forceinline__ void check_masked_kv(Flash_fwd_params const& p, int* invalid) {
+    // This path requires contiguous pages, one physical key per query and D=256.
+    bool bad = false;
+    for (int row = int(blockIdx.x) * Warps + threadIdx.x / 32; row < p.total_q; row += int(gridDim.x) * Warps) {
+        for (int h = 0; h < p.h_k; ++h) {
+            auto const k = (row * p.k_row_stride + h * p.k_head_stride) / 8 + threadIdx.x % 32;
+            auto const v = (row * p.v_row_stride + h * p.v_head_stride) / 8 + threadIdx.x % 32;
+            bad |= nonfinite_bf16(static_cast<uint4 const*>(p.k_ptr)[k]);
+            bad |= nonfinite_bf16(static_cast<uint4 const*>(p.v_ptr)[v]);
+        }
+    }
+    if (__syncthreads_or(bad) && threadIdx.x == 0) { atomicExch(invalid, 1); }
+}
+
 __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc, int requests, Workspace w) {
     for (int row = int(blockIdx.x) * Threads + threadIdx.x; row < p.total_q; row += int(gridDim.x) * Threads) {
         w.fallback[row] = w.selected[row] = row_selected_count(p, row);
@@ -182,6 +213,27 @@ __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc
     }
     bool const any_invalid = __syncthreads_or(invalid);
     if (threadIdx.x == 0) { w.flags[0] = !any_invalid; }
+    if (w.can_extend_blocks && !loc && !any_invalid) {
+        // The table can have padding. Only read the valid prefix. The
+        // sampler chooses a route, verify_masked still checks every key.
+        constexpr int prefix = flash::QsaUnionWorkspaceLayout::csa_prefix;
+        int const row = p.total_q - 1 - int(threadIdx.x / 32) * (p.total_q / (2 * Warps) + 1);
+        int const count = row_selected_count(p, row);
+        bool const eligible = count == prefix + ((row + 1) & 3) &&
+                              row_selected_count(p, row - 1) >= prefix;
+        if (!__syncthreads_and(eligible)) { return; }
+        auto const* keys = p.page_table + int64_t(row) * p.page_table_batch_stride;
+        int const col = (threadIdx.x % 32) * (prefix / 32);
+        int64_t const first = keys[col];
+        bool const packed = !(first & 3) && keys[col + 1] == first + 1 &&
+                            keys[col + 2] == first + 2 && keys[col + 3] == first + 3;
+        bool const blocks = __syncthreads_and(packed);
+        bool const same = __all_sync(0xffffffffu, first == keys[col - p.page_table_batch_stride]);
+        int const shared = __syncthreads_count(same);
+        if (threadIdx.x == 0 && blocks && shared < Threads / 2 && row_selected_count(p, 0) == 1) {
+            w.flags[ExtendBlocks] = 1;
+        }
+    }
 }
 
 __device__ __forceinline__ int chunk_slot(int offset, int request) {
@@ -418,8 +470,8 @@ __device__ __forceinline__ void detect_prefix(PrefixParams const& p, int const* 
     if (thread == 0) { prefix = finalize ? load(d + 2) : count; }
     __syncthreads();
     int local_prefix = count;
-    int const scan_begin = subtile < 0 ? begin : begin + subtile * 16;
-    int const scan_end = subtile < 0 ? end : min(end, scan_begin + 16);
+    int const scan_begin = subtile < 0 ? begin : begin + subtile * PrefixSubtileRows;
+    int const scan_end = subtile < 0 ? end : min(end, scan_begin + PrefixSubtileRows);
     for (int row = scan_begin + warp; !finalize && row < scan_end; row += Warps) {
         int const selected = load(w.selected + row), n = min(count, selected);
         local_prefix = min(local_prefix, n);
@@ -1542,7 +1594,7 @@ __device__ __forceinline__ void masked_anchors(unsigned address, bool early = fa
             || (p.h == 8 * p.h_k && max_vis > 5120);
         bool const q38_tp2_5120 = p.h == 12 * p.h_k && p.h_k == 1 && visible0 > 1536 && max_vis <= 5120 && p.total_q <= 4096;
         bool const q38_split2048 = p.h == 12 * p.h_k && !q38_tp2_5120 && max_vis > 3840 && int64_t(p.total_q) * p.h >= 96000;
-        int const req_limit = p.h == 12 * p.h_k
+        int const req_limit = w.extend_mask ? w.mask_stride * 64 : p.h == 12 * p.h_k
             ? (q38_tp2_5120 ? 5120 : (q38_split2048 ? 2048 : (((visible0 <= 2048 || (requests > 1 && visible0 <= 3072 && int64_t(p.total_q) * p.h < 150000)) && max_vis <= 3840 && p.total_q < 12288) ? 3840 : 3584)))
             : (q4_pure_g4 ? 0 : (q4_split2048 ? 2048 : limit));
         if (early && eligible && max_vis > req_limit) { atomicOr(w.flags + 15, 1); }
@@ -1681,7 +1733,7 @@ __device__ __forceinline__ void verify_masked(unsigned address) {
             || (p.h == 8 * p.h_k && max_vis > 5120);
         bool const q38_tp2_5120 = p.h == 12 * p.h_k && p.h_k == 1 && visible0 > 1536 && max_vis <= 5120 && p.total_q <= 4096;
         bool const q38_split2048 = p.h == 12 * p.h_k && !q38_tp2_5120 && max_vis > 3840 && int64_t(p.total_q) * p.h >= 96000;
-        int const req_limit = p.h == 12 * p.h_k
+        int const req_limit = w.extend_mask ? w.mask_stride * 64 : p.h == 12 * p.h_k
             ? (q38_tp2_5120 ? 5120 : (q38_split2048 ? 2048 : (((visible0 <= 2048 || (requests > 1 && visible0 <= 3072 && int64_t(p.total_q) * p.h < 150000)) && max_vis <= 3840 && p.total_q < 12288) ? 3840 : 3584)))
             : (q4_split2048 ? 2048 : w.mask_stride * 64);
         int const visible = visible0 + row - begin;
@@ -1733,10 +1785,7 @@ __device__ __forceinline__ void verify_masked(unsigned address) {
         int const full = visible / 4, words = (full + 31) / 32;
         for (int i = lane; i < words; i += 32) { seen[i] = 0; }
         __syncwarp();
-        bool invalid = false, ordered =
-            (anchor <= INT_MAX - visible),
-            carry_valid = false;
-        unsigned previous_max = 0, carry_bits = 0;
+        bool invalid = false;
         for (int batch = 0; batch < full_tokens; batch += 256) {
             int const first = batch + lane * 4;
             int4 v0 = make_int4(0, 0, 0, 0), v1 = v0;
@@ -1761,47 +1810,18 @@ __device__ __forceinline__ void verify_masked(unsigned address) {
                 unsigned const off = unsigned(v.x) - unsigned(anchor), blk = off >> 2;
                 bool const aligned = (off & 3u) == 0u && blk < unsigned(full)
                     && (vectorized || (v.x >= anchor && v.x <= INT_MAX - 3));
-                bool const contiguous = vectorized
-                    ? (unsigned(v.y) == unsigned(v.x) + 1u && unsigned(v.z) == unsigned(v.x) + 2u && unsigned(v.w) == unsigned(v.x) + 3u)
-                    : (int64_t(v.y) == int64_t(v.x) + 1 && int64_t(v.z) == int64_t(v.x) + 2 && int64_t(v.w) == int64_t(v.x) + 3);
+                // The range check above bounds a valid block start by INT_MAX - 3.
+                bool const contiguous = unsigned(v.y) == unsigned(v.x) + 1u
+                    && unsigned(v.z) == unsigned(v.x) + 2u && unsigned(v.w) == unsigned(v.x) + 3u;
                 bool const ok = aligned && contiguous;
                 invalid |= active && !ok;
-                unsigned const prev = __shfl_up_sync(0xffffffffu, blk, 1);
-                bool const next_ordered = ordered && __all_sync(0xffffffffu,
-                    !active || (ok && (lane == 0 ? (base == 0 || blk > previous_max) : blk > prev)));
-                int const last = min(32, (full_tokens - base) / 4) - 1;
-                unsigned const first_word = __shfl_sync(0xffffffffu, blk, 0) >> 5;
-                unsigned const last_blk = __shfl_sync(0xffffffffu, blk, last);
-                unsigned const word = active ? blk >> 5 : ~0u, bit = 1u << (blk & 31u);
-                if (next_ordered) {
-                    if (carry_valid && first_word != (previous_max >> 5) && lane == 0) {
-                        seen[previous_max >> 5] = carry_bits;
-                    }
-                    unsigned acc = active ? bit : 0u;
-                    if (carry_valid && word == (previous_max >> 5)) { acc |= carry_bits; }
-                    #pragma unroll
-                    for (int d = 1; d < 32; d *= 2) {
-                        unsigned const prev_word = __shfl_up_sync(0xffffffffu, word, d);
-                        unsigned const prev_acc = __shfl_up_sync(0xffffffffu, acc, d);
-                        if (lane >= d && prev_word == word) { acc |= prev_acc; }
-                    }
-                    unsigned const next_word = __shfl_down_sync(0xffffffffu, word, 1);
-                    if (active && lane != last && next_word != word) { seen[word] = acc; }
-                    carry_bits = __shfl_sync(0xffffffffu, acc, last);
-                    carry_valid = true;
-                } else {
-                    if (carry_valid) {
-                        if (lane == 0) { seen[previous_max >> 5] = carry_bits; }
-                        __syncwarp();
-                        carry_valid = false;
-                    }
-                    if (active && ok) { invalid |= (atomicOr(seen + (blk >> 5), bit) & bit) != 0u; }
+                // The returned bit detects repeated blocks regardless of index order.
+                if (active && ok) {
+                    unsigned const bit = 1u << (blk & 31u);
+                    invalid |= (atomicOr(seen + (blk >> 5), bit) & bit) != 0u;
                 }
-                ordered = next_ordered;
-                previous_max = last_blk;
             }
         }
-        if (carry_valid && lane == 0) { seen[previous_max >> 5] = carry_bits; }
         __syncwarp();
         if (lane < count % 4) { invalid |= int64_t(__ldg(table + full_tokens + lane)) != int64_t(anchor) + 4 * full + lane; }
         if (__any_sync(0xffffffffu, invalid)) { continue; }
@@ -1810,7 +1830,9 @@ __device__ __forceinline__ void verify_masked(unsigned address) {
         } else {
             int const end = location(loc, request + 1, p.total_q);
             int const stride = (min(w.mask_stride * 64, load(mw.used_k_masked + request) + end - begin - 1) + 63) / 64;
-            int const slot = row * w.mask_stride;
+            // The bitmap stores two 16-bit words per 32-bit write. Keep
+            // odd-numbered rows aligned even for an odd number of KV tiles.
+            int const slot = row * ((w.mask_stride + 1) & ~1);
             if (slot > w.max_mask_words - stride) { continue; }
             for (int word = lane; word < (stride + 1) / 2; word += 32) {
                 uint32_t bits = word < words ? seen[word] : 0u;
@@ -2094,7 +2116,7 @@ __device__ __forceinline__ void prepare_early_masked(unsigned address) {
                 bool const q38_tp2_5120 = p.h == 12 * p.h_k && p.h_k == 1 && visible0 > 1536 && max_vis <= 5120 && p.total_q <= 4096;
                 bool const q38_split2048 = p.h == 12 * p.h_k && !q38_tp2_5120 && max_vis > 3840 && int64_t(p.total_q) * p.h >= 96000;
                 int const limit = w.mask_stride * 64;
-                int const req_limit = p.h == 12 * p.h_k
+                int const req_limit = w.extend_mask ? w.mask_stride * 64 : p.h == 12 * p.h_k
                     ? (q38_tp2_5120 ? 5120 : (q38_split2048 ? 2048 : ((visible0 <= 2048 && max_vis <= 3840 && p.total_q < 12288) ? 3840 : 3584)))
                     : (q4_pure_g4 ? 0 : (q4_split2048 ? 2048 : limit));
                 bool eligible = hi >= 0 && lo >= 0 && lo != INT_MAX && int64_t(hi) - lo < limit
@@ -2575,7 +2597,12 @@ __device__ __forceinline__ void init_masked(Flash_fwd_params const& p, int const
     m.cand_start = w.cand_start; m.cand_len = w.cand_len;
     m.chunks = w.chunks; m.sources = w.sources; m.shared = w.shared;
     m.k = w.k; m.v = w.v; m.width = width;
-    m.mask_stride = w.mask_stride; m.max_mask_words = w.max_mask_words;
+    m.extend_mask = load(w.flags + ExtendBlocks) != 0;
+    // Host launch covers both routes. Keep the upstream limit for
+    // unselected inputs even when the workspace has room for more.
+    m.mask_stride = m.extend_mask ? (p.total_q + 63) / 64
+                                  : flash::QsaUnionWorkspaceLayout::default_mask_rows(p.h / p.h_k) / 64;
+    m.max_mask_words = w.max_mask_words;
 }
 
 template<int HashSize>
@@ -2592,6 +2619,19 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
     if (w.max_mask_words && load(w.flags) && p.total_q >= 2
         && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride) {
+        // The original and extended masks can both read unselected V.
+        // Cover the full contiguous pool for either route, including on
+        // graph replays that switch back to the default mask.
+        if (int64_t(p.num_pages) * p.page_size == p.total_q &&
+            p.total_q <= flash::QsaUnionWorkspaceLayout::max_mask_rows) {
+            check_masked_kv(p, w.flags + InvalidKV);
+            grid.sync();
+            if (load(w.flags + InvalidKV)) {
+                // init_validate has already populated the full indexed fallback.
+                if (blockIdx.x == 0 && threadIdx.x == 0) { w.flags[1] = 1; w.tiles[0] = 0; }
+                return;
+            }
+        }
         init_masked(p, loc, requests, w, width, slots, s.masked);
         __syncthreads();
         prepare_early_masked(cute::cast_smem_ptr_to_uint(&s.masked));
@@ -2629,8 +2669,9 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
         return;
     }
     if (p.total_q <= 4096) {
-        for (int idx = blockIdx.x; idx < chunks * 16; idx += gridDim.x) {
-            detect_prefix<HashSize>(pp, loc, pw, set_chunks, allow_partial, idx / 16, s, idx % 16);
+        for (int idx = blockIdx.x; idx < chunks * PrefixSubtiles; idx += gridDim.x) {
+            detect_prefix<HashSize>(pp, loc, pw, set_chunks, allow_partial,
+                                    idx / PrefixSubtiles, s, idx % PrefixSubtiles);
             __syncthreads();
         }
         grid.sync();
@@ -2640,7 +2681,9 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
             if (positional) { detect_prefix<HashSize>(pp, loc, pw, set_chunks, allow_partial, group, s, -1, true); }
             __syncthreads();
             if (group < set_chunks && !load(d + 2) && load(d + 6) >= 64) {
-                prepare_set<HashSize>(pp, pw, group, positional, s);
+                // The subtile scan can overwrite hash.keys through the shared
+                // expected[] buffer, including when it scans a different group.
+                prepare_set<HashSize>(pp, pw, group, /*rebuild=*/true, s);
             }
             __syncthreads();
         }
@@ -2719,7 +2762,15 @@ void launch_prepare(Flash_fwd_params const& p, int const* loc, int requests, Wor
     CHECK_CUDA(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, qsa_union_prepare_sm89<HashSize>, Threads, 0));
     CHECK_CUDA(active > 0 ? hggcSuccess : hggcErrorInvalidConfiguration);
     int const resident_blocks = active * properties.multiProcessorCount;
-    int const blocks = resident_blocks;
+    // Idle CTAs still wait at every grid.sync(). Size for a warp pair per
+    // query, one CTA per prefix subtile and a 32-row gather tile per
+    // KV head in each workspace slot. The active run count is device-only.
+    int const query_blocks = (p.total_q - 1) / (Warps / 2) + 1;
+    int64_t const prefix_blocks = int64_t(l.num_chunks) * PrefixSubtiles;
+    int64_t const keys = std::min<int64_t>(l.kv_width, int64_t(p.num_pages) * p.page_size);
+    int64_t const kv_blocks = (keys + 31) / 32 * p.h_k * l.max_kv_slots;
+    int const blocks = std::min<int64_t>(resident_blocks,
+        std::max<int64_t>({query_blocks, prefix_blocks, kv_blocks}));
     auto params = p;
     int chunks = l.num_chunks, sets = l.max_set_chunks, width = l.kv_width, slots = l.max_kv_slots, private_width = l.private_width;
     bool allow_partial = l.max_priv_rows > 0;
