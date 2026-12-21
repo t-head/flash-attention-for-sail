@@ -13,6 +13,9 @@
 #include <cutlass/kernel_hardware_info.h>
 
 #include "utils.h"
+#if defined(USE_PPU)
+#include "flash_bwd_dispatch.h"
+#endif
 
 namespace flash {
 
@@ -83,6 +86,10 @@ public:
 
     // Kernel level shared memory storage
     struct SharedStorageNoScheduler {
+#if defined(USE_PPU) && USE_AIU
+        // Only GQA uses the FP32 accumulation epilogue.
+        static constexpr bool GQA = std::is_same_v<typename CollectiveEpilogue::Element, float>;
+#endif
         struct CUTE_ALIGNAS(128) TensorStorage {
             union {
                 typename CollectiveMainloop::TensorStorage mainloop;
@@ -157,6 +164,29 @@ public:
     // Computes the kernel launch grid shape based on runtime parameters
     static dim3
     get_grid_shape(Params const& params) {
+        if constexpr (CollectiveMainloop::TightDetLock && !Is_causal) {
+            // Spread long ordered loops over fewer heads at once for Q/dO
+            // reuse. Each head still visits K tiles in increasing order.
+            int64_t const batches = params.mainloop.cu_seqlens_q ? params.scheduler.num_batch : 1;
+            int64_t const rows = get<0>(params.mainloop.shape_Q);
+            if (!params.mainloop.seqused_q && rows >= batches * 2048) {
+                // Long dense grids can reuse Q and dO across more K tiles.
+                // Leave short KV and low head-count grids wide to avoid stalls.
+                bool const long_dense = !Varlen && params.scheduler.num_head >= 16
+                    && rows >= 28672 && params.scheduler.num_blocks >= 224;
+                // In long packed MHA, keep adjacent K tiles on the same
+                // two heads. Preserve the wider layout for short segments
+                // and the original batch dimension and per-head lock order.
+                bool const long_packed = Varlen && batches > 1
+                    && !std::is_same_v<typename CollectiveEpilogue::Element, float>
+                    && params.mainloop.cu_seqlens_k && !params.mainloop.seqused_k
+                    && params.scheduler.num_head >= 16 && rows >= batches * 16384
+                    && params.scheduler.num_blocks >= 192;
+                bool const narrow = long_dense || long_packed || rows >= batches * 49152;
+                int const group = narrow || (params.scheduler.num_head % 4 != 0 && rows >= batches * 16384) ? 2 : 4;
+                return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count, group);
+            }
+        }
         return TileScheduler::get_grid_shape(params.scheduler, params.hw_info.cu_count);
     }
 
@@ -217,5 +247,109 @@ public:
     }
 
 };
+
+#if defined(USE_PPU)
+// A column tile belongs to one CTA or two consecutive ranges of Q rows.
+// The suffix continues with unscaled FP32 dK/dV so its MMA sequence is
+// identical to the unsplit column tile. Every dQ contribution remains
+// independent. The two CTAs exchange a flag once each. The second
+// arrival owns the remaining rows and is the only writer of dK and dV.
+template <class Kernel>
+struct FlashAttnBwdQSegments : Kernel {
+    CUTLASS_DEVICE void operator()(typename Kernel::Params const& params, char* smem_buf) {
+        using Layout = Hd128BwdWorkspace;
+        using Tile = typename Kernel::TileShape_MNK;
+        static_assert(get<0>(Tile{}) == 64 && get<1>(Tile{}) == 128 && get<2>(Tile{}) == 128);
+        static_assert(!Kernel::dKV_swapAB && Kernel::MaxThreadsPerBlock == 256);
+        int const cols = params.scheduler.num_blocks;
+        int const tasks = params.scheduler.num_head * cols;
+        bool const suffix = int(blockIdx.x) >= tasks;
+        int const pos = suffix ? int(blockIdx.x) - tasks : int(blockIdx.x);
+        bool const part = pos < Layout::kPieces;
+        int const rows = 1 + (get<0>(params.mainloop.shape_Q) - 1) / 64;
+        // A CU admits two CTAs. On longer grids, let both slots
+        // release their prefixes together before the partial wave.
+        static_assert(Layout::kPieces % 2 == 0);
+        int const shift = tasks > 2 * Layout::kWidth && rows >= 768 ? 1 : 0;
+        int const prefix = part ? max(1, int(int64_t(rows) * ((pos >> shift) + 1)
+                                      / ((Layout::kPieces >> shift) + 1))) : 0;
+        int* flag = params.mainloop.dq_semaphore + (part ? pos : 0);
+        if (suffix) {
+            // Seeing a one acquires all FP32 stores from the prefix. A zero
+            // delegates the suffix to the still-running prefix instead.
+            int* ready = reinterpret_cast<int*>(smem_buf);
+            if (threadIdx.x == 0) {
+                int const old = atomicExch(flag, 1);
+                __threadfence();
+                *ready = old == 1;
+            }
+            __syncthreads();
+            bool const claimed = *ready;
+            __syncthreads();
+            if (!claimed) { return; }
+        }
+        float* carry = part ? reinterpret_cast<float*>(params.mainloop.dq_semaphore
+            + Layout::kHeader + pos * Layout::kWords) : nullptr;
+        auto& shared = *reinterpret_cast<typename Kernel::SharedStorage*>(smem_buf);
+        typename Kernel::CollectiveMainloop mainloop;
+        typename Kernel::TiledMmadKV mma;
+        Tensor dk = partition_fragment_C(mma, select<1, 2>(Tile{}));
+        Tensor dv = partition_fragment_C(mma, select<1, 2>(Tile{}));
+        cute::tuple<int32_t, int32_t, int32_t> coord = {pos % cols, pos / cols, 0};
+        int const cut = suffix ? -prefix : prefix;
+        bool complete = mainloop.template mma<true>(params.mainloop, dk, dv, threadIdx.x,
+                                    coord, shared, cut, carry, flag);
+        if (complete) {
+            typename Kernel::CollectiveEpilogue epilogue;
+            epilogue.store(params.epilogue, dk, dv, shared, mma, threadIdx.x, coord);
+        }
+    }
+};
+#endif
+
+
+#ifdef USE_PPU
+// One CTA per K tile and batch/head. A private dQ plane removes the
+// cross-CTA dependency. dK and dV still follow the original Q loop.
+template <class Kernel>
+struct FlashAttnBwdPrivateDQ : Kernel {
+    CUTLASS_DEVICE void operator()(typename Kernel::Params const& params, char* smem_buf) {
+        using Tile = typename Kernel::TileShape_MNK;
+        static_assert(!Kernel::dKV_swapAB);
+        auto& shared = *reinterpret_cast<typename Kernel::SharedStorage*>(smem_buf);
+        typename Kernel::CollectiveMainloop mainloop;
+        typename Kernel::TiledMmadKV mma;
+        Tensor dk = partition_fragment_C(mma, select<1, 2>(Tile{}));
+        Tensor dv = partition_fragment_C(mma, select<1, 2>(Tile{}));
+        cute::tuple<int32_t, int32_t, int32_t> coord = {int(blockIdx.x), int(blockIdx.y), int(blockIdx.z)};
+        if (mainloop.template mma<false, true>(params.mainloop, dk, dv, threadIdx.x, coord, shared)) {
+            typename Kernel::CollectiveEpilogue epilogue;
+            epilogue.store(params.epilogue, dk, dv, shared, mma, threadIdx.x, coord);
+        }
+    }
+};
+
+// Preserve the public, unscaled accumulator as well as the usual conversion.
+template <class Arch>
+struct ReducePrivateDQ {
+    using ArchTag = Arch;
+    static constexpr int MaxThreadsPerBlock = 128;
+    static constexpr int MinBlocksPerMultiprocessor = 1;
+    struct Params {
+        float const* planes;
+        float* out;
+        int words, count;
+    };
+    CUTLASS_DEVICE void operator()(Params const& p, char*) {
+        int const i = blockIdx.x * MaxThreadsPerBlock + threadIdx.x;
+        float value = 0.f;
+        #pragma unroll 16
+        for (int n = 0; n < p.count; ++n) {
+            value = __fadd_rn(value, p.planes[n * p.words + i]);
+        }
+        p.out[i] = value;
+    }
+};
+#endif
 
 } // namespace flash

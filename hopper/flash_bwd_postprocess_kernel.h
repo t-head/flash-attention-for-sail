@@ -44,6 +44,11 @@ public:
 
     static constexpr int kBlockM = get<0>(TileShape_MK{});
     static constexpr int kHeadDim = get<1>(TileShape_MK{});
+#if defined(USE_PPU) && (!defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150)
+    static constexpr bool Direct = ArchTag::kMinComputeCapability == 89 && kHeadDim == 128 && (kBlockM == 64 || kBlockM == 128);
+#else
+    static constexpr bool Direct = false;
+#endif
     static_assert(!IsSm90 || kNThreads % cutlass::NumThreadsPerWarpGroup == 0, "kNThreads must be a multiple of NumThreadsPerWarpGroup");
     static constexpr int NumdQWarpGgroups = kNThreads / cutlass::NumThreadsPerWarpGroup;
     using R2SLayoutAtomdQaccum = std::conditional_t<
@@ -114,7 +119,7 @@ public:
                   "Defer_CVT_HeaddimSwap assumes 8 elements per thread and 32 threads per row");
 
     struct CUTE_ALIGNAS(128) SharedStorage {
-        cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+        cute::array_aligned<ElementAccum, Direct ? 1 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
 #ifndef FLASHATTENTION_DISABLE_SM90
         alignas(16) cutlass::arch::ClusterTransactionBarrier barrier_dQaccum;
@@ -142,6 +147,21 @@ public:
     };
 
     // Kernel entry point API
+    static constexpr bool PairKV = Direct && kBlockM == 128;
+    using QueryKernel = FlashAttnBwdPostprocessConvertdQ<Shape<_64, _128>, Element,
+        ElementAccum, ArchTag, kNThreads, TiledMma, dQ_swapAB>;
+    struct NoPartner {};
+    // Reuse the query conversion for the Q prefix, with the same number of
+    // threads. Keys and values share shapes, but not necessarily output strides.
+    struct Partner {
+        ElementAccum const* accum;
+        Element* output;
+        StridedQ stride;
+        int q_blocks, ratio;
+        typename QueryKernel::Params q;
+    };
+    using Extra = std::conditional_t<PairKV, Partner, NoPartner>;
+
     struct Params {
         ElementAccum const* ptr_dQaccum;
         ShapedQaccum const shape_dQaccum;
@@ -152,12 +172,13 @@ public:
         float const softmax_scale;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        [[no_unique_address]] Extra partner{};
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
     static
     Params
-    to_underlying_arguments(Arguments const& args) {
+    to_underlying_arguments(Arguments const& args, Extra extra = {}) {
         return {
             args.ptr_dQaccum,
             args.shape_dQaccum,
@@ -167,14 +188,17 @@ public:
             args.stride_dQ,
             args.softmax_scale,
             args.cu_seqlens,
-            args.seqused
+            args.seqused, extra
         };
     }
 
     CUTLASS_DEVICE
     void
     operator()(Params const& params, char* smem_buf) {
+        convert(params, smem_buf, blockIdx.x, blockIdx.y);
+    }
 
+    CUTLASS_DEVICE void convert(Params const& params, char* smem_buf, int tile, int head) {
         static constexpr int kBlockM = get<0>(TileShape_MK{});
         SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
 
@@ -184,9 +208,27 @@ public:
         Tensor sdQt = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQt{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
+        int m_block = tile;
+        int const bidh = head;
         int const bidb = blockIdx.z;
+
+        // The query prefix uses 64-row tiles. Each K or V tile holds 128 rows.
+        bool second = false;
+        if constexpr (PairKV) {
+            if (params.partner.output) {
+                static_assert(QueryKernel::SharedStorageSize <= SharedStorageSize);
+                auto const& extra = params.partner;
+                if (tile < extra.q_blocks) {
+                    int const q_tile = tile / extra.ratio;
+                    int const q_head = bidh * extra.ratio + tile % extra.ratio;
+                    QueryKernel{}.convert(extra.q, smem_buf, q_tile, q_head);
+                    return;
+                }
+                m_block -= extra.q_blocks;
+                second = m_block & 1;
+                m_block >>= 1;
+            }
+        }
 
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
         bool const is_varlen = params.cu_seqlens;
@@ -195,42 +237,49 @@ public:
         // Step 1: load dQaccum from gmem to smem
         Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                       params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
-        Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
-#ifndef FLASHATTENTION_DISABLE_SM90
-        if constexpr (IsSm90) {  // Use BulkCopy
-            static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
-            auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
-            // if (thread0()) { print(gdQaccum); printf("\n"); print(sdQaccum_flat); printf("\n"); }
-            if (thread_idx == 0) {
-                shared_storage.barrier_dQaccum.init(1 /*numThreads*/);
-                shared_storage.barrier_dQaccum.arrive_and_expect_tx(TmaTransactionBytesdQaccum);
-                copy(bulk_copy.with(*reinterpret_cast<uint64_t*>(&shared_storage.barrier_dQaccum)), gdQaccum, sdQaccum_flat);
+        if constexpr (PairKV) {
+            if (second) {
+                mdQaccum = make_tensor(make_gmem_ptr(params.partner.accum),
+                                      params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
             }
-            __syncthreads();
-            shared_storage.barrier_dQaccum.wait(0);
-        } else {
-            G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
-            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
-            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
-            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
-            __syncthreads();
         }
+        Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
+        if constexpr (!Direct) {
+#ifndef FLASHATTENTION_DISABLE_SM90
+            if constexpr (IsSm90) {  // Use BulkCopy
+                static constexpr uint32_t TmaTransactionBytesdQaccum = static_cast<uint32_t>(size(SmemLayoutdQaccumFlat{}) * cute::sizeof_bits_v<ElementAccum> / 8);
+                auto bulk_copy = Copy_Traits<SM90_BULK_COPY_AUTO>{};
+                // if (thread0()) { print(gdQaccum); printf("\n"); print(sdQaccum_flat); printf("\n"); }
+                if (thread_idx == 0) {
+                    shared_storage.barrier_dQaccum.init(1 /*numThreads*/);
+                    shared_storage.barrier_dQaccum.arrive_and_expect_tx(TmaTransactionBytesdQaccum);
+                    copy(bulk_copy.with(*reinterpret_cast<uint64_t*>(&shared_storage.barrier_dQaccum)), gdQaccum, sdQaccum_flat);
+                }
+                __syncthreads();
+                shared_storage.barrier_dQaccum.wait(0);
+            } else {
+                G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+                auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+                Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+                Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+                cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+                __syncthreads();
+            }
 #else
-        G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
-            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
-            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
-            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
-            __syncthreads();
+            G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
+                auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+                Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
+                Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
+                cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
+                __syncthreads();
 #endif
+        }
 
-        // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
-
-        // Step 2: Load dQaccum from smem to register, then convert fp32 -> fp16/bf16
+        // The direct path reads the same flat layout into registers from
+        // global memory. Both paths use the same scaling and conversion.
         R2STiledCopydQaccum s2r_tiled_copy_dQaccum;
         auto s2r_thr_copy_dQaccum = s2r_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-        Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(sdQaccum);
+        Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(cute::conditional_return<Direct>(gdQaccum, sdQaccum));
         TiledMma tiled_mma_dQ;
         Tensor taccdQrdQaccum = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 1, !dQ_swapAB ? 1 : 0>(TileShape_MK{}));
         // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(tiled_mma_dQ); printf("\n"); }
@@ -258,6 +307,12 @@ public:
 
         // Step 4: Copy dQ from smem to register to prepare for coalesced write to gmem
         Tensor mdQ = make_tensor(make_gmem_ptr(params.ptr_dQ), params.shape_dQ, params.stride_dQ)(_, _, bidh, !is_varlen ? bidb : 0);
+        if constexpr (PairKV) {
+            if (second) {
+                mdQ = make_tensor(make_gmem_ptr(params.partner.output), params.shape_dQ,
+                                 params.partner.stride)(_, _, bidh, !is_varlen ? bidb : 0);
+            }
+        }
         Tensor gdQ = local_tile(domain_offset(make_coord(seqlen_info.offset, _0{}), mdQ), TileShape_MK{}, make_coord(m_block, _0{}));  // (M, K)
         GmemTiledCopy gmem_tiled_copy_dQ;
         auto gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_thread_slice(thread_idx);

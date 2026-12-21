@@ -103,6 +103,17 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         params.seqused_q
     };
     typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
+#ifdef USE_PPU
+    if constexpr (PreprocessKernel::Hd128 && !Varlen && GQA && kBlockN == 128) {
+        auto& init = preprocess_params.init_kv;
+        init.k = static_cast<cute::uint128_t*>(params.dk_accum_ptr);
+        init.v = static_cast<cute::uint128_t*>(params.dv_accum_ptr);
+        init.vectors = params.kv_init_rows * sizeof(float) * kHeadDim / sizeof(cute::uint128_t);
+        init.dk_flag = params.deterministic ? params.dk_semaphore : nullptr;
+        init.dv_flag = params.deterministic ? params.dv_semaphore : nullptr;
+        init.flag_count = params.deterministic ? params.kv_init_rows / kBlockN : 0;
+    }
+#endif
     int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
     dim3 grid_m(num_m_block, params.h, params.b);
     cutlass::kernel_launch<PreprocessKernel>(grid_m, PreprocessKernel::MaxThreadsPerBlock, PreprocessKernel::SharedStorageSize, stream, preprocess_params, false /*launch_with_pdl*/);
@@ -157,6 +168,18 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #endif
 #endif
 
+    auto* dq_storage = static_cast<ElementAccum*>(params.dq_accum_ptr);
+#ifdef USE_PPU
+    using Workspace = flash::Hd128BwdWorkspace;
+    constexpr bool CanSeparateDQ = Hd128Sm89Det && !Varlen && !Is_causal && !GQA;
+    bool separate_dq = false;
+    if constexpr (CanSeparateDQ) {
+        separate_dq = Workspace::plane_words(params, Arch) > 0;
+        if (separate_dq) {
+            dq_storage = reinterpret_cast<ElementAccum*>(params.dq_semaphore + Workspace::kHeader);
+        }
+    }
+#endif
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
         {seqlen_q, params.d, params.h, batch_q},  // shape_Q
@@ -170,7 +193,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         static_cast<Element const*>(params.do_ptr),
         {seqlen_q, params.dv, params.h, batch_q},  // shape_dO
         {params.do_row_stride, _1{}, params.do_head_stride, !is_varlen_q ? params.do_batch_stride : 0},  // stride_dO
-        static_cast<ElementAccum*>(params.dq_accum_ptr),
+        dq_storage,
         {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
         {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0}, // stride_dQaccum
         static_cast<float*>(params.softmax_lse_log2_ptr),
@@ -278,10 +301,48 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             grid_dims, cluster_dims, block_dims, smem_size, stream, kernel, kernel_params, false /*launch_with_pdl*/);
 #endif
     } else {
-        if (smem_size >= 48 * 1024) {
-            CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<AttnKernel>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+#if defined(USE_PPU)
+        bool launched = false;
+        if constexpr (CanSeparateDQ) {
+            if (separate_dq) {
+                using Base = flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>;
+                using Kernel = flash::enable_sm89<flash::FlashAttnBwdPrivateDQ<Base>>;
+                CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<Kernel>,
+                                                hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+                dim3 const work(num_blocks_n, params.h, params.b);
+                cutlass::kernel_launch<Kernel>(work, block_dims, smem_size, stream, kernel_params, false);
+                CHECK_CUDA_KERNEL_LAUNCH();
+                using Reduce = flash::enable_sm89<flash::ReducePrivateDQ<ArchTag>>;
+                int const words = params.seqlen_q_rounded * 128 * params.h * params.b;
+                typename Reduce::Params args {
+                    dq_storage, static_cast<float*>(params.dq_accum_ptr), words, num_blocks_n
+                };
+                cutlass::kernel_launch<Reduce>(dim3(words / Reduce::MaxThreadsPerBlock),
+                    dim3(Reduce::MaxThreadsPerBlock), 0, stream, args, false);
+                launched = true;
+            }
         }
-        cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/);
+        if constexpr (Arch == 89 && !GQA && !Deterministic && !Varlen && !Is_causal && !Is_local &&
+                      !Has_softcap && kHeadDim == 128 && kBlockM == 64 && kBlockN == 128) {
+            if (Workspace::split_q(params, Arch)) {
+                using Base = flash::FlashAttnBwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>;
+                using Kernel = flash::enable_sm89<flash::FlashAttnBwdQSegments<Base>>;
+                CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<Kernel>,
+                                                hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+                constexpr unsigned parts = Workspace::kPieces;
+                dim3 const work(params.h * num_blocks_n + parts, 1, 1);
+                cutlass::kernel_launch<Kernel>(work, block_dims, smem_size, stream, kernel_params, false);
+                launched = true;
+            }
+        }
+        if (!launched)
+#endif
+        {
+            if (smem_size >= 48 * 1024) {
+                CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<AttnKernel>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+            }
+            cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/);
+        }
     }
     CHECK_CUDA_KERNEL_LAUNCH();
 
@@ -308,9 +369,11 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     if (smem_size_postprocess >= 48 * 1024) {
         CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKernel>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
     }
-    cutlass::kernel_launch<PostprocessKernel>(grid_m_postprocess, PostprocessKernel::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_params, false /*launch_with_pdl*/);
-    CHECK_CUDA_KERNEL_LAUNCH();
-
+    auto launch_dq = [&] {
+        cutlass::kernel_launch<PostprocessKernel>(grid_m_postprocess, PostprocessKernel::MaxThreadsPerBlock,
+            smem_size_postprocess, stream, postprocess_params, false /*launch_with_pdl*/);
+        CHECK_CUDA_KERNEL_LAUNCH();
+    };
     if constexpr (GQA) {
         using TileShape_NK = cute::Shape<Int<kBlockN>, Int<kHeadDim>>;
         using PostprocessKerneldKV = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_NK, Element, ElementAccum, ArchTag,
@@ -351,10 +414,51 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         if (smem_size_postprocess >= 48 * 1024) {
             CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKerneldKV>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
         }
+#ifdef USE_PPU
+        if constexpr (PostprocessKerneldKV::PairKV && !Varlen) {
+            static_assert(std::is_same_v<PostprocessKernel, typename PostprocessKerneldKV::QueryKernel>);
+            if (params.kv_init_rows > 0) {
+                int const ratio = params.h / params.h_k;
+                int64_t const q_blocks = int64_t(num_m_block_postprocess) * ratio;
+                // The separate launches have a defined order even for overlapping
+                // caller buffers. Only combine disjoint, possibly strided outputs.
+                uintptr_t const q = reinterpret_cast<uintptr_t>(params.dq_ptr);
+                uintptr_t const k = reinterpret_cast<uintptr_t>(params.dk_ptr);
+                uintptr_t const v = reinterpret_cast<uintptr_t>(params.dv_ptr);
+                auto span = [&](int rows, int heads, int64_t sb, int64_t sr, int64_t sh) {
+                    return sizeof(Element) * ((params.b - 1) * sb + (rows - 1) * sr
+                                                + (heads - 1) * sh + kHeadDim);
+                };
+                auto separate = [](uintptr_t x, size_t xs, uintptr_t y, size_t ys) {
+                    return x < y ? y - x >= xs : x - y >= ys;
+                };
+                size_t const qs = span(params.seqlen_q, params.h, params.dq_batch_stride, params.dq_row_stride, params.dq_head_stride);
+                size_t const ks = span(params.seqlen_k, params.h_k, params.dk_batch_stride, params.dk_row_stride, params.dk_head_stride);
+                size_t const vs = span(params.seqlen_k, params.h_k, params.dv_batch_stride, params.dv_row_stride, params.dv_head_stride);
+                if (q_blocks + 2LL * num_n_block_postprocess < (1LL << 30)
+                    && separate(q, qs, k, ks) && separate(q, qs, v, vs) && separate(k, ks, v, vs)) {
+                    // One x-grid covers Q heads sharing this KV head, followed by
+                    // interleaved K and V tiles. The conversion math is unchanged.
+                    auto all = PostprocessKerneldKV::to_underlying_arguments(postprocess_dK_args, {
+                        postprocess_dV_params.ptr_dQaccum, postprocess_dV_params.ptr_dQ,
+                        postprocess_dV_params.stride_dQ, int(q_blocks), ratio, postprocess_params
+                    });
+                    grid_n_postprocess.x = q_blocks + 2 * num_n_block_postprocess;
+                    cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock,
+                        smem_size_postprocess, stream, all, false);
+                    CHECK_CUDA_KERNEL_LAUNCH();
+                    return;
+                }
+            }
+        }
+#endif
+        launch_dq();
         cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_dK_params, false /*launch_with_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
         cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_dV_params, false /*launch_with_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
+    } else {
+        launch_dq();
     }
 
 }

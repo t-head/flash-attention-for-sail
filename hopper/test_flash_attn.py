@@ -1453,3 +1453,189 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+@pytest.mark.skipif(
+    DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
+    reason="requires backward and HD128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize(
+    "batch,nq,nk,h,hk,ordered",
+    [
+        (2, 81, 31, 8, 8, False),
+        (1, 3073, 507, 24, 24, False),
+        (1, 4097, 512, 40, 40, False),
+        (1, 8192, 1025, 14, 14, False),
+        (4, 251, 511, 32, 16, False),
+        (4, 251, 513, 32, 16, True),
+        (1, 63, 9855, 1, 1, True),
+        (2, 129, 4609, 2, 2, True),
+        (1, 9088, 9088, 1, 1, True),
+        (1, 8531, 3200, 3, 3, True),
+    ],
+)
+def test_flash_attn_hd128_backward_replay(
+    batch, nq, nk, h, hk, ordered, dtype
+):
+    torch.manual_seed(541)
+    # Exercise padded row strides, partial tiles and short cross-attention.
+    q, dout = torch.randn(
+        batch, nq, 2, h, 128, device="cuda", dtype=dtype
+    ).unbind(2)
+    k = torch.randn(batch, nk, hk, 128, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    out, lse = flash_attn_func(q, k, v, return_attn_probs=True)[:2]
+
+    def backward():
+        return torch.ops.flash_attn_3.bwd(
+            dout, q, k, v, out, lse, softmax_scale=128**-0.5,
+            deterministic=ordered,
+        )[:3]
+
+    eager = backward()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        grads = backward()
+    graph.replay()
+    refs = [x.float().requires_grad_() for x in (q, k, v)]
+    expected, _ = attention_ref(*refs)
+    ref_grads = torch.autograd.grad(expected, refs, dout.float())
+    for i, (g, r, ref) in enumerate(zip(grads, eager, ref_grads)):
+        if ordered or (h == hk and (i > 0 or nk == 31)):
+            assert torch.equal(g.view(torch.int16), r.view(torch.int16))
+        assert (g.float() - ref).norm() < 0.02 * ref.norm()
+    # A second replay must clear every partial sum and synchronization flag.
+    dout.zero_()
+    graph.replay()
+    for g in grads:
+        assert g.count_nonzero().item() == 0
+
+
+@pytest.mark.skipif(
+    not getattr(torch.version, "sail", None)
+    or cuda_cap != 89 or DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
+    reason="requires SM89 HD128 backward",
+)
+def test_flash_attn_hd128_bf16_backward_product_order():
+    # One key makes the attention output equal to V on every row.
+    q = torch.zeros(1, 65, 2, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros_like(q[:, :1])
+    v = torch.zeros_like(k)
+    v[..., 0] = -(2.0**120)
+    v[..., 1] = 2.0**120
+    out, lse = flash_attn_func(q, k, v, return_attn_probs=True)[:2]
+    assert torch.equal(out, v.expand_as(out))
+
+    # The first product would overflow if rounded in isolation. The FMA
+    # adds the second product before rounding, so the sum stays finite.
+    dout = torch.zeros_like(out)
+    dout[..., 0] = 256.0
+    dout[..., 1] = 128.0
+    dp = torch.ops.flash_attn_3.bwd(
+        dout, q, k, v, out, lse, softmax_scale=128**-0.5
+    )[3]
+    assert (dp[..., :65] == -(2.0**127)).all().item()
+
+
+@pytest.mark.skipif(
+    not getattr(torch.version, "sail", None)
+    or cuda_cap != 89 or DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
+    reason="requires SM89 HD128 backward",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("kv_heads", [8, 16])
+def test_flash_attn_hd128_long_head_groups(dtype, kv_heads):
+    # Keep O and LSE fixed. Splitting on a KV head boundary changes the
+    # grid grouping while preserving the order of every FP32 reduction.
+    torch.manual_seed(627)
+    q = torch.randn(1, 28672, 16, 128, device="cuda", dtype=dtype)
+    k = torch.randn(1, 28545, kv_heads, 128, device="cuda", dtype=dtype)
+    v, dout = torch.randn_like(k), torch.randn_like(q)
+    out, lse = flash_attn_func(q, k, v, return_attn_probs=True)[:2]
+
+    def backward(start, stop):
+        group = 16 // kv_heads
+        h, hk = slice(start, stop), slice(start // group, stop // group)
+        return torch.ops.flash_attn_3.bwd(
+            dout[:, :, h], q[:, :, h], k[:, :, hk], v[:, :, hk],
+            out[:, :, h], lse[:, h].contiguous(),
+            softmax_scale=128**-0.5, deterministic=True,
+        )[:3]
+
+    whole = backward(0, 16)
+    left, right = backward(0, 8), backward(8, 16)
+    for grad, a, b in zip(whole, left, right):
+        expected = torch.cat((a, b), dim=2)
+        assert torch.equal(grad.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not getattr(torch.version, "sail", None)
+    or cuda_cap != 89 or DISABLE_BACKWARD or 128 not in COMPILED_HDIMS,
+    reason="requires SM89 HD128 backward",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+def test_flash_attn_hd128_long_query_segments(dtype):
+    # 256 K tiles leave a partial fourth wave. With uniform attention,
+    # each marked query contributes exactly 1/1024 to every row of dV.
+    nq, nk, h = 49153, 1024, 32
+    q = torch.zeros(1, nq, h, 128, device="cuda", dtype=dtype)
+    k = torch.zeros(1, nk, h, 128, device="cuda", dtype=dtype)
+    v, out, dout = (
+        torch.zeros_like(k), torch.zeros_like(q), torch.zeros_like(q)
+    )
+    lse = torch.full(
+        (1, h, nq), math.log(nk), device="cuda", dtype=torch.float32
+    )
+
+    def backward():
+        return torch.ops.flash_attn_3.bwd(
+            dout, q, k, v, out, lse, softmax_scale=128**-0.5
+        )[:3]
+
+    backward()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dq, dk, dv = backward()
+    # Cover both ends of the split, including the single-row final tile.
+    for stride in (448, 640):
+        dout.zero_()
+        marked = dout[:, :-1:stride]
+        marked.fill_(1)
+        dout[:, -1].fill_(1)
+        graph.replay()
+        assert dq.count_nonzero().item() == dk.count_nonzero().item() == 0
+        assert (dv == (marked.shape[1] + 1) / nk).all().item()
+
+
+@pytest.mark.skipif(
+    DISABLE_BACKWARD or 128 not in COMPILED_HDIMS
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires varlen HD128 backward",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
+def test_flash_attn_hd128_long_packed_backward(dtype):
+    # Straddle a tile boundary between segments. Only the second contributes.
+    torch.manual_seed(191)
+    lengths = (8191, 24577)
+    cu = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
+    qkv = [
+        torch.randn(sum(lengths), 16, 128, device="cuda", dtype=dtype, requires_grad=True)
+        for _ in range(3)
+    ]
+    out = flash_attn_varlen_func(*qkv, cu, cu, max(lengths), max(lengths), deterministic=True)
+    dout = torch.randn_like(out)
+    dout[:lengths[0]].zero_()
+    first = torch.autograd.grad(out, qkv, dout, retain_graph=True)
+    second = torch.autograd.grad(out, qkv, dout)
+    for a, b in zip(first, second):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+        assert a[:lengths[0]].count_nonzero().item() == 0
+        assert a[lengths[0]:].count_nonzero().item() > 0

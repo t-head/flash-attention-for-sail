@@ -64,11 +64,15 @@ public:
     }
 
     static dim3
-    get_grid_shape(Params const& params, int num_sm) {
+    get_grid_shape(Params const& params, int num_sm, int group = 0) {
         if constexpr (HeadInner) {
             static_assert(!Split);
             if (params.num_blocks <= 65535) {
                 if constexpr (BatchOuter) {
+                    if (group && params.num_head > group && params.num_head % group == 0 && params.num_head / group <= 65535) {
+                        return {uint32_t(params.num_blocks * group), uint32_t(params.num_head / group),
+                                uint32_t(params.num_batch)};
+                    }
                     return {uint32_t(params.num_head), uint32_t(params.num_blocks), uint32_t(params.num_batch)};
                 }
                 return {uint32_t(params.num_head), uint32_t(params.num_batch), uint32_t(params.num_blocks)};
@@ -108,7 +112,17 @@ public:
         if constexpr (HeadInner) {
             if (params.num_blocks <= 65535) {
                 if constexpr (BatchOuter) {
-                    work_info = {int(blockIdx.y), int(blockIdx.x), int(blockIdx.z), 0};
+                    // Both grids visit K tiles in order per head, and heads in
+                    // order per K tile. Equal grid shapes use the original map.
+                    if (gridDim.x == params.num_head) {
+                        work_info = {int(blockIdx.y), int(blockIdx.x), int(blockIdx.z), 0};
+                    } else {
+                        bool const pairs = gridDim.y * 2 == params.num_head;
+                        int const head = pairs ? int(blockIdx.y) * 2 + int(blockIdx.x % 2)
+                                               : int(blockIdx.y) * 4 + int(blockIdx.x % 4);
+                        int const tile = pairs ? int(blockIdx.x / 2) : int(blockIdx.x / 4);
+                        work_info = {tile, head, int(blockIdx.z), 0};
+                    }
                 } else {
                     work_info = {int(blockIdx.z), int(blockIdx.x), int(blockIdx.y), 0};
                 }

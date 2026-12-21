@@ -18,6 +18,9 @@
 #include <limits>
 #include <cutlass/numeric_types.h>
 #include "flash.h"
+#if defined(USE_PPU)
+#include "flash_bwd_dispatch.h"
+#endif
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
 #include "qsa/union_launch.h"
@@ -2556,6 +2559,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_lse_log2 = torch::empty({num_heads, total_q_padded_rounded}, opts.dtype(at::kFloat));
     }
     at::Tensor dq_accum, dk_accum, dv_accum;
+    int kv_init_rows = 0;
+#if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_HDIM128)
+    // At most 16 MiB per accumulator. Each 512-thread preprocessing block
+    // can also clear up to one 64 x 128 tile of each dense GQA buffer.
+    int const bwd_arch = ARCH_SWITCH(arch, Arch, [&] { return Arch; });
+    if (bwd_arch == 89 && head_size == 128 && head_size_v == 128 && head_size_rounded == 128
+        && !is_varlen && batch_size > 0 && num_heads_k > 0 && num_heads_k != num_heads
+        && seqlen_q > 0 && seqlen_k > 0 && kBlockM == 64 && kBlockN == 128) {
+        int64_t const rows = int64_t(num_heads_k) * seqlen_k_rounded;
+        if (rows <= 32768 / batch_size && rows <= int64_t(num_heads) * seqlen_q_rounded) {
+            kv_init_rows = int(rows) * batch_size;
+        }
+    }
+#endif
+    auto allocate_kv = [&](at::IntArrayRef shape, at::TensorOptions const& options) {
+        return kv_init_rows ? torch::empty(shape, options) : torch::zeros(shape, options);
+    };
     if (!is_varlen) {
         dq_accum = torch::empty({batch_size, num_heads, seqlen_q_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     } else {
@@ -2563,15 +2583,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     }
     if (num_heads_k != num_heads) {  // MQA / GQA
         if (!is_varlen) {
-            dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
-            dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
+            dk_accum = allocate_kv({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
+            dv_accum = allocate_kv({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
         } else {
             dk_accum = torch::zeros({num_heads_k, total_k_padded_rounded, head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({num_heads_k, total_k_padded_rounded, head_size_v_rounded}, opts.dtype(at::kFloat));
         }
     }
 
-    Flash_bwd_params params;
+    Flash_bwd_params params{};
     set_params_dgrad(params,
                      batch_size,
                      seqlen_q, seqlen_k,
@@ -2605,22 +2625,39 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 
     // auto tile_count_semaphore = (params.is_causal || params.is_local) ? torch::zeros({1}, opts.dtype(torch::kInt32)) : torch::empty({1}, opts.dtype(torch::kInt32));
     // params.tile_count_semaphore = tile_count_semaphore.data_ptr<int>();
+#ifdef USE_PPU
+    params.kv_init_rows = kv_init_rows;
+#endif
     // Will be zero'ed out in the backward preprocess kernel
     int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
     int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
     bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
         && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
-    at::Tensor dq_semaphore = use_cursor
-        ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
-        : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
+    at::Tensor dq_semaphore;
+#if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_HDIM128)
+    // The preprocess pass initializes the first flags. In the default
+    // case only the first kPieces are live once that pass has finished.
+    using Workspace = flash::Hd128BwdWorkspace;
+    int const extra = Workspace::split_q(params, bwd_arch)
+        ? Workspace::kStorage : Workspace::plane_words(params, bwd_arch);
+    if (extra > 0) {
+        int64_t const words = std::max<int64_t>(int64_t(m_blocks) * num_heads * batch_size, extra);
+        dq_semaphore = torch::empty({words}, opts.dtype(torch::kInt32));
+    } else
+#endif
+    {
+        dq_semaphore = use_cursor
+            ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
+            : torch::empty({m_blocks, batch_size, num_heads}, opts.dtype(torch::kInt32));
+    }
     params.dq_semaphore = dq_semaphore.data_ptr<int>();
     at::Tensor dk_semaphore, dv_semaphore;
     if (num_heads_k != num_heads && params.deterministic) {
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,
         // so these must start at zero. They also have to outlive this block because the kernel is
         // launched further below.
-        dk_semaphore = torch::zeros({(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
-        dv_semaphore = torch::zeros({(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
+        dk_semaphore = allocate_kv({n_blocks, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
+        dv_semaphore = allocate_kv({n_blocks, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
         params.dk_semaphore = dk_semaphore.data_ptr<int>();
         params.dv_semaphore = dv_semaphore.data_ptr<int>();
     }

@@ -242,6 +242,9 @@ struct Flash_bwd_params : public Flash_fwd_params {
     int *__restrict__ dv_semaphore;
 
     bool deterministic;
+#ifdef USE_PPU
+    int kv_init_rows = 0;  // Rows of each dense GQA accumulator to zero during preprocessing.
+#endif
     index_t dq_accum_split_stride;
 };
 
