@@ -188,10 +188,10 @@ if not SKIP_CUDA_BUILD:
 
             ],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++17"],
+                "cxx": ["-O3"],
                 "nvcc": [
                     "--threads", "2",
-                    "-O3", "-std=c++17",
+                    "-O3",
                     "-U__CUDA_NO_HALF_OPERATORS__",
                     "-U__CUDA_NO_HALF_CONVERSIONS__",
                     "-U__CUDA_NO_HALF2_OPERATORS__",

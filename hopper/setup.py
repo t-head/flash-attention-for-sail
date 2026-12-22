@@ -145,7 +145,7 @@ if not SKIP_CUDA_BUILD:
             sources=sources,
             include_dirs=include_dirs,
             extra_compile_args={
-            "cxx": ["-O3", "-std=c++17"] + feature_args,
+            "cxx": ["-O3"] + feature_args,
             "nvcc": [
                 "--threads", "4",
                 "-O3", "-std=c++17",
