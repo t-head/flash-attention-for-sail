@@ -1442,6 +1442,22 @@ def test_flash_attn_hd128_partial_tail_and_rescale(dtype, seqlen_k, varlen):
     )
 
 
+@pytest.mark.skipif(128 not in COMPILED_HDIMS, reason="requires HD128")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+def test_flash_attn_hd128_unpaired_query_tile(dtype):
+    # Odd heads and 97 query tiles leave one tile without a partner.
+    # Uniform probabilities must cancel alternating 64-row V tiles exactly.
+    q = torch.zeros(1, 97 * 128 - 1, 5, 128, device="cuda", dtype=dtype)
+    k = torch.zeros(1, 32768, 5, 128, device="cuda", dtype=dtype)
+    v = torch.ones_like(k)
+    v.view(1, -1, 128, 5, 128)[:, :, 64:].neg_()
+    for _ in range(8):
+        out = flash_attn_func(q, k, v, num_splits=1)
+        assert torch.count_nonzero(out[:, -127:]).item() == 0
+
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.

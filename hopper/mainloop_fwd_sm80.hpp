@@ -2565,6 +2565,11 @@ struct CollectiveMainloopFwdSm80 {
             int const phase = n_max - 1 - n;
             flash::cp_async_wait<1>();
             begin(phase);
+            if constexpr (!PagedKV) {
+                // Without a partner, no phase barrier publishes warp 0's V
+                // load to the other three warps before they read the tile.
+                if (!sync_partner) { sync(); }
+            }
             pv();
             flash::cp_async_wait<0>();
             sync();
