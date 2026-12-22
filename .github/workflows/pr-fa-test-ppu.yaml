@@ -85,6 +85,7 @@ jobs:
           nproc_per_node: 1
           node_selector: "board-type=${{ matrix.runner }}"
           namespace: ppu-sched
+          host_volumes: /wl_nas/devops/flash-attention-ci:/mnt/wl_nas/devops/flash-attention-ci:rw
           timeout_minutes: 420
           command: |
             set -ex
