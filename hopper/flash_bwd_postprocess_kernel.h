@@ -225,6 +225,7 @@ public:
                 auto const& workspace = params.local_dq;
                 if (workspace.partials) {
                     int const q_tiles = get<0>(params.shape_dQaccum) / (kBlockM * kHeadDim);
+                    int64_t const bh = int64_t(bidb) * get<1>(params.shape_dQaccum) + bidh;
                     auto const* partials = workspace.partials;
                     int first_n, end_n, slot;
                     if constexpr (RawLocalDq) {
@@ -233,7 +234,7 @@ public:
                         int const left = workspace.crossing_tiles;
                         first_n = max(0, (m_block - left) / 2) + D256LocalDqWorkspace::RawPrefixTiles;
                         end_n = min(k_tiles, (m_block + right) / 2 + 1);
-                        partials += int64_t(bidh) * workspace.slots_per_boundary * elements;
+                        partials += bh * workspace.slots_per_boundary * elements;
                         slot = D256LocalDqWorkspace::raw_tail_slots_before(first_n, q_tiles, left, right)
                             + m_block - max(0, 2 * first_n - right);
                     } else if (workspace.stripe_shift > 0) {
@@ -249,12 +250,12 @@ public:
                         }
                         end_n = min(k_tiles, first_n + row / 2 + 1);
                         int const boundaries = (k_tiles - 1) >> workspace.stripe_shift;
-                        partials += (int64_t(bidh) * boundaries + stripe - 1) * workspace.slots_per_boundary * elements;
+                        partials += (bh * boundaries + stripe - 1) * workspace.slots_per_boundary * elements;
                         slot = ((row + 1) / 2) * (row / 2 + 1);
                     } else {
                         first_n = max(0, (m_block - workspace.crossing_tiles) / 2) + 1;
                         end_n = m_block / 2 + 1;
-                        partials += int64_t(bidh) * workspace.slots_per_boundary * elements;
+                        partials += bh * workspace.slots_per_boundary * elements;
                         slot = D256LocalDqWorkspace::short_slots_before(
                             first_n, q_tiles, workspace.crossing_tiles) + m_block - 2 * first_n;
                     }

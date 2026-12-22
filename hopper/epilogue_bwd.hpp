@@ -717,9 +717,8 @@ struct CollectiveEpilogueBwdGQA {
 };
 
 #if defined(USE_PPU) && USE_AIU
-template <class Output, int GroupSize>
+template <class Output>
 struct CollectiveEpilogueBwdGQAGroup {
-    static_assert(GroupSize == 2 || GroupSize == 4);
     using Element = typename Output::Element;
     using TensorStorage = typename Output::TensorStorage;
     static constexpr int NumEpilogueThreads = Output::NumEpilogueThreads;
@@ -733,7 +732,7 @@ struct CollectiveEpilogueBwdGQAGroup {
         float* first_dk;
         float* first_dv;
         int* ready;
-        int64_t elements_per_head;
+        int k_tiles;
         int kv_heads;
     };
 
@@ -742,13 +741,15 @@ struct CollectiveEpilogueBwdGQAGroup {
         float* first_dk;
         float* first_dv;
         int* ready;
-        int64_t elements_per_head;
+        int k_tiles;
         int kv_heads;
+        cutlass::FastDivmod group;
     };
 
     static Params to_underlying_arguments(Arguments const& args) {
         return {Output::to_underlying_arguments(args.output), args.first_dk, args.first_dv,
-                args.ready, args.elements_per_head, args.kv_heads};
+                args.ready, args.k_tiles, args.kv_heads,
+                cutlass::FastDivmod(args.output.num_heads_q / args.kv_heads)};
     }
 
     CUTLASS_DEVICE static void prefetch_tma_descriptors(Params const&) {}
@@ -758,12 +759,14 @@ struct CollectiveEpilogueBwdGQAGroup {
                               SharedStorage& shared_storage, TiledMma tiled_mma, int thread_idx,
                               cute::tuple<int32_t, int32_t, int32_t> const& coord) {
         auto [n_block, q_head, batch] = coord;
-        int const kv_head = q_head / GroupSize;
-        int const rank = GroupSize == 2 ? (q_head & 1) : q_head % GroupSize;
-        int64_t const offset = kv_head * params.elements_per_head + int64_t(n_block) * TileElements;
+        int rank;
+        int const kv_head = params.group.divmod(rank, q_head);
+        int64_t const bh = int64_t(batch) * params.kv_heads + kv_head;
+        int64_t const tile_idx = bh * params.k_tiles + n_block;
+        int64_t const offset = tile_idx * TileElements;
         auto* const first_k = reinterpret_cast<float4*>(params.first_dk + offset) + thread_idx;
         auto* const first_v = reinterpret_cast<float4*>(params.first_dv + offset) + thread_idx;
-        int* const ready = params.ready + int64_t(n_block) * params.kv_heads + kv_head;
+        int* const ready = params.ready + tile_idx;
         static_assert(CUTE_STATIC_V(size(dk)) * NumEpilogueThreads == TileElements);
 
         // The first addition starts from +0, matching the zero-initialized atomics.
@@ -784,12 +787,10 @@ struct CollectiveEpilogueBwdGQAGroup {
             reduce(first_k, dk);
             reduce(first_v, dv);
         };
-        // Four-head groups republish intermediate FP32 sums in head order.
-        // A pair only needs to wait on the final store path.
-        if constexpr (GroupSize == 4) {
-            if (rank != 0) { accumulate(rank); }
-        }
-        if (rank != GroupSize - 1) {
+        // Each head waits for its predecessor, then republishes the FP32
+        // sum. Only the last head converts and writes the output.
+        if (rank != 0) { accumulate(rank); }
+        if (rank + 1 != params.group.divisor) {
             auto publish = [&](float4* tile, Fragment const& values) {
                 #pragma unroll
                 for (int group = 0; group < size(values) / 4; ++group) {
@@ -804,11 +805,10 @@ struct CollectiveEpilogueBwdGQAGroup {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
             if (thread_idx == 0) {
                 asm volatile ("ppu.st.release.gpu.b32 [%0], %1;\n"
-                              :: "l"(ready), "r"(GroupSize == 2 ? 1 : rank + 1) : "memory");
+                              :: "l"(ready), "r"(rank + 1) : "memory");
             }
 #endif
         } else {
-            if constexpr (GroupSize == 2) { accumulate(1); }
             Output{}.store(params.output, dk, dv, shared_storage, tiled_mma, thread_idx,
                            {n_block, kv_head, batch});
         }
@@ -817,8 +817,10 @@ struct CollectiveEpilogueBwdGQAGroup {
     CUTLASS_DEVICE void store_zero(Params const& params, int thread_idx,
                                    cute::tuple<int32_t, int32_t, int32_t> const& coord) {
         auto [n_block, q_head, batch] = coord;
-        if ((q_head & (GroupSize - 1)) == GroupSize - 1) {
-            Output{}.store_zero(params.output, thread_idx, {n_block, q_head / GroupSize, batch});
+        int rank;
+        int const kv_head = params.group.divmod(rank, q_head);
+        if (rank + 1 == params.group.divisor) {
+            Output{}.store_zero(params.output, thread_idx, {n_block, kv_head, batch});
         }
     }
 };

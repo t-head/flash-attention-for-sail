@@ -196,7 +196,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false, bool RawLocalDq=false>
+        bool V_in_regs=false, bool RawLocalDq=false, bool FusedLocalKv=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -328,8 +328,7 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool WaitLocalDq = ArchTag::kMinComputeCapability == 89
         && Deterministic && Is_local && !RawLocalDq && kHeadDim == 256;
     static constexpr bool UseLocalDqStripes = WaitLocalDq && !Varlen && !Has_softcap
-        && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-        && std::is_same_v<Element, cutlass::bfloat16_t>;
+        && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128;
     static constexpr bool Stagger_dQ_dV =
         ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS;
 
@@ -931,6 +930,11 @@ struct CollectiveMainloopBwdSm80 {
 #else
         constexpr bool use_local_cursor = false;
 #endif
+        // A row covering at most kBlockN + 1 consecutive keys receives
+        // at most two nonzero K contributions, even with bottom-right
+        // alignment. Their FP32 sum from +0 is independent of order.
+        bool const two_keys = WaitLocalDq && !FusedLocalKv && !Has_softcap
+            && int64_t(params.window_size_left) + params.window_size_right <= kBlockN;
         auto local_dq_rank = [&](int mb) {
             // Invert BlockMN_t's left-window bound. Skipped K tiles never
             // advance the dQ semaphore for this Q tile.
@@ -1026,7 +1030,7 @@ struct CollectiveMainloopBwdSm80 {
                 int const q_tiles = cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
                 int const first_slot = D256LocalDqWorkspace::raw_tail_slots_before(
                     n_block, q_tiles, workspace.crossing_tiles, workspace.tiles_before_boundary);
-                int64_t const tile = int64_t(bidh) * workspace.slots_per_boundary + first_slot - m_block_min;
+                int64_t const tile = dq_bh * workspace.slots_per_boundary + first_slot - m_block_min;
                 return workspace.partials - mdQaccum.data().get() + tile * tile_elements;
             }
             return 0;
@@ -1760,6 +1764,10 @@ struct CollectiveMainloopBwdSm80 {
             }
             return 0;
         }();
+        auto publish_dq = [&](int mb) {
+            return FusedLocalKv || !use_local_cursor || local_dq.partials || m_block_max - m_block_min < 64
+                || (mb + 1) % 4 == 0 || mb + 1 == m_block_max;
+        };
         auto local_boundary_row = [&](int mb) {
             int const row = mb - local_first_m;
             return local_stripe > 0 && row >= 0 && row < local_dq.crossing_tiles ? row : -1;
@@ -2008,7 +2016,7 @@ struct CollectiveMainloopBwdSm80 {
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
 #ifdef FLASHATTENTION_BWD_HDIM256
-                if constexpr (WaitLocalDq && !Stagger_dQ_dV) { wait_dq(); }
+                if constexpr (WaitLocalDq && !Stagger_dQ_dV) { if (!two_keys) { wait_dq(); } }
                 if constexpr (Deterministic && !Is_local && !TightDetLock && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
 #else
                 if constexpr (Deterministic && !TightDetLock && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
@@ -2167,12 +2175,16 @@ struct CollectiveMainloopBwdSm80 {
                 // dK first: it is the last reader of sQ, so once every warp is past it the Q load for
                 // the next iteration can be issued from inside the staggered region's first gemm.
                 do_mma_dK(nullptr);
-                __syncthreads();
 #ifdef FLASHATTENTION_BWD_HDIM256
+                // Both wait paths end in a CTA barrier. It also protects Q
+                // from being overwritten before the last dK reader finishes.
                 if constexpr (WaitLocalDq) {
-                    if (!UseLocalDqStripes || local_boundary_row(m_block) < 0) { wait_dq(); }
-                }
+                    if (!two_keys && local_dq_rank(m_block) != 0 && (!UseLocalDqStripes || local_boundary_row(m_block) < 0)) {
+                        wait_dq();
+                    } else { __syncthreads(); }
+                } else
 #endif
+                { __syncthreads(); }
                 if constexpr (Deterministic && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>) {
                     // One acquiring poller per CTA. The full-CTA barrier is outside
                     // the staggered region, so both halves have matching barriers.
@@ -2197,7 +2209,7 @@ struct CollectiveMainloopBwdSm80 {
 #ifdef FLASHATTENTION_BWD_HDIM256
                 // Start more dQ warps early so their ordered writes can
                 // overlap dV. Both groups issue exactly one Q prefetch.
-                constexpr int dv_first_threads = NumMmaThreads / (UseLocalDqStripes ? 4 : 2);
+                constexpr int dv_first_threads = UseLocalDqStripes && !FusedLocalKv ? 0 : NumMmaThreads / (UseLocalDqStripes ? 4 : 2);
                 if (thread_idx >= dv_first_threads) {
 #else
                 if (thread_idx >= NumMmaThreads / 2) {
@@ -2208,9 +2220,14 @@ struct CollectiveMainloopBwdSm80 {
                     do_mma_dV(load_Q_next);
                     do_mma_dQ(nullptr);
                 }
-                // Both halves are done reading sdO before the next iteration reuses the buffer. dO
-                // itself is loaded from the S-gemm hook (Load_dO_in_S), not prefetched here.
-                __syncthreads();
+                // The next loop-top barrier protects dO. Synchronize here
+                // only before publishing dQ or entering the epilogue.
+#ifdef FLASHATTENTION_BWD_HDIM256
+                if constexpr (UseLocalDqStripes) {
+                    if (publish_dq(m_block)) { __syncthreads(); }
+                } else
+#endif
+                { __syncthreads(); }
             } else {
                 if constexpr (OverlapDSInDV) {
                     do_mma_dV([&](int step, int steps) {
@@ -2294,6 +2311,7 @@ struct CollectiveMainloopBwdSm80 {
         auto dq_deterministic_arrive = [&](int mb) {
 #ifdef FLASHATTENTION_BWD_HDIM256
             if constexpr (Deterministic && !RawLocalDq && !TightDetLock) {
+                if (two_keys) { return; }
                 if constexpr (UseLocalDqStripes) {
                     int const stripe_tiles = 1 << local_dq.stripe_shift;
                     // The next stripe stores its overlap out of line, so no
@@ -2309,6 +2327,11 @@ struct CollectiveMainloopBwdSm80 {
                     int const last_key_end = Is_local ? std::min(seqlen_k, limit + params.window_size_right) : limit;
                     // The last contributing K tile has no successor to release.
                     if (k_end >= last_key_end) { return; }
+                }
+                // A dense cursor covers a prefix. On long bands, amortize the
+                // GPU fence over a group of Q tiles. Always publish the tail.
+                if constexpr (UseLocalDqStripes) {
+                    if (!publish_dq(mb)) { return; }
                 }
                 // The fixed local stagger already synchronized after writing dQ.
                 if constexpr (!(UseLocalDqStripes && Stagger_dQ_dV)) { __syncthreads(); }
@@ -2328,7 +2351,7 @@ struct CollectiveMainloopBwdSm80 {
 #endif
                                   && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-                                  && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                                  && (UseLocalDqStripes || std::is_same_v<Element, cutlass::bfloat16_t>)) {
                         // Same full first-warp synchronization as arrive_inc().
                         cutlass::detail::SyncwarpSync::sync();
                         if (thread_idx == 0) {

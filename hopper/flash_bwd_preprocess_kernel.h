@@ -281,7 +281,8 @@ struct FlashAttnBwdPreprocessKvGroup {
         int const head = HeadFirst ? blockIdx.x : blockIdx.y;
         Prepare{}.prepare(params.prepare, m_block, head, blockIdx.z);
         if (threadIdx.x == 0 && head < params.kv_heads && m_block < params.k_tiles) {
-            params.ready[int64_t(m_block) * params.kv_heads + head] = 0;
+            int64_t const bh = int64_t(blockIdx.z) * params.kv_heads + head;
+            params.ready[bh * params.k_tiles + m_block] = 0;
         }
     }
 };

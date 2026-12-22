@@ -68,45 +68,35 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-          bool V_in_regs=false, int LocalKvGroup=0, bool RawLocalDq=false>
+          bool V_in_regs=false, bool FusedLocalKv=false, bool RawLocalDq=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     // Only HD256 instantiations need the window-specific dQ workspace
     // and ordered writes. Keep unrelated head dimensions on the original code.
     // Raw contributions use only two additions per location before the
     // ordered replay. They share the existing zeroed dK/dV buffers for GQA pairs.
-    static constexpr bool FusedLocalKv = LocalKvGroup != 0;
-    if constexpr (!RawLocalDq && !FusedLocalKv && Arch == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-                  && std::is_same_v<Element, cutlass::bfloat16_t> && Is_local
-                  && Deterministic && !Varlen && !Has_softcap) {
+    static constexpr bool OrderedWindow = Arch == 89 && kHeadDim == 256 && Is_local && Deterministic
+        && kBlockM == 64 && kBlockN == 128 && !Has_softcap;
+    static constexpr bool LocalOrdered = OrderedWindow && !Varlen;
+    if constexpr (LocalOrdered && !RawLocalDq && !FusedLocalKv && std::is_same_v<Element, cutlass::bfloat16_t>) {
         if (params.local_dq.stripe_shift == D256LocalDqWorkspace::RawContributions) {
             return run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, Element,
                 Is_causal, Is_local, Has_softcap, Varlen, Deterministic, GQA,
                 Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB,
                 NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ,
-                V_in_regs, 0, true>(
+                V_in_regs, false, true>(
                     params, stream);
         }
-    }
-    if constexpr (!RawLocalDq && !FusedLocalKv && Arch == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-                  && std::is_same_v<Element, cutlass::bfloat16_t> && Is_local && GQA && Deterministic && !Varlen
-                  && !Has_softcap) {
-        if (params.d256_fused_local_kv) {
-            auto run_group = [&](auto group) {
-                run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, Element,
+        if constexpr (GQA) {
+            if (params.d256_fused_local_kv) {
+                return run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, Element,
                     Is_causal, Is_local, Has_softcap, Varlen, Deterministic, GQA,
                     Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB,
                     NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ,
-                    V_in_regs, decltype(group)::value>(
-                        params, stream);
-            };
-            if (params.h == 2 * params.h_k) { return run_group(cute::Int<2>{}); }
-            if (params.h == 4 * params.h_k) { return run_group(cute::Int<4>{}); }
+                    V_in_regs, true>(params, stream);
+            }
         }
     }
-    static constexpr bool LocalOrdered = Arch == 89 && kHeadDim == 256 && Is_local && Deterministic
-        && kBlockM == 64 && kBlockN == 128 && !Varlen && !Has_softcap
-        && std::is_same_v<Element, cutlass::bfloat16_t>;
     using ElementAccum = float;
 #ifdef USE_PPU
     using ArchTag = std::conditional_t<Arch == 89, cutlass::arch::PPU0015, cutlass::arch::PPU0010>;
@@ -138,13 +128,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, RawLocalDq>
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, RawLocalDq, FusedLocalKv>
     >;
 #else
     using CollectiveMainloop =
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, RawLocalDq>;
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, RawLocalDq, FusedLocalKv>;
 #endif
     constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
@@ -200,14 +190,14 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen,
-            Deterministic && !RawLocalDq && !FusedLocalKv, LocalOrdered && !RawLocalDq && !FusedLocalKv>
+            Deterministic && !RawLocalDq && !FusedLocalKv, OrderedWindow && !RawLocalDq && !FusedLocalKv>
     >;
 #if defined(USE_PPU) && USE_AIU
     using GroupOutputEpilogue = flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag,
         CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB,
         NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>;
     using KernelEpilogue = std::conditional_t<FusedLocalKv,
-        flash::CollectiveEpilogueBwdGQAGroup<GroupOutputEpilogue, LocalKvGroup>, CollectiveEpilogue>;
+        flash::CollectiveEpilogueBwdGQAGroup<GroupOutputEpilogue>, CollectiveEpilogue>;
 #else
     using KernelEpilogue = CollectiveEpilogue;
 #endif
@@ -360,7 +350,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
                 params.h, params.b, nullptr, nullptr, nullptr, nullptr
             };
             return typename KernelEpilogue::Arguments {output, static_cast<float*>(params.dk_accum_ptr),
-                static_cast<float*>(params.dv_accum_ptr), params.dk_semaphore, int64_t(seqlen_k_rounded) * kHeadDim, params.h_k};
+                static_cast<float*>(params.dv_accum_ptr), params.dk_semaphore, num_blocks_n, params.h_k};
         } else {
             return epilogue_args;
         }
@@ -375,16 +365,39 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     if constexpr (LocalOrdered) {
         kernel_params.mainloop.local_dq = params.local_dq;
     }
+    if constexpr (OrderedWindow && GQA && !RawLocalDq && !FusedLocalKv) {
+        kernel_params.scheduler.key_first = params.h <= 65535
+            && int64_t(params.window_size_left) + params.window_size_right <= kBlockN;
+    }
     if constexpr (LocalOrdered && !RawLocalDq) {
+        auto& schedule = kernel_params.scheduler;
+        int64_t const planes = int64_t(params.b) * params.h;
+        // Interleave batches while a single wave lacks independent work.
+        // Longer, unfused reductions benefit from keeping one sample in cache.
+        schedule.batch_first = params.seqlen_q == params.seqlen_k
+            && (FusedLocalKv || 2 * planes < params.num_sm);
         if (params.local_dq.partials) {
-            kernel_params.scheduler.stripe_tiles = 1 << params.local_dq.stripe_shift;
-        } else if constexpr (GQA) {
-            bool const wide_window = int64_t(params.window_size_left) + params.window_size_right == 1024;
-            kernel_params.scheduler.group_k_tiles = params.b == 1
-                && params.h == Scheduler::GroupedHeadCount && params.h == 2 * params.h_k
-                && params.seqlen_q == params.seqlen_k && params.seqlen_k >= 2048
-                && wide_window && num_blocks_n <= Scheduler::MaxGroupedKeyTiles
-                && !params.seqused_q && !params.seqused_k;
+            schedule.stripe_tiles = 1 << params.local_dq.stripe_shift;
+        } else {
+            // A partial head group costs idle CTAs and can stall the next
+            // reduction. Only accept that cost with a fused store and enough
+            // window overlap to reuse Q and dO across two K groups.
+            constexpr int span = Scheduler::KeysPerGroup * kBlockN;
+            int64_t const band = int64_t(params.window_size_left) + params.window_size_right;
+            int64_t const rounded = cute::round_up(params.h, Scheduler::HeadsPerGroup);
+            bool const dense = params.h == rounded
+                || (FusedLocalKv && band >= 2 * span && int64_t(params.h) * 4 >= rounded * 3);
+            // Adjacent K tiles reuse Q and dO in broad MHA bands. With
+            // only two dQ contributors, spreading heads across the same
+            // grid also shortens the ordered dK/dV queue on long grids.
+            bool const groupable = params.seqlen_q == params.seqlen_k
+                && num_blocks_n <= Scheduler::MaxGroupedKeyTiles;
+            schedule.wide_tiles = groupable && ((!GQA && band >= 8 * span && num_blocks_n >= 2 * params.num_sm)
+                || (schedule.key_first && num_blocks_n >= params.num_sm));
+            // Interleave K tiles before a long reduction can fill the wave
+            // with heads waiting on a single KV block.
+            schedule.group_k_tiles = groupable && dense && GQA && band >= span
+                && (planes * 4 >= 3 * params.num_sm || params.h / params.h_k > Scheduler::HeadsPerGroup);
         }
     }
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
