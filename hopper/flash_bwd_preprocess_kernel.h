@@ -31,7 +31,13 @@ public:
                   std::is_same_v<Element, cutlass::bfloat16_t> && ArchTag::kMinComputeCapability >= 80 ||
                   std::is_same_v<Element, cutlass::float_e4m3_t> && ArchTag::kMinComputeCapability >= 89);
 
-    static constexpr uint32_t MaxThreadsPerBlock = 256;
+#if defined(USE_PPU) && (!defined(__HGGC_ARCH__) || __HGGC_ARCH__ >= 150)
+    static constexpr bool Hd128 = ArchTag::kMinComputeCapability == 89
+        && get<0>(TileShape_MK{}) == 64 && get<1>(TileShape_MK{}) == 128;
+#else
+    static constexpr bool Hd128 = false;
+#endif
+    static constexpr uint32_t MaxThreadsPerBlock = Hd128 ? 512 : 256;
     static constexpr uint32_t MinBlocksPerMultiprocessor = 2;
     static constexpr int SharedStorageSize = 0;
 
@@ -89,6 +95,14 @@ public:
         int const* seqused = nullptr;
     };
 
+    struct NoKV {};
+    struct InitKV {
+        cute::uint128_t *k, *v;
+        int *dk_flag, *dv_flag;
+        int vectors;
+        int flag_count;
+    };
+
     // Kernel entry point API
     struct Params {
         Element const* ptr_O;
@@ -110,6 +124,7 @@ public:
         int* dq_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        [[no_unique_address]] std::conditional_t<Hd128 && !Varlen, InitKV, NoKV> init_kv{};
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -182,13 +197,42 @@ public:
         // (8, kBlockM / 32, kHeadDim / 64) or (8, kBlockM / 16, kHeadDim / 128)
         Tensor tOrO = make_fragment_like(tOgO);
         Tensor tOrdO = make_fragment_like(tOgdO);
-        flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
-            gmem_tiled_copy_O, tOgO, tOrO, tOcO, tOpO, seqlen_o - m_block * kBlockM
-        );
-        flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
-            gmem_tiled_copy_O, tOgdO, tOrdO, tOcO, tOpO, seqlen_o - m_block * kBlockM
-        );
+        if (Hd128 && get<1>(params.shape_O) == kHeadDim && (m_block + 1) * kBlockM <= seqlen_o) {
+            cute::copy(gmem_tiled_copy_O, tOgO, tOrO);
+            cute::copy(gmem_tiled_copy_O, tOgdO, tOrdO);
+        } else {
+            flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
+                gmem_tiled_copy_O, tOgO, tOrO, tOcO, tOpO, seqlen_o - m_block * kBlockM
+            );
+            flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
+                gmem_tiled_copy_O, tOgdO, tOrdO, tOcO, tOpO, seqlen_o - m_block * kBlockM
+            );
+        }
         // if (threadIdx.x == 222) { printf("bidx = %d, bidy = %d, bidz = %d, seqlen_o = %d, m_block = %d, seqlen_o - m_block * kBlockM = %d, tOgO addr = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, seqlen_o, m_block, seqlen_o - m_block * kBlockM, &tOgO(0));}
+
+        if constexpr (Hd128 && !Varlen) {
+            auto const& extra = params.init_kv;
+            if (extra.vectors) {
+                // A query CTA covers 64 x 128 floats. The host bounds the number
+                // of KV rows by the padded Q rows, so four vectors per lane suffice.
+                static_assert(MaxThreadsPerBlock == 512 && kBlockM == 64 && kHeadDim == 128);
+                int64_t const cta = (int64_t(bidb) * gridDim.y + bidh) * gridDim.x + m_block;
+                int64_t const threads = int64_t(gridDim.x) * gridDim.y * gridDim.z * MaxThreadsPerBlock;
+                int64_t const tid = cta * MaxThreadsPerBlock + thread_idx;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int64_t const i = tid + j * threads;
+                    if (i < extra.vectors) {
+                        extra.k[i] = cute::uint128_t{};
+                        extra.v[i] = cute::uint128_t{};
+                    }
+                }
+                if (tid < extra.flag_count) {
+                    extra.dk_flag[tid] = 0;
+                    extra.dv_flag[tid] = 0;
+                }
+            }
+        }
 
         // Reshape from e.g. (8, kBlockM / 32, kHeadDim / 64) to (kBlockM / 32, (8, kHeadDim / 64))
         Layout l = make_layout(get<1>(tOrO.layout()), make_layout(get<0>(tOrO.layout()), get<2>(tOrO.layout())));
@@ -202,9 +246,19 @@ public:
         Tensor dP_sum = make_tensor<float>(make_shape(size<0>(o_fp32)));
         #pragma unroll
         for (int mi = 0; mi < size<0>(o_fp32); ++mi) {
-            float dP_sum_cur = do_fp32(mi, 0) * o_fp32(mi, 0);
+            // The original SM89 BF16 kernel rounds the second product before
+            // adding the first with FMA. Preserve this order even on overflow.
+            constexpr bool ordered_pair = Hd128 && std::is_same_v<Element, cutlass::bfloat16_t>;
+            float dP_sum_cur;
+            if constexpr (ordered_pair) {
+                static_assert(decltype(size<1>(o_fp32))::value == 8);
+                dP_sum_cur = do_fp32(mi, 1) * o_fp32(mi, 1);
+                dP_sum_cur = __fmaf_rn(do_fp32(mi, 0), o_fp32(mi, 0), dP_sum_cur);
+            } else {
+                dP_sum_cur = do_fp32(mi, 0) * o_fp32(mi, 0);
+            }
             #pragma unroll
-            for (int ni = 1; ni < size<1>(o_fp32); ni++) {
+            for (int ni = ordered_pair ? 2 : 1; ni < size<1>(o_fp32); ni++) {
                 dP_sum_cur += do_fp32(mi, ni) * o_fp32(mi, ni);
             }
             flash::SumOp<float> sum_op;
