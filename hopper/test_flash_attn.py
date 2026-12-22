@@ -1548,12 +1548,18 @@ def test_d256_fixed_sliding_window_ordered_stripes(batch, seqlen, heads, kv_head
         return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
 
     actual = step()
-    # The public backward does not use the autograd stripe workspace.
+    # Omitted gradient buffers must expose the same results as preallocated buffers.
     reference = torch.ops.flash_attn_3.bwd(
         dout.clone(), *qkv, actual[0], actual[1], window_size_left=window[0],
         window_size_right=window[1], deterministic=True,
     )
     assert len(reference) == 8
+    dq_accum = reference[5]
+    assert dq_accum.dtype == torch.float32
+    assert dq_accum.shape == (batch, heads, ((seqlen + 63) // 64) * 64 * 256)
+    if seqlen % 64 == 0:
+        # The public accumulator contains every K contribution before scaling.
+        torch.testing.assert_close(dq_accum.norm() / 16, reference[0].float().norm(), rtol=0.005, atol=1e-5)
     if heads != kv_heads:
         for acc, grad in zip(reference[6:], reference[1:3]):
             assert acc.dtype == torch.float32

@@ -907,7 +907,7 @@ struct CollectiveMainloopBwdSm80 {
         using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
         int const dq_m_stride = HeadMajorDqFlags ? 1 : dq_num_batch * dq_num_head;
         auto const dq_bh = static_cast<int64_t>(bidb) * dq_num_head + bidh;
-        int *dq_lock_ptr = !Deterministic ? nullptr
+        int *dq_lock_ptr = !Deterministic || RawLocalDq ? nullptr
             : params.dq_semaphore + dq_bh * (HeadMajorDqFlags ? params.dq_flag_m_blocks : 1);
 
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
@@ -1031,7 +1031,7 @@ struct CollectiveMainloopBwdSm80 {
                 int const first_slot = D256LocalDqWorkspace::raw_tail_slots_before(
                     n_block, q_tiles, workspace.crossing_tiles, workspace.tiles_before_boundary);
                 int64_t const tile = dq_bh * workspace.slots_per_boundary + first_slot - m_block_min;
-                return workspace.partials - mdQaccum.data().get() + tile * tile_elements;
+                return tile * tile_elements;
             }
             return 0;
         }();
@@ -2117,11 +2117,26 @@ struct CollectiveMainloopBwdSm80 {
                     }
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
 #ifdef FLASHATTENTION_BWD_HDIM256
-                    if constexpr (RawLocalDq) {
-                        if (m_block < first_atomic_m) {
+                    if constexpr (FusedLocalKv) {
+                        // Every Q tile intersects a K tile in a fixed, square window.
+                        // Its first ordered writer initializes the public FP32 sum.
+                        if (local_dq_rank(m_block) == 0) {
                             #pragma unroll
                             for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
-                                *(&tdQgdQaccum_atomic(i) + tail_offset) = tdQrdQ_atomic(i);
+                                tdQgdQaccum_atomic(dq_accum_index(i)) = __fadd_rn(0.f, tdQrdQ_atomic(i));
+                            }
+                            return;
+                        }
+                    }
+                    if constexpr (RawLocalDq) {
+                        if (m_block < first_atomic_m) {
+                            // Private raw tiles use vector stores. The public sum keeps its original layout.
+                            int64_t const offset = tail_offset + int64_t(m_block) * kBlockM * kHeadDim;
+                            auto* dst = reinterpret_cast<float4*>(local_dq.partials + offset) + thread_idx;
+                            #pragma unroll
+                            for (int i = 0; i < size(tdQrdQ_atomic); i += 4) {
+                                dst[i / 4 * NumMmaThreads] = make_float4(tdQrdQ_atomic(i), tdQrdQ_atomic(i + 1),
+                                                                         tdQrdQ_atomic(i + 2), tdQrdQ_atomic(i + 3));
                             }
                             return;
                         }
@@ -2342,6 +2357,18 @@ struct CollectiveMainloopBwdSm80 {
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()
                 // and only its lane 0 elects to bump the counter.
+#if defined(FLASHATTENTION_BWD_HDIM256) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+                // Publish only after all warps have finished writing this Q tile.
+                if constexpr (FusedLocalKv && Stagger_dQ_dV) {
+                    if (thread_idx == 0) {
+                        int* flag = use_local_cursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
+                        int const next = use_local_cursor ? mb + 1 : local_dq_rank(mb) + 1;
+                        asm volatile ("ppu.st.release.gpu.b32 [%0], %1;\n"
+                                      :: "l"(flag), "r"(next) : "memory");
+                    }
+                    return;
+                }
+#endif
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
 #ifdef FLASHATTENTION_BWD_HDIM256

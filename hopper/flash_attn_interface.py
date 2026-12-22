@@ -15,8 +15,6 @@ import flash_attn_3._C # Registers operators with PyTorch
 
 flash_attn_3_cuda = torch.ops.flash_attn_3
 
-_bwd_autograd = getattr(flash_attn_3_cuda, "_bwd_autograd", None)
-
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
@@ -298,12 +296,7 @@ def _flash_attn_backward(
 ) -> torch.Tensor:
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
-    use_d256 = (
-        _bwd_autograd is not None and deterministic and (window_size_left >= 0 or window_size_right > 0)
-        and cu_seqlens_q is None and cu_seqlens_k is None and q.shape[-1] == v.shape[-1] == 256
-    )
-    bwd = _bwd_autograd if use_d256 else flash_attn_3_cuda.bwd
-    result = bwd(
+    dq, dk, dv, softmax_d, *rest = flash_attn_3_cuda.bwd(
         dout,
         q,
         k,
@@ -327,7 +320,7 @@ def _flash_attn_backward(
         deterministic,
         sm_margin,
     )
-    return result if use_d256 else result[3]
+    return softmax_d
 
 
 @torch.library.register_fake("flash_attn_3_ops::_flash_attn_backward")

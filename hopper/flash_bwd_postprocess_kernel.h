@@ -129,9 +129,10 @@ public:
     using ShapedQaccum = cute::Shape<int32_t, int32_t, int32_t>;  // (seqlen_q * d, head, batch)
     using StridedQaccum = cute::Stride<_1, int64_t, int64_t>;
 
+    using AccumPtr = std::conditional_t<FoldLocalDq, ElementAccum*, ElementAccum const*>;
     // Device side arguments
     struct Arguments {
-        ElementAccum const* ptr_dQaccum;
+        AccumPtr ptr_dQaccum;
         ShapedQaccum const shape_dQaccum;
         StridedQaccum const stride_dQaccum;
         Element* ptr_dQ;
@@ -144,7 +145,7 @@ public:
 
     // Kernel entry point API
     struct Params {
-        ElementAccum const* ptr_dQaccum;
+        AccumPtr ptr_dQaccum;
         ShapedQaccum const shape_dQaccum;
         StridedQaccum const stride_dQaccum;
         Element* ptr_dQ;
@@ -216,7 +217,7 @@ public:
                 constexpr int elements = kBlockM * kHeadDim;
                 static_assert(!IsSm90 && kBlockM == 64 && kHeadDim == 256);
                 static_assert(elements == kNThreads * CUTE_STATIC_V(size(tdQrdQaccum)));
-                auto const* initial = params.ptr_dQaccum + bidb * get<2>(params.stride_dQaccum)
+                auto* initial = params.ptr_dQaccum + bidb * get<2>(params.stride_dQaccum)
                     + int64_t(bidh) * get<1>(params.stride_dQaccum) + int64_t(m_block) * elements;
                 #pragma unroll
                 for (int i = 0; i < size(tdQrdQaccum); ++i) {
@@ -259,11 +260,25 @@ public:
                         slot = D256LocalDqWorkspace::short_slots_before(
                             first_n, q_tiles, workspace.crossing_tiles) + m_block - 2 * first_n;
                     }
+                    if (first_n >= end_n) { return; }
                     for (int n = first_n; n < end_n; ++n) {
                         auto const* plane = partials + int64_t(slot) * elements;
-                        #pragma unroll
-                        for (int i = 0; i < size(tdQrdQaccum); ++i) {
-                            tdQrdQaccum(i) = __fadd_rn(tdQrdQaccum(i), plane[thread_idx + i * kNThreads]);
+                        if constexpr (RawLocalDq) {
+                            static_assert(CUTE_STATIC_V(size(tdQrdQaccum)) % 4 == 0);
+                            auto const* vectors = reinterpret_cast<float4 const*>(plane) + thread_idx;
+                            #pragma unroll
+                            for (int i = 0; i < size(tdQrdQaccum); i += 4) {
+                                auto const x = vectors[i / 4 * kNThreads];
+                                tdQrdQaccum(i) = __fadd_rn(tdQrdQaccum(i), x.x);
+                                tdQrdQaccum(i + 1) = __fadd_rn(tdQrdQaccum(i + 1), x.y);
+                                tdQrdQaccum(i + 2) = __fadd_rn(tdQrdQaccum(i + 2), x.z);
+                                tdQrdQaccum(i + 3) = __fadd_rn(tdQrdQaccum(i + 3), x.w);
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                                tdQrdQaccum(i) = __fadd_rn(tdQrdQaccum(i), plane[thread_idx + i * kNThreads]);
+                            }
                         }
                         if constexpr (RawLocalDq) {
                             slot += min(q_tiles, 2 * (n + 1 - D256LocalDqWorkspace::RawPrefixTiles) + workspace.crossing_tiles)
@@ -273,6 +288,11 @@ public:
                         } else {
                             slot += min(workspace.crossing_tiles, q_tiles - 2 * n) - 2;
                         }
+                    }
+                    // Return the complete, unscaled FP32 sum for replayed tiles.
+                    #pragma unroll
+                    for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                        initial[thread_idx + i * kNThreads] = tdQrdQaccum(i);
                     }
                 }
             };

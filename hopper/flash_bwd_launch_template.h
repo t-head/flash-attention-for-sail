@@ -140,7 +140,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
     int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
     auto prepare_with = [&](auto full_tile) {
-        using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags, decltype(full_tile)::value>;
+        using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/!FusedLocalKv, Varlen, HeadMajorDqFlags, decltype(full_tile)::value>;
         typename PreprocessKernel::Arguments preprocess_args {
             static_cast<Element const*>(params.o_ptr),
             {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -459,7 +459,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         AttnKernel::CollectiveMainloop::dQ_swapAB, false, LocalOrdered, RawLocalDq
         >;
     typename PostprocessKernel::Arguments postprocess_args {
-        static_cast<ElementAccum const*>(params.dq_accum_ptr),
+        static_cast<ElementAccum*>(params.dq_accum_ptr),
         {seqlen_q_rounded * params.d_rounded, params.h, batch_q},  // shape_dQaccum
         {_1{}, seqlen_q_rounded * params.d_rounded, !is_varlen_q ? params.d_rounded * params.seqlen_q_rounded * params.h : 0}, // stride_dQaccum
         static_cast<Element*>(params.dq_ptr),

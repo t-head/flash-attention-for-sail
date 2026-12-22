@@ -809,6 +809,16 @@ struct CollectiveEpilogueBwdGQAGroup {
             }
 #endif
         } else {
+            // The temporary float4 layout and final fragment-major layout
+            // share storage. Finish all reads before overwriting another lane.
+            static_assert(!Use_CVT_SWZL_LD);
+            __syncthreads();
+            #pragma unroll
+            for (int i = 0; i < size(dk); ++i) {
+                int64_t const idx = offset + thread_idx + i * NumEpilogueThreads;
+                params.first_dk[idx] = dk(i);
+                params.first_dv[idx] = dv(i);
+            }
             Output{}.store(params.output, dk, dv, shared_storage, tiled_mma, thread_idx,
                            {n_block, kv_head, batch});
         }
@@ -820,6 +830,11 @@ struct CollectiveEpilogueBwdGQAGroup {
         int rank;
         int const kv_head = params.group.divmod(rank, q_head);
         if (rank + 1 == params.group.divisor) {
+            int64_t const tile = (int64_t(batch) * params.kv_heads + kv_head) * params.k_tiles + n_block;
+            for (int i = thread_idx; i < TileElements; i += NumEpilogueThreads) {
+                params.first_dk[tile * TileElements + i] = 0.f;
+                params.first_dv[tile * TileElements + i] = 0.f;
+            }
             Output{}.store_zero(params.output, thread_idx, {n_block, kv_head, batch});
         }
     }
