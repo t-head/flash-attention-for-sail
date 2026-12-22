@@ -1906,6 +1906,19 @@ struct CollectiveMainloopFwdSm80 {
                         && std::is_same_v<Element, cutlass::bfloat16_t> && (decltype(size(tSrS))::value == 8 || (ArchTag::kMinComputeCapability == 80
                         && QsaConfig::SingleTile && kBlockN == 32 && decltype(size(tSrS))::value == 16))>(tSrS); }
 #endif
+                    else if constexpr (PrefetchQK && Varlen && kBlockN == 64) {
+                        // Avoid keeping threadIdx.x live across the QK barrier in the varlen loop.
+                        auto prob = make_tensor_like<Element>(tSrS);
+                        auto src = recast<cutlass::Array<float, 32> const>(tSrS);
+                        auto dst = recast<cutlass::Array<Element, 32>>(prob);
+                        NumericArrayConverterPPU<Element, float, 32> convert;
+                        uint32_t const lane = __ppu_read_laneid();
+                        #pragma unroll
+                        for (int i = 0; i < size(src); ++i) {
+                            dst(i) = convert.convert(src(i), lane);
+                        }
+                        return prob;
+                    }
                     else { return flash::convert_acc<Element>(tSrS); }
                 }
             }();
