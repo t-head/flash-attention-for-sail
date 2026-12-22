@@ -34,7 +34,7 @@ struct TileSchedulerArguments {
 
 ///////////////////////////////////////////////////////////////////////////////
 
-template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128>
+template<bool Varlen=false, bool Split=false, bool PackGQA=false, int kBlock=128, bool HeadInner=false>
 class SingleTileScheduler {
 
 public:
@@ -65,6 +65,12 @@ public:
 
     static dim3
     get_grid_shape(Params const& params, int num_sm) {
+        if constexpr (HeadInner) {
+            static_assert(!Split);
+            if (params.num_blocks <= 65535) {
+                return {uint32_t(params.num_head), uint32_t(params.num_batch), uint32_t(params.num_blocks)};
+            }
+        }
         return {uint32_t(params.num_blocks), uint32_t((!Split ? 1 : params.num_splits) * params.num_head), uint32_t(params.num_batch)};
     }
 
@@ -96,6 +102,9 @@ public:
     WorkTileInfo
     get_initial_work(Params const& params) const {
         WorkTileInfo work_info {int(blockIdx.x), int(blockIdx.y), int(blockIdx.z), 0};
+        if constexpr (HeadInner) {
+            if (params.num_blocks <= 65535) { work_info = {int(blockIdx.z), int(blockIdx.x), int(blockIdx.y), 0}; }
+        }
         if constexpr (Split) {
             int split_idx;
             work_info.bidh = params.nsplits_divmod.divmod(split_idx, work_info.bidh);
@@ -324,6 +333,35 @@ public:
     }
 
 };
+// Keep the persistent CTA ticket allocator. Prepare resolves each ticket directly
+// to a valid block, so short requests never consume tickets for padding splits.
+template<bool Split, int BlockM>
+class PreparedDecodeScheduler : public DynamicPersistentTileSchedulerSM80<true, Split, true, BlockM> {
+    using Base = DynamicPersistentTileSchedulerSM80<true, Split, true, BlockM>;
+public:
+    using Base::Base;
+    using Params = typename Base::Params;
+    struct WorkTileInfo : Base::WorkTileInfo {
+        CUTLASS_DEVICE bool is_valid(Params const& p) const {
+            return this->tile_idx_next < __ld_smem(&p.num_splits_dynamic_ptr[p.num_batch + 1]);
+        }
+        CUTLASS_DEVICE cute::tuple<int32_t, int32_t, int32_t, int32_t> get_block_coord(Params const& p) const {
+            int const offset = ((p.num_batch + 5) / 4) * 4;
+            auto tasks = reinterpret_cast<int4 const*>(p.num_splits_dynamic_ptr + offset);
+            int4 const task = tasks[this->tile_idx_next];
+            return {task.x, task.y, task.z, Split ? task.w : 0};
+        }
+    };
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {Base::template get_initial_work<Producer>(p)};
+    }
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& current) const {
+        return {Base::template get_next_work<Producer>(p, current)};
+    }
+};
+
 template<typename T>
 struct is_instantiation_of_DynamicPersistentTileSchedulerSM80 : std::false_type {};
 template<bool Varlen, bool Split, bool PackGQA, int kBlock, bool Is_QSA>

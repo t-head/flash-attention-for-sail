@@ -1163,6 +1163,40 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+@pytest.mark.skipif(DISABLE_HDIM64, reason="requires HD64")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("sq,kv_heads", [(4096, 16), (4095, 4), (1153, 16)])
+def test_flash_attn_hd64_strided_kv(sq, kv_heads, dtype):
+    torch.manual_seed(42)
+    heads, d, sk = 16, 64, 8192
+    # Exercise a large row stride without a quadratic reference tensor.
+    q = torch.randn(3, sq, heads, d, device="cuda", dtype=dtype)
+    k, v = (
+        torch.empty(3, sk, 512, d, device="cuda", dtype=dtype)
+        .narrow(2, 0, kv_heads)
+        .normal_()
+        for _ in range(2)
+    )
+    rows = [0, 63, 64, 127, 128, sq - 1]
+    head_ids = torch.arange(heads, device=q.device) // (heads // kv_heads)
+    scores = torch.einsum(
+        "bqhd,bkhd->bhqk", q[:, rows].float(), k[:, :, head_ids].float()
+    ) / math.sqrt(d)
+    ref = torch.einsum(
+        "bhqk,bkhd->bqhd", scores.softmax(dim=-1), v[:, :, head_ids].float()
+    )
+    for key, value in [(k, v), (k.contiguous(), v.contiguous())]:
+        out, lse, *_ = flash_attn_func(q, key, value, return_attn_probs=True)
+        torch.testing.assert_close(
+            out[:, rows].float(), ref, rtol=1e-2, atol=5e-4
+        )
+        torch.testing.assert_close(
+            lse[:, :, rows], scores.logsumexp(dim=-1), rtol=1e-5, atol=2e-4
+        )
+
+
 @pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
@@ -1231,6 +1265,181 @@ def test_flash_attn_hd128_paged_team(dtype):
     ref = torch.einsum("hqk,khd->qhd", scores.softmax(dim=-1), v_lin[:, head_ids].float())
     tol = 2e-2 if dtype == torch.bfloat16 else 3e-3
     assert (out[rows].float() - ref).abs().max().item() < tol
+
+
+@pytest.mark.skipif(DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE" or 128 not in COMPILED_HDIMS, reason="requires backward and varlen")
+@pytest.mark.parametrize("packed", [(False, False, False), (True, False, False), (False, True, True)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_flash_attn_bwd_seqused(packed, causal):
+    # Backward with seqused_q/seqused_k, both padded and mixed with cu_seqlens.
+    torch.manual_seed(0)
+    q_lengths = [64, 17, 131]
+    k_lengths = [70, 33, 195]
+    batch_size, max_q, max_k, heads, kv_heads, d = len(q_lengths), 192, 256, 4, 2, 128
+    padded = [torch.randn(batch_size, s, h, d, device="cuda", dtype=torch.bfloat16)
+              for s, h in ((max_q, heads), (max_k, kv_heads), (max_k, kv_heads))]
+    dout = torch.randn_like(padded[0])
+    cu_q = torch.tensor([0, *itertools.accumulate(q_lengths)], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, *itertools.accumulate(k_lengths)], device="cuda", dtype=torch.int32)
+    seq_q = torch.tensor(q_lengths, device="cuda", dtype=torch.int32)
+    seq_k = torch.tensor(k_lengths, device="cuda", dtype=torch.int32)
+
+    def pack(tensor, lengths, is_packed):
+        if not is_packed:
+            return tensor.detach().clone()
+        return torch.cat([tensor[i, :n] for i, n in enumerate(lengths)], dim=0).detach().clone()
+
+    def valid(tensor, batch, lengths, is_packed):
+        if not is_packed:
+            return tensor[batch : batch + 1, : lengths[batch]]
+        start = sum(lengths[:batch])
+        return tensor[start : start + lengths[batch]].unsqueeze(0)
+
+    inputs = [pack(x, ls, p).requires_grad_() for x, ls, p in zip(padded, (q_lengths, k_lengths, k_lengths), packed)]
+    dout_in = pack(dout, q_lengths, packed[0])
+    if any(packed):
+        out = flash_attn_varlen_func(
+            *inputs,
+            cu_q if packed[0] else None,
+            cu_k if packed[1] else None,
+            max(q_lengths),
+            max(k_lengths),
+            seqused_q=None if packed[0] else seq_q,
+            seqused_k=None if packed[1] else seq_k,
+            causal=causal,
+        )
+        grads = torch.autograd.grad(out, inputs, dout_in)
+    else:
+        out, lse = torch.ops.flash_attn_3.fwd(
+            *inputs,
+            seqused_q=seq_q,
+            seqused_k=seq_k,
+            softmax_scale=d ** -0.5,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=0 if causal else -1,
+            num_splits=1,
+        )[:2]
+        dq, dk, dv = [torch.empty_like(x) for x in inputs]
+        torch.ops.flash_attn_3.bwd(
+            dout_in, *inputs, out, lse, dq, dk, dv,
+            seqused_q=seq_q,
+            seqused_k=seq_k,
+            softmax_scale=d ** -0.5,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=0 if causal else -1,
+        )
+        grads = (dq, dk, dv)
+
+    lengths = (q_lengths, k_lengths, k_lengths)
+    for batch in range(batch_size):
+        refs = [valid(x, batch, ls, False).float().requires_grad_() for x, ls in zip(padded, lengths)]
+        out_ref, _ = attention_ref(*refs, causal=causal)
+        grads_ref = torch.autograd.grad(out_ref, refs, valid(dout, batch, q_lengths, False))
+        for got, want, ls, p in zip(grads, grads_ref, lengths, packed):
+            actual = valid(got, batch, ls, p).float()
+            assert (actual - want).norm() < 0.015 * want.norm()
+        for grad, ls, p in zip(grads, lengths, packed):
+            if not p:
+                assert grad[batch, ls[batch]:].count_nonzero() == 0
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128 or DISABLE_FP16, reason="requires SM89 FP16 HD128")
+@pytest.mark.parametrize("seqlen_k,kv_heads", [(4096, 16), (4224, 16), (4096, 4), (4112, 8)])
+def test_flash_attn_hd128_fp16_recompute(seqlen_k, kv_heads):
+    # Replay the same graph with and without a late score spike that requires rescaling.
+    torch.manual_seed(153)
+    q, k, v = [torch.randn(2, s, h, 128, device="cuda", dtype=torch.float16)
+               for s, h in ((4096, 16), (seqlen_k, kv_heads), (seqlen_k, kv_heads))]
+    head_ids = torch.arange(16, device=q.device) // (16 // kv_heads)
+    q[..., 0] = 1
+    original = k[:, 23, :, 0].clone()
+    rows = [0, 2035, 4095]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        flash_attn_func(q, k, v, num_splits=1)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out, lse = flash_attn_func(q, k, v, num_splits=1, return_attn_probs=True)
+        for spike in (True, False):
+            k[:, 23, :, 0].copy_(torch.full_like(original, 220) if spike else original)
+            graph.replay()
+            scores = (q[:, rows].double().transpose(1, 2) @ k[:, :, head_ids].double().permute(0, 2, 3, 1)) * 128 ** -0.5
+            expected = (scores.softmax(-1) @ v[:, :, head_ids].double().transpose(1, 2)).transpose(1, 2)
+            torch.testing.assert_close(out[:, rows].double(), expected, rtol=0.002, atol=0.002)
+            torch.testing.assert_close(lse[:, :, rows].double(), scores.logsumexp(-1), rtol=2e-6, atol=2e-5)
+
+
+@pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
+def test_flash_attn_hd128_bf16_skip_softmax_cancellation():
+    # Keep row_max unchanged when every element satisfies z <= 8.0 (matching Softmax::max_get_scale_skip)
+    # even if the 16-column thread probability sum exceeds 256.
+    q = torch.zeros(2, 4096, 16, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(2, 4096, 16, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros(2, 4096, 16, 128, device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 8.0
+    k[:, 0:64:2, :, 0] = 5.28125
+    k[:, 1:64:2, :, 0] = 6.34375
+    v[:, 0:64:2, :, 0] = 16.0
+    v[:, 1:64:2, :, 0] = -7.5625
+    out = flash_attn_func(q, k, v, causal=False, num_splits=1)
+    scores = (q[0, :1, 0].double() @ k[0, :, 0].double().T) * (128 ** -0.5)
+    expected = (scores.softmax(-1) @ v[0, :, 0].double())[0, 0].item()
+    got = out[0, 0, 0, 0].item()
+    assert abs(got - expected) < 5e-5, f"expected ~{expected:.8f}, got {got:.8f}"
+
+
+@pytest.mark.skipif(128 not in COMPILED_HDIMS, reason="requires HD128")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("seqlen_k", [4097, 4103, 4111])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_flash_attn_hd128_partial_tail_and_rescale(dtype, seqlen_k, varlen):
+    if (
+        varlen
+        and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE"
+    ):
+        pytest.skip("varlen disabled")
+    torch.manual_seed(211)
+    sq, nh, nhk, d = 4096, 16, 8, 128
+    q = torch.randn(1, sq, nh, d, device="cuda", dtype=dtype)
+    k = torch.randn(1, seqlen_k, nhk, d, device="cuda", dtype=dtype)
+    v = torch.randn(1, seqlen_k, nhk, d, device="cuda", dtype=dtype)
+    # Inject a late interior score spike after the tiny partial tail tile.
+    q[:, 0:32, :, 0] = 8.0
+    k[:, 1024:1040, :, 0] = 12.0
+    if varlen:
+        cu_q = torch.tensor([0, sq], device="cuda", dtype=torch.int32)
+        cu_k = torch.tensor([0, seqlen_k], device="cuda", dtype=torch.int32)
+        out, lse = flash_attn_varlen_func(
+            q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_q, cu_k, sq, seqlen_k,
+            causal=False, num_splits=1, return_attn_probs=True,
+        )[:2]
+        out = out.unsqueeze(0)
+        lse = lse.unsqueeze(0)
+    else:
+        out, lse = flash_attn_func(
+            q, k, v, causal=False, num_splits=1, return_attn_probs=True
+        )[:2]
+    rows = [0, 15, 2048, sq - 1]
+    h_idx = torch.arange(nh, device=q.device) // (nh // nhk)
+    scores = (
+        q[:, rows].double().transpose(1, 2)
+        @ k[:, :, h_idx].double().permute(0, 2, 3, 1)
+    ) * (d ** -0.5)
+    expected = (
+        scores.softmax(-1) @ v[:, :, h_idx].double().transpose(1, 2)
+    ).transpose(1, 2)
+    tol = 0.02 if dtype == torch.bfloat16 else 0.003
+    torch.testing.assert_close(
+        out[:, rows].double(), expected, rtol=tol, atol=tol
+    )
+    torch.testing.assert_close(
+        lse[:, :, rows].double(), scores.logsumexp(-1), rtol=2e-5, atol=2e-4
+    )
 
 
 def test_flash3_bw_compatibility() -> None:

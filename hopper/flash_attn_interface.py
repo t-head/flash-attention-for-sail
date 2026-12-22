@@ -1,6 +1,7 @@
 # Copyright (c) 2022-2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
 # Copyright (c) 2023, Tri Dao.
 
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
@@ -76,7 +77,21 @@ def _flash_attn_forward(
     s_aux: Optional[torch.Tensor] = None,
     qsa_allow_aiu: bool = False,
     deterministic: bool = False,
+    qsa_query_loc: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _flash_attn_forward_native(**locals())
+
+
+def _flash_attn_forward_native(
+    q, k, v, k_new, v_new, qv, out_, cu_seqlens_q, cu_seqlens_k,
+    cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k,
+    page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary,
+    q_descale, k_descale, v_descale, softmax_scale, causal, window_size_left,
+    window_size_right, attention_chunk, softcap, rotary_interleaved, scheduler_metadata,
+    num_splits, pack_gqa, sm_margin, s_aux, qsa_allow_aiu, deterministic,
+    qsa_query_loc=None, **scheduling,
+):
+    # Both inference entry points normalize strides before passing tensors to the native API.
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
     cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new = [
@@ -126,7 +141,11 @@ def _flash_attn_forward(
         s_aux,
         qsa_allow_aiu,
         deterministic,
+        qsa_query_loc=qsa_query_loc,
+        **scheduling,
     )
+    if scheduling.get("prepare_only"):
+        return out, softmax_lse, *rest
     # rest may contain out_accum, softmax_lse_accum
     out_accum = rest[0] if len(rest) > 0 and rest[0] is not None else torch.tensor([], device=out.device)
     softmax_lse_accum = rest[1] if len(rest) > 1 and rest[1] is not None else torch.tensor([], device=out.device)
@@ -172,11 +191,17 @@ def _flash_attn_forward_fake(
     s_aux: Optional[torch.Tensor] = None,
     qsa_allow_aiu: bool = False,
     deterministic: bool = False,
+    qsa_query_loc: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
     Returns tensors with the correct shapes and dtypes without actual computation.
     """
+    if qsa_query_loc is not None:
+        if (page_table is None or page_table.ndim != 3 or qsa_query_loc.dtype != torch.int32
+                or qsa_query_loc.device != q.device or qsa_query_loc.ndim != 1
+                or not qsa_query_loc.is_contiguous() or qsa_query_loc.numel() < 2):
+            raise ValueError("qsa_query_loc must be contiguous INT32 request offsets on q.device for QSA")
 
     # Determine if we're in varlen mode
     is_varlen_q = cu_seqlens_q is not None
@@ -436,7 +461,7 @@ def setup_context(ctx, inputs, output):
         ctx.deterministic = inputs[36] or torch.are_deterministic_algorithms_enabled()
         _check_qsa_backward_options(
             (inputs[25], inputs[26]), inputs[27], inputs[28], inputs[35],
-            tuple(inputs[i] for i in (3, 4, 5, 6, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 34)),
+            tuple(inputs[i] for i in (3, 4, 5, 6, 8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 34, 37)),
         )
         ctx.save_for_backward(q, k, v, out, softmax_lse, page_table, cu_seqlens_q, seqused_k)
         ctx.mark_non_differentiable(*output[1:])
@@ -1008,6 +1033,48 @@ def flash_attn_combine(out_partial, lse_partial, out=None, out_dtype=None):
     return flash_attn_3_cuda.fwd_combine(out_partial, lse_partial, out, out_dtype)
 
 
+def _use_prepared_decode(
+    q, k_cache, v_cache, k, qv, page_table, cu_seqlens_q, cache_seqlens,
+    cache_leftpad, max_seqlen_q, causal, window_size, attention_chunk, softcap,
+    num_splits, pack_gqa,
+):
+    """Treat decode as a no-op hint unless the native PPU planner is eligible."""
+    # Check explicit splits and QSA before device queries, including during tracing.
+    if (num_splits > 0 or page_table is None or page_table.ndim != 2
+            or k is not None or qv is not None or (pack_gqa is not None and not pack_gqa)
+            or q.dtype != torch.bfloat16 or q.shape[-1] != 256
+            or v_cache.shape[-1] != 256 or not q.is_cuda or softcap):
+        return False
+    is_varlen_q = cu_seqlens_q is not None
+    if q.ndim != (3 if is_varlen_q else 4):
+        return False
+    batch = cu_seqlens_q.shape[0] - 1 if is_varlen_q else q.shape[0]
+    heads_kv = k_cache.shape[-2]
+    if batch <= 0 or heads_kv <= 0 or q.shape[-2] <= heads_kv:
+        return False
+    if not (is_varlen_q or cache_seqlens is not None or cache_leftpad is not None):
+        return False
+    max_q = max_seqlen_q if is_varlen_q else q.shape[1]
+    if max_q is None:
+        return False
+    # Mirror native local-window normalization; the public API has no used-Q override.
+    max_k = page_table.shape[1] * k_cache.shape[1]
+    left, right = window_size
+    left = -1 if left >= max_k - 1 else left
+    right = -1 if right >= max_q - 1 else right
+    if max_q == 1 and left == right == -1 and attention_chunk == 0:
+        causal = False
+    if causal:
+        right = 0
+    is_causal = left < 0 and right == 0 and attention_chunk == 0
+    is_local = (left >= 0 or right >= 0 or attention_chunk >= 1) and not is_causal
+    if is_local:
+        return False
+    name = torch.cuda.get_device_name(q.device).lower()
+    return (any(tag in name for tag in ("ppu", "zw-"))
+            and torch.cuda.get_device_capability(q.device) == (8, 9))
+
+
 def flash_attn_with_kvcache(
     q,
     k_cache,
@@ -1043,6 +1110,10 @@ def flash_attn_with_kvcache(
     s_aux=None,
     qsa_allow_aiu: bool = False,
     deterministic: bool = False,
+    prepare_only: bool = False,
+    scheduler_workspace=None,
+    decode: bool = False,
+    qsa_query_loc: Optional[torch.Tensor] = None,
 ):
     """
     If k and v are not None, k_cache and v_cache will be updated *inplace* with the new values from
@@ -1142,6 +1213,14 @@ def flash_attn_with_kvcache(
            If num_splits == 1, we don't split the key/value. If num_splits == 0, we use a heuristic
            to automatically determine the number of splits.
            Don't change this unless you know what you are doing.
+        prepare_only: Return zero-initialized read-only scheduling metadata for a later
+            call with the same Q/K lengths, device, head configuration and dispatch options.
+            Prepared decode metadata must retain 16-byte data-pointer alignment.
+        scheduler_workspace: Optional contiguous device int32[32], initially zero.
+            A prepared forward consumes it once. Without it each invocation owns its counters.
+        decode: Identify a decode step for PPU scheduling, including speculative queries.
+            Explicit splits, QSA and other ineligible calls keep the custom-op path.
+            Automatic decode partial O/LSE storage is bounded to 1 GiB.
         return_softmax_lse: bool. Whether to return the logsumexp of the attention scores.
 
     Return:
@@ -1159,7 +1238,7 @@ def flash_attn_with_kvcache(
         _check_qsa_backward_options(
             window_size, attention_chunk, softcap, qsa_allow_aiu,
             (k, v, qv, cu_seqlens_k_new, cache_batch_idx, cache_leftpad,
-             rotary_cos, rotary_sin, rotary_seqlens, q_descale, k_descale, v_descale, s_aux),
+             rotary_cos, rotary_sin, rotary_seqlens, q_descale, k_descale, v_descale, s_aux, qsa_query_loc),
         )
     if softmax_scale is None:
         softmax_scale = (q.shape[-1] + (qv.shape[-1] if qv is not None else 0)) ** (-0.5)
@@ -1174,7 +1253,17 @@ def flash_attn_with_kvcache(
             (cache_batch,), cache_seqlens, dtype=torch.int32, device=k_cache.device
         )
         cache_seqlens = maybe_contiguous(cache_seqlens)
-    out, softmax_lse, *rest = _flash_attn_forward(
+    # Inference-only scheduling options share the native forward argument list.
+    # A plan is reusable while lengths, packing, split capacity and device stay fixed.
+    # A caller-supplied workspace must hold 32 fresh zeroed int32 counters per call.
+    forward = _flash_attn_forward
+    if prepare_only or scheduler_workspace is not None or (decode and _use_prepared_decode(
+            q, k_cache, v_cache, k, qv, page_table, cu_seqlens_q, cache_seqlens,
+            cache_leftpad, max_seqlen_q, causal, window_size, attention_chunk, softcap,
+            num_splits, pack_gqa)):
+        forward = partial(_flash_attn_forward_native, prepare_only=prepare_only,
+                          scheduler_workspace=scheduler_workspace, decode=decode)
+    out, softmax_lse, *rest = forward(
         q,
         k_cache,
         v_cache,
@@ -1209,7 +1298,10 @@ def flash_attn_with_kvcache(
         s_aux,
         qsa_allow_aiu,
         deterministic,
+        qsa_query_loc,
     )
+    if prepare_only:
+        return out
     # return (out, softmax_lse) if return_softmax_lse else out
     return (out, softmax_lse, *rest) if return_softmax_lse else out
 
