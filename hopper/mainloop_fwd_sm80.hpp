@@ -172,6 +172,16 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool Varlen = Varlen_;
     static constexpr bool PagedKV = PagedKV_;
 #if defined(USE_PPU) && USE_AIU
+    static constexpr bool ShareTeamKV = ArchTag::kMinComputeCapability == 89
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+        && !Varlen && !Is_causal && !Is_local
+#endif
+        && !PagedKV && !Has_softcap && !Is_FP8 && (!Is_local || Varlen)
+        && get<2>(TileShape_MNK{}) == 128 && kHeadDimV == 128;
+#else
+    static constexpr bool ShareTeamKV = false;
+#endif
+#if defined(USE_PPU) && USE_AIU
     static constexpr int kBlockNPagedPerAiuLoad = kBlockNPagedPerAiuLoad_;
     static constexpr bool PagedKVAiu = PagedKVAiu_;
 #else
@@ -989,9 +999,14 @@ struct CollectiveMainloopFwdSm80 {
             gmem_tiled_copy_V.desc_ = AiuDesc{nullptr, seqlen_info.seqlen_k, get<0>(params.stride_V), kBlockN, kBlockKGmem, aiu_offset_v};
         }
         const int warp_idx = __ppu_read_firstlane(threadIdx.x / 32);
+        static constexpr bool DeferDenseV = ArchTag::kMinComputeCapability == 89
+            && kHeadDim == 128 && kHeadDimV == 128 && kBlockM == 128 && kBlockN == 64
+            && kStages == 1 && kNWarps == 4 && !Is_FP8 && !PackGQA && !Is_QSA && !Split
+            && !Varlen && !PagedKV && !Has_softcap && !Is_local && !Is_causal;
         [[maybe_unused]] const int lane = threadIdx.x % 32;  // P3 only
         const int tid_thread_slice = warp_idx * 32;
 #else
+        static constexpr bool DeferDenseV = false;
         const int tid_thread_slice = thread_idx;
 #endif
         // TSM uses a warp-uniform descriptor; LDSM uses lane-local addresses.
@@ -1289,8 +1304,12 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 {
-                    flash::copy</*Is_even_MN=*/true>(
-                        gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur, t0KcK, tKpK);
+                    if constexpr (DeferDenseV) {
+                        if (warp_idx == 1) { cute::copy(gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur); }
+                    } else {
+                        flash::copy</*Is_even_MN=*/true>(
+                            gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur, t0KcK, tKpK);
+                    }
                 }
 #else
                 // Instead of passing in tKcK, we pass in t0KcK and subtract the offset from the limit
@@ -1331,8 +1350,12 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 {
-                    flash::copy</*Is_even_MN=*/true>(
-                        gmem_tiled_copy_V, tVgV_cur, tVsV_cur, t0VcV, tVpV);
+                    if constexpr (DeferDenseV) {
+                        if (warp_idx == 2) { cute::copy(gmem_tiled_copy_V, tVgV_cur, tVsV_cur); }
+                    } else {
+                        flash::copy</*Is_even_MN=*/true>(
+                            gmem_tiled_copy_V, tVgV_cur, tVsV_cur, t0VcV, tVpV);
+                    }
                 }
 #else
                 int const seqlenk_row_limit = seqlen_info.seqlen_k - n_block * kBlockN - get<0>(tVcV(_0{}, _0{}, _0{}));
@@ -1761,10 +1784,12 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 if constexpr (kStages == 1) {
+                    // Dense SM89 HD128 can overlap V with softmax. The first
+                    // barrier still protects K, the second waits before PV.
                     // Adjust the loadV wait point according to the headdim.
                     // Smaller headdim coresponds to shorter QK gemm, and  PagedKV costs longer loading time,
                     // thus we need to move the wait point farther.
-                    if constexpr (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV)) {
+                    if constexpr (DeferDenseV || kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV)) {
                         // Move the waiting of load_V_next to the point before PV gemm for better performance, and need __syncthreads here to guarantee K in tsm has all been used.
                         // According to the test, it only benefits for headdim <= 128.
                         __syncthreads();
@@ -1808,6 +1833,30 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (Is_QSA_FP8) {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf, true>(tSrS);
                 } else if constexpr (FA4SkipRescaleO) {
+#if USE_AIU
+                    if constexpr (DeferDenseV && !Is_first_iter) {
+                        // A rescale needs a row maximum more than 8 log2 units
+                        // above the old one. Use the ordinary path for ties,
+                        // nonpositive scales or any lane that cannot exclude it.
+                        Tensor x = make_tensor(tSrS.data(), convert_layout_acc_rowcol(tSrS.layout()));
+                        constexpr int rows = decltype(size<0>(x))::value;
+                        constexpr int cols = decltype(size<1>(x))::value;
+                        float const scale = softmax.softmax_scale_log2;
+                        float const limit = scale <= 0.1328125f ? 60.f : 8.f;
+                        bool need = !(scale > 0.f && scale <= 1.f);
+                        #pragma unroll
+                        for (int row = 0; row < rows; ++row) {
+                            float const top = hd128_reduce<cols>([&](int i) { return x(row, i); }, MaxOp<float>{});
+                            need |= !(top < softmax.row_max(row) + limit);
+                        }
+                        if (__builtin_expect(__ballot_sync(0xffffffff, need) == 0, 1)) {
+                            softmax.need_rescale = false;
+                            auto scales = make_fragment_like(softmax.row_max);
+                            cute::fill(scales, 1.f);
+                            return scales;
+                        }
+                    }
+#endif
                     return softmax.template max_get_scale_skip<Is_first_iter, Check_inf>(tSrS);
                 } else {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf>(tSrS);
@@ -1936,7 +1985,7 @@ struct CollectiveMainloopFwdSm80 {
                 if (defer_v_wait) { flash::cp_async_wait<1>(); __syncthreads(); }
             }
 #endif
-            if constexpr (kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV))) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
+            if constexpr (kStages == 1 && (DeferDenseV || kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV))) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             if constexpr (UseDecoupled) {
                 constexpr int VSourceN = UseInterleavedKVLayout ? kBlockN
@@ -2237,18 +2286,61 @@ struct CollectiveMainloopFwdSm80 {
         }
     }
 
-#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
     template<int N, class Get, class Op>
     CUTLASS_DEVICE static float hd128_reduce(Get get_value, Op op) {
+        static_assert(N > 0 && (N & (N - 1)) == 0);
         if constexpr (N == 1) { return get_value(0); }
         else {
             return op(hd128_reduce<N / 2>(get_value, op),
                       hd128_reduce<N / 2>([&](int i) { return get_value(i + N / 2); }, op));
         }
     }
-#endif
 
-    template <typename SharedStorage, typename FrgTensorO, typename Softmax>
+    template <typename Scores, typename Softmax, typename FrgTensorO>
+    CUTLASS_DEVICE static void
+    update_dense_scores(Scores& scores, Softmax& softmax, FrgTensorO& output) {
+        // Keep four partial maxima per row in accumulator layout so the
+        // rescale path can reuse them without scanning the scores again.
+        Tensor x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+        constexpr int rows = decltype(size<0>(x))::value;
+        constexpr int cols = decltype(size<1>(x))::value;
+        static_assert(rows % 2 == 0 && cols % 4 == 0);
+        Tensor reduced = make_tensor<float>(Shape<Shape<_2, _2, _2>, Int<rows / 2>, _1>{});
+        Tensor partial = make_tensor(reduced.data(), convert_layout_acc_rowcol(reduced.layout()));
+        // For a positive scale select a limit with limit * scale <= 8.
+        // top < round(prev + limit) implies top - prev < limit before
+        // rounding. All borderline values go through max_get_scale_skip.
+        float const scale = softmax.softmax_scale_log2;
+        float const limit = scale <= 0.1328125f ? 60.f : 8.f;
+        bool may_rescale = !(scale > 0.f && scale <= 1.f);
+        #pragma unroll
+        for (int row = 0; row < rows; ++row) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                constexpr int width = cols / 4;
+                float local = x(row, i * width);
+                #pragma unroll
+                for (int j = 1; j < width; ++j) {
+                    local = MaxOp<float>{}(local, x(row, i * width + j));
+                }
+                partial(row, i) = local;
+            }
+            // A quad maximum is one of its lane maxima. With positive
+            // scale, any rescale in max_get_scale_skip must vote here.
+            float top = partial(row, 0);
+            #pragma unroll
+            for (int j = 1; j < 4; ++j) { top = MaxOp<float>{}(top, partial(row, j)); }
+            float const prev = softmax.row_max(row);
+            may_rescale |= !(top < prev + limit);
+        }
+        if (__builtin_expect(__ballot_sync(0xffffffff, may_rescale) != 0, 0)) {
+            auto scales = softmax.template max_get_scale_skip<false, true>(reduced);
+            if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
+        }
+        softmax.template online_softmax<false, true>(scores);
+    }
+
+    template <bool share_tiles, typename SharedStorage, typename FrgTensorO, typename Softmax>
     CUTLASS_DEVICE bool
     mma_hd128_team(Params const& params, FrgTensorO& output, Softmax& softmax, int tid,
                    SeqlenInfo_t const& lengths, cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
@@ -2266,7 +2358,7 @@ struct CollectiveMainloopFwdSm80 {
         int const n_tiles = Is_local ? std::max(0, n_max - n_min) : n_max;
         if (n_tiles <= 0) { return false; }
         int partner_n_tiles = n_tiles;
-        if (odd_head) {
+        if (!share_tiles && odd_head) {
             if (partner_m < 0 || partner_m * kBlockM >= sq) {
                 partner_n_tiles = 0;
             } else {
@@ -2277,9 +2369,21 @@ struct CollectiveMainloopFwdSm80 {
                 partner_n_tiles = std::max(0, get<1>(prange) - pmin);
             }
         }
-        bool const sync_partner = !odd_head || (partner_n_tiles > 0);
+        bool const sync_partner = share_tiles || !odd_head || (partner_n_tiles > 0);
 
         Tensor sQ = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
+        // Each partner owns one of two K/V buffers. The tile parity
+        // picks its buffer without changing the order of either GEMM.
+        auto kv_storage = [&](int n) -> SharedStorage& {
+            if constexpr (share_tiles) { return (&storage)[2 * ((n_max - 1 - n) & 1) - (team & 2)]; }
+            else { return storage; }
+        };
+        auto key_tile = [&](int n) {
+            return make_tensor(make_smem_ptr(kv_storage(n).tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        };
+        auto value_tile = [&](int n) {
+            return make_tensor(make_smem_ptr(kv_storage(n).tensors.mainloop.smem_v.data()), SmemLayoutV{});
+        };
         Tensor sK = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
         Tensor sV = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutV{});
         Tensor sVt = make_tensor(make_smem_ptr(storage.tensors.mainloop.smem_v.data()), SmemLayoutVt{});
@@ -2339,7 +2443,8 @@ struct CollectiveMainloopFwdSm80 {
                     Tensor k_d = make_tensor(make_gmem_ptr(params.ptr_K + lengths.offset_k * get<0>(params.stride_K)),
                                              params.shape_K, params.stride_K)(_, _, kv_head, batch_k);
                     Tensor gK = local_tile(make_mix_tensor_like(k_d), select<1, 2>(TileShape_MNK{}), make_coord(n, _0{}));
-                    cute::copy(copy_k, copy_k.get_thread_slice(tid).partition_S(gK), tKsK_p);
+                    auto thr_copy = copy_k.get_thread_slice(tid);
+                    cute::copy(copy_k, thr_copy.partition_S(gK), thr_copy.partition_D(key_tile(n)(_, _, _0{})));
                 }
             }
         };
@@ -2350,11 +2455,12 @@ struct CollectiveMainloopFwdSm80 {
                 Tensor mV_cur_copy = cute::tiled_divide(make_mix_tensor_like(mV_cur), Shape<_16, Int<kBlockKGmem>>{})(_, _0{}, _);
                 cute::copy(copy_v, mV_cur_copy, tVsV_p(_, warp, _));
             } else {
-                if (warp == 0) {
+                if (warp == (share_tiles ? 1 : 0)) {
                     Tensor v_d = make_tensor(make_gmem_ptr(params.ptr_V + lengths.offset_k * get<0>(params.stride_V)),
                                              params.shape_K, params.stride_V)(_, _, kv_head, batch_k);
                     Tensor gV = local_tile(make_mix_tensor_like(v_d), select<2, 1>(TileShape_MNK_PV{}), make_coord(n, _0{}));
-                    cute::copy(copy_v, copy_v.get_thread_slice(tid).partition_S(gV), tVsV_p);
+                    auto thr_copy = copy_v.get_thread_slice(tid);
+                    cute::copy(copy_v, thr_copy.partition_S(gV), thr_copy.partition_D(value_tile(n)(_, _, _0{})));
                 }
             }
         };
@@ -2377,6 +2483,14 @@ struct CollectiveMainloopFwdSm80 {
             load_v(n_max - 1);
             copy_v.desc_.dim_h = 16;
             cute::cp_async_fence();
+        } else if constexpr (share_tiles) {
+            if (team < 2) {
+                load_k(n_max - 1);
+                load_v(n_max - 1);
+            } else if (n_max > n_min + 1) {
+                load_k(n_max - 2);
+            }
+            cute::cp_async_fence();
         } else {
             load_k(n_max - 1);
             cute::cp_async_fence();
@@ -2393,13 +2507,13 @@ struct CollectiveMainloopFwdSm80 {
         auto q_slice = q_copy.get_thread_slice(warp * 32);
         auto k_slice = k_copy.get_thread_slice(warp * 32);
         Tensor tQsQ = q_slice.partition_S(make_mix_tensor_like(sQ));
-        Tensor tKs = k_slice.partition_S(make_mix_tensor_like(sK));
         Tensor q_frag = thr.partition_fragment_A(sQ);
         Tensor k_frag = thr.partition_fragment_B(sK(_, _, _0{}));
         Tensor v_frag = thr.partition_fragment_B(sVt(_, _, _0{}));
         Tensor scores = partition_fragment_C(tiled_mma, select<0, 1>(TileShape_MNK{}));
         Tensor p_frag = make_tensor_like<Element>(make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout())));
-        auto qk = [&] {
+        auto qk = [&](int n) {
+            Tensor tKs = k_slice.partition_S(make_mix_tensor_like(key_tile(n)));
             clear(scores);
             gemm_sm80_hd128_team(scores, q_frag, k_frag, tQsQ, tKs(_, _, _, 0),
                 tiled_mma, q_copy, k_copy, q_slice, k_slice);
@@ -2407,8 +2521,9 @@ struct CollectiveMainloopFwdSm80 {
         using VLoad = PPU0015_TSM_LD_SWZL<Element, kBlockN, kBlockKGmem, true, true, kHeadDimV / kBlockKGmem>;
         auto v_copy = make_tiled_copy_B(Copy_Atom<VLoad, Element>{}, tiled_mma);
         auto v_slice = v_copy.get_thread_slice(warp * 32);
-        Tensor tVs = v_slice.partition_S(make_mix_tensor_like(sVt));
-        auto pv = [&] {
+        auto pv = [&](int n) {
+            Tensor vt = make_tensor(make_smem_ptr(kv_storage(n).tensors.mainloop.smem_v.data()), SmemLayoutVt{});
+            Tensor tVs = v_slice.partition_S(make_mix_tensor_like(vt));
             // Let the compiler schedule V TSM->VReg loads generally across all shapes/dtypes.
             flash::gemm_rs_sm80(output, p_frag, v_frag, tVs(_, _, _, 0), tiled_mma, v_copy, v_slice);
         };
@@ -2504,6 +2619,78 @@ struct CollectiveMainloopFwdSm80 {
             #pragma unroll
             for (int row = 0; row < Rows; ++row) { softmax.row_sum(row) += sums[row]; }
         };
+        // In-place probabilities keep raw logits and the converted P fragment
+        // from being live together. Preserve the opt-in per-part sum tree.
+        auto shared_softmax = [&](auto speculate) {
+            auto x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+            constexpr int Rows = decltype(size<0>(x))::value, Cols = decltype(size<1>(x))::value;
+            constexpr int Parts = decltype(size<2>(p_frag))::value, Width = Cols / Parts;
+            static_assert(Cols % Parts == 0);
+            float const scale = softmax.softmax_scale_log2;
+            float offsets[Rows], shifted[Rows] = {};
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                offsets[row] = softmax.row_max(row) == -INFINITY ? 0.f : softmax.row_max(row) * scale;
+            }
+            if constexpr (!decltype(speculate)::value) {
+                // With positive scale the local maximum commutes with the
+                // affine transform. Keep the maxima in log2 units for the
+                // same shift and reciprocal-scale rounding as the opt-in path.
+                float tops[Rows];
+                bool check = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    float top = hd128_reduce<Cols>([&](int col) { return x(row, col); }, MaxOp<float>{});
+                    tops[row] = __fmaf_rn(top, scale, -offsets[row]);
+                    check |= !(tops[row] <= 8.f) || softmax.row_max(row) == -INFINITY;
+                }
+                if (__builtin_expect(__ballot_sync(0xffffffff, check) != 0, 0)) {
+                    __ppu_sched_bound();
+                    MaxOp<float> max_op;
+                    bool need = false;
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        tops[row] = Allreduce<4>::run(tops[row], max_op);
+                        need |= tops[row] > 8.f || softmax.row_max(row) == -INFINITY;
+                    }
+                    if (need) {
+                        typename Softmax::TensorT scales;
+                        #pragma unroll
+                        for (int row = 0; row < Rows; ++row) {
+                            float const prev = softmax.row_max(row);
+                            float const next = prev == -INFINITY ? tops[row] / scale
+                                : fmaxf(prev, (tops[row] + offsets[row]) / scale);
+                            float const safe = next == -INFINITY ? 0.f : next;
+                            scales(row) = prev == -INFINITY ? 0.f : (next > prev ? exp2f((prev - safe) * scale) : 1.f);
+                            shifted[row] = next > prev ? safe * scale - offsets[row] : 0.f;
+                            softmax.row_max(row) = next;
+                            softmax.row_sum(row) = __fmul_rn(softmax.row_sum(row), scales(row));
+                        }
+                        softmax.rescale_o(output, scales);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                #pragma unroll
+                for (int col = 0; col < Cols; ++col) {
+                    float z = __fmaf_rn(x(row, col), scale, -offsets[row]);
+                    x(row, col) = exp2f(z - shifted[row]);
+                }
+            }
+            bool retry = false;
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                float sum = 0.f;
+                #pragma unroll
+                for (int k = 0; k < Parts; ++k) {
+                    sum += hd128_reduce<Width>([&](int j) { return x(row, k * Width + j); }, SumOp<float>{});
+                }
+                retry |= !(sum <= 256.f) || softmax.row_max(row) == -INFINITY;
+                softmax.row_sum(row) += sum;
+            }
+            return retry;
+        };
 #endif
         // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
         auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
@@ -2515,13 +2702,20 @@ struct CollectiveMainloopFwdSm80 {
         };
         int n = n_max - 1;
         clear(output);
-        begin(0);
-        flash::cp_async_wait<1>();
-        sync();
-        qk();
-        sync();
-        if (n > n_min) { load_k(n - 1); }
-        cute::cp_async_fence();
+        if constexpr (share_tiles) {
+            flash::cp_async_wait<0>();
+            sync();
+            begin(0);
+            qk(n);
+        } else {
+            begin(0);
+            flash::cp_async_wait<1>();
+            sync();
+            qk(n);
+            sync();
+            if (n > n_min) { load_k(n - 1); }
+            cute::cp_async_fence();
+        }
         end(0);
         flash::Mask<kBlockM, kBlockN, false, TiledMma> mask(
             tid, sq, sk, params.window_size_left, params.window_size_right, 0,
@@ -2560,51 +2754,210 @@ struct CollectiveMainloopFwdSm80 {
             lengths, m, n_min, params.window_size_right, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
         int const masked_left = !Is_local ? n_min : BlockMN_t::get_n_block_min_before_local_mask(
             lengths, m, n_min, params.window_size_left, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
-        CUTLASS_PRAGMA_NO_UNROLL
-        for (--n; n >= n_min; --n) {
-            int const phase = n_max - 1 - n;
-            flash::cp_async_wait<1>();
-            begin(phase);
-            if constexpr (!PagedKV) {
-                // Without a partner, no phase barrier publishes warp 0's V
-                // load to the other three warps before they read the tile.
-                if (!sync_partner) { sync(); }
-            }
-            pv();
-            flash::cp_async_wait<0>();
-            sync();
-            load_v(n);
-            cute::cp_async_fence();
-            qk();
-            sync();
-            if (n > n_min) { load_k(n - 1); }
-            cute::cp_async_fence();
-            end(phase);
-            if constexpr (Is_causal || Is_local) {
-                if (n >= masked_right || (Is_local && n < masked_left)) {
-                    apply_mask(n);
-                    auto scales = softmax.template max_get_scale<false, true>(scores);
-                    softmax.template online_softmax<false, true>(scores);
-                    softmax.rescale_o(output, scales);
-                    convert_p();
-                    continue;
+        if constexpr (share_tiles) {
+            // A warp can retry after the partner has already started the next
+            // prefetch. K in shared memory is then no longer ours to read.
+            // Rebuild these unmasked scores from the immutable K input and
+            // this team's Q, with the same MMA layout and K reduction order.
+            auto replay_qk = [&](int n) {
+                Tensor keys = make_tensor(make_gmem_ptr(params.ptr_K + lengths.offset_k * get<0>(params.stride_K)),
+                                          params.shape_K, params.stride_K)(_, _, kv_head, batch_k);
+                Tensor tile = local_tile(keys, select<1, 2>(TileShape_MNK{}), make_coord(n, _0{}));
+                Tensor src = thr.partition_B(tile);
+                auto dst = q_slice.retile_D(q_frag);
+                clear(scores);
+                #pragma unroll
+                for (int i = 0; i < size<2>(q_frag); ++i) {
+                    Tensor from = src(_, _, i);
+                    Tensor to = k_frag(_, _, i);
+                    #pragma unroll
+                    for (int j = 0; j < size(to); ++j) { to(j) = from(j); }
+                    cute::copy(q_copy, tQsQ(_, _, i), dst(_, _, i));
+                    cute::gemm(tiled_mma, q_frag(_, _, i), k_frag(_, _, i), scores);
+                    __ppu_sched_bound();
                 }
-            }
+            };
+
+            bool use_max = false;
+            auto speculative_softmax = [&](int n) {
+                auto prev = make_fragment_like(softmax.row_sum);
+                cute::copy(softmax.row_sum, prev);
 #ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
-            exact_skip_softmax();
+                bool retry = shared_softmax(cute::true_type{});
 #else
-            auto scales = softmax.template max_get_scale_skip<false, true>(scores);
-            softmax.template online_softmax<false, true>(scores);
-            if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
-            convert_p();
+                // Keep the default sum order. A rescale would require some
+                // score to exceed the old scaled maximum by more than 8.
+                // Under these bounds the rounded exponent then exceeds 7.9,
+                // so one nonnegative contribution alone exceeds 238. With
+                // 16 adds per lane and sum <= 2^20, a rise <= 192 rules it out.
+                // Retry outside these bounds instead of relying on cancellation.
+                static_assert(decltype(size(scores))::value == 64);
+                softmax.template online_softmax<false, true>(scores);
+                float const scale = softmax.softmax_scale_log2;
+                bool retry = !(scale > 0.f && scale <= 1.f);
+                #pragma unroll
+                for (int i = 0; i < size(prev); ++i) {
+                    retry |= !(softmax.row_sum(i) <= prev(i) + 192.f && prev(i) <= 1048576.f
+                               && fabsf(softmax.row_max(i)) <= 65536.f);
+                }
 #endif
+                convert_p();
+                if (__builtin_expect(__ballot_sync(0xffffffff, retry) != 0, 0)) {
+                    __ppu_sched_bound();
+                    use_max = true;
+                    cute::copy(prev, softmax.row_sum);
+                    replay_qk(n);
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    shared_softmax(cute::false_type{});
+                    convert_p();
+#else
+                    auto scales = softmax.template max_get_scale_skip<false, true>(scores);
+                    if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
+                    softmax.template online_softmax<false, true>(scores);
+                    convert_p();
+#endif
+                }
+            };
+            auto run_step = [&](int n, auto local_edge, auto speculate) {
+                int const phase = n_max - 1 - n;
+                // begin waits for the partner to finish using the old tiles.
+                // Prefetch into the free buffers during PV(n+1) and QK(n).
+                flash::cp_async_wait<0>();
+                __ppu_barrier_sync(first + (team >= 2), 2 * NumMmaThreads, 0);
+                if (team < 2) {
+                    if (n > n_min) { load_k(n - 1); }
+                    load_v(n);
+                }
+                cute::cp_async_fence();
+                pv(n + 1);
+                qk(n);
+                end(phase);
+                if constexpr (Is_causal || decltype(local_edge)::value) {
+                    if (Is_local || n >= masked_right) {
+                        apply_mask(n);
+                        auto scales = softmax.template max_get_scale<false, true>(scores);
+                        softmax.template online_softmax<false, true>(scores);
+                        softmax.rescale_o(output, scales);
+                        convert_p();
+                        return;
+                    }
+                }
+                if constexpr (decltype(speculate)::value) {
+                    speculative_softmax(n);
+                } else {
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    shared_softmax(cute::false_type{});
+                    convert_p();
+#else
+                    update_dense_scores(scores, softmax, output);
+                    convert_p();
+#endif
+                }
+            };
+            auto step = [&](int n, auto local_edge) { run_step(n, local_edge, cute::false_type{}); };
+            --n;
+            if constexpr (Is_local) {
+                // Both partners visit the same descending K tiles. Keep
+                // masking off the interior path even for asymmetric windows.
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; n >= n_min && n >= masked_right; --n) { step(n, cute::true_type{}); }
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; n >= n_min && n >= masked_left; --n) { step(n, cute::false_type{}); }
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; n >= n_min; --n) { step(n, cute::true_type{}); }
+            } else if constexpr (Is_causal) {
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; n >= n_min; --n) { step(n, cute::false_type{}); }
+            } else {
+                if constexpr (!Varlen) {
+#ifndef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    // Large initial logits predict frequent rescaling. Avoid replaying
+                    // QK for these warps and go directly to the regular loop.
+                    bool high = false;
+                    #pragma unroll
+                    for (int i = 0; i < size(softmax.row_max); ++i) {
+                        high |= !(fabsf(softmax.row_max(i)) * softmax.softmax_scale_log2 < 8.f);
+                    }
+                    use_max = __ballot_sync(0xffffffff, high) != 0;
+#endif
+                    // Switch back to the standard max check after the first
+                    // group of tiles that needs to replay. Each warp keeps
+                    // exactly the same tile order and barrier count.
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; n >= n_min + 1 && !use_max; n -= 2) {
+                        run_step(n - 0, cute::false_type{}, cute::true_type{});
+                        run_step(n - 1, cute::false_type{}, cute::true_type{});
+                    }
+                } else {
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; n >= n_min + 3; n -= 4) {
+                        step(n - 0, cute::false_type{});
+                        step(n - 1, cute::false_type{});
+                        step(n - 2, cute::false_type{});
+                        step(n - 3, cute::false_type{});
+                    }
+                }
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; n >= n_min; --n) { step(n, cute::false_type{}); }
+            }
+        } else {
+            CUTLASS_PRAGMA_NO_UNROLL
+            for (--n; n >= n_min; --n) {
+                int const phase = n_max - 1 - n;
+                flash::cp_async_wait<1>();
+                begin(phase);
+                if constexpr (!PagedKV) {
+                    // Without a partner, no phase barrier publishes warp 0's V
+                    // load to the other three warps before they read the tile.
+                    if (!sync_partner) { sync(); }
+                }
+                pv(n + 1);
+                flash::cp_async_wait<0>();
+                sync();
+                load_v(n);
+                cute::cp_async_fence();
+                qk(n);
+                sync();
+                if (n > n_min) { load_k(n - 1); }
+                cute::cp_async_fence();
+                end(phase);
+                if constexpr (Is_causal || Is_local) {
+                    if (n >= masked_right || (Is_local && n < masked_left)) {
+                        apply_mask(n);
+                        auto scales = softmax.template max_get_scale<false, true>(scores);
+                        softmax.template online_softmax<false, true>(scores);
+                        softmax.rescale_o(output, scales);
+                        convert_p();
+                        continue;
+                    }
+                }
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                exact_skip_softmax();
+#else
+                if constexpr (PagedKV || Is_causal || Is_local) {
+                    auto scales = softmax.template max_get_scale_skip<false, true>(scores);
+                    softmax.template online_softmax<false, true>(scores);
+                    if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
+                } else {
+                    update_dense_scores(scores, softmax, output);
+                }
+                convert_p();
+#endif
+            }
         }
-        begin(n_tiles);
-        flash::cp_async_wait<1>();
-        sync();
-        pv();
+        if constexpr (share_tiles) {
+            flash::cp_async_wait<0>();
+            begin(n_tiles);
+        } else {
+            begin(n_tiles);
+            flash::cp_async_wait<1>();
+            sync();
+        }
+        pv(n_min);
         end(n_tiles);
-        if (odd_head) {
+        // The epilogue reuses this storage. Wait for both final V reads.
+        if constexpr (share_tiles) { __ppu_barrier_sync(first, 2 * NumMmaThreads, 0); }
+        if (!share_tiles && odd_head) {
             if (sync_partner && n_tiles < partner_n_tiles) {
                 if (team < 2) {
                     for (int p = n_tiles + 1; p <= partner_n_tiles; ++p) {

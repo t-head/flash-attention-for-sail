@@ -208,9 +208,52 @@ public:
             int const bidb = LptGrid ? int(blockIdx.y) : int(blockIdx.z);
             int head, m, partner_m;
             bool const odd_head = (h & 1) != 0;
-            if (!odd_head) {
+            bool share_tiles = CollectiveMainloop::ShareTeamKV;
+            if constexpr (CollectiveMainloop::ShareTeamKV && !Is_causal && !Is_local) {
+                // Keep the original grid. Partners t and t^2 may share K/V if
+                // they address the same KV head or two rows of the same head.
                 if ((h & 3) == 0) {
-                    head = 4 * hg_idx + team;
+                    int const ratio = params.mainloop.qhead_per_khead_divmod.divisor;
+                    if ((ratio & 1) == 0) {
+                        head = 4 * hg_idx + (team & 1) * 2 + (team >> 1);
+                        m = partner_m = mg_idx;
+                    } else if ((params.scheduler.num_blocks & 1) && mg_idx + 1 == params.scheduler.num_blocks) {
+                        share_tiles = false;
+                        head = 4 * hg_idx + team;
+                        m = partner_m = mg_idx;
+                    } else {
+                        head = 4 * hg_idx + 2 * (mg_idx & 1) + (team & 1);
+                        partner_m = mg_idx & ~1;
+                        m = partner_m + (team >> 1);
+                    }
+                } else {
+                    head = odd_head ? hg_idx : 2 * hg_idx + (team & 1);
+                    partner_m = odd_head ? 4 * mg_idx + 2 * (team & 1) : 2 * mg_idx;
+                    m = partner_m + (team >> 1);
+                }
+            } else if (!odd_head) {
+                if constexpr (CollectiveMainloop::ShareTeamKV) {
+                    // Causal and local partners need identical Q rows so that
+                    // their K tile ranges and barrier counts match. Adjacent
+                    // heads share a KV head exactly when the ratio is even.
+                    share_tiles = (params.mainloop.qhead_per_khead_divmod.divisor & 1) == 0
+                        && params.scheduler.num_blocks >= 16;
+                }
+                if ((h & 3) == 0) {
+                    int group = hg_idx;
+                    if constexpr (Is_local && CollectiveMainloop::ShareTeamKV) {
+                        // On wide KV rows consecutive Q blocks otherwise hit
+                        // the same KV head at a stride of 4 KiB or more.
+                        if (share_tiles && get<2>(params.mainloop.shape_K) >= 16) {
+                            // Rotate every four Q tiles. XOR only within the
+                            // largest power-of-two divisor of the group count
+                            // so each row still visits every head exactly once.
+                            int const groups = h / 4;
+                            int const mask = (groups & -groups) - 1;
+                            group ^= (mg_idx >> 2) & mask;
+                        }
+                    }
+                    head = 4 * group + (share_tiles ? (team & 1) * 2 + (team >> 1) : team);
                     m = mg_idx;
                 } else {
                     head = 2 * hg_idx + (team >> 1);
@@ -218,6 +261,7 @@ public:
                 }
                 partner_m = m;
             } else {
+                share_tiles = false;
                 head = hg_idx;
                 int const m_off = ((team & 1) << 1) | (team >> 1);
                 m = 4 * mg_idx + m_off;
@@ -230,10 +274,27 @@ public:
             SeqlenInfo_t lengths{bidb, get<0>(p.shape_Q),
                            !PagedKV ? int(get<0>(p.shape_K)) : int(size<0>(p.shape_K) * size<1>(p.shape_pagetable)), 0,
                            p.cu_seqlens_q, p.cu_seqlens_k, nullptr, p.seqused_q, p.seqused_k, nullptr, nullptr};
-            if (m * kBlockM >= lengths.seqlen_q) { return; }
+            bool const inactive = m * kBlockM >= lengths.seqlen_q;
+            if (inactive) {
+                if (!share_tiles || partner_m * kBlockM >= lengths.seqlen_q) { return; }
+                // An unpaired last tile still needs both teams at the barriers.
+                // Reuse its valid Q rows and suppress the duplicate store.
+                m = partner_m;
+            }
             cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m, head, bidb, 0};
-            if (mainloop.mma_hd128_team(
-                    p, output, softmax, tid, lengths, coord, storage, team, partner_m, odd_head)) {
+            bool valid;
+            if constexpr (CollectiveMainloop::ShareTeamKV) {
+                valid = share_tiles
+                    ? mainloop.template mma_hd128_team<true>(
+                        p, output, softmax, tid, lengths, coord, storage, team, partner_m, odd_head)
+                    : mainloop.template mma_hd128_team<false>(
+                        p, output, softmax, tid, lengths, coord, storage, team, partner_m, odd_head);
+            } else {
+                valid = mainloop.template mma_hd128_team<false>(
+                    p, output, softmax, tid, lengths, coord, storage, team, partner_m, odd_head);
+            }
+            if (inactive) { return; }
+            if (valid) {
                 epilogue.template store<false, true>(params.epilogue, output, softmax.row_sum, storage,
                                                       TiledMma{}, tid, coord, TiledMma{}, 4 + team);
             } else {

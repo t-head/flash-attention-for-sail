@@ -29,6 +29,18 @@ inline bool should_use_hd64_wide_q(Flash_fwd_params const& p) {
 #if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
 #include <cmath>
 
+// Called only after should_use_hd128_team. A full initial K tile
+// gives a reliable max for speculative updates on long dense rows.
+inline bool use_hd128_fixed_mha(Flash_fwd_params const& p) {
+    if (p.h != p.h_k || p.cu_seqlens_q || p.cu_seqlens_k || p.seqused_q || p.seqused_k || p.leftpad_k) {
+        return false;
+    }
+#ifndef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+    if (p.is_local) { return true; }
+#endif
+    return !p.is_causal && !p.is_local && p.seqlen_q >= 8192 && p.seqlen_k >= 8192 && p.seqlen_k % 64 == 0;
+}
+
 inline bool should_use_hd128_team(Flash_fwd_params const& p) {
     if (p.arch != 89 || p.is_e4m3 || p.d != 128 || p.dv != 128) { return false; }
     if (p.page_table || p.knew_ptr || p.vnew_ptr || p.softcap != 0.f
