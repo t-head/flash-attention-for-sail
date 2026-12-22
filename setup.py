@@ -49,7 +49,7 @@ if not SKIP_CUDA_BUILD:
     print("\n\ntorch.__version__  = {}\n\n".format(torch.__version__))
 
     hgcc_flags = [
-        "-O3", "-std=c++17",
+        "-O3",
         "-U__CUDA_NO_HALF_OPERATORS__",
         "-U__CUDA_NO_HALF_CONVERSIONS__",
         "-U__CUDA_NO_HALF2_OPERATORS__",
@@ -168,7 +168,7 @@ if not SKIP_CUDA_BUILD:
             ],
             extra_compile_args={
                 "nvcc": append_hgcc_threads(hgcc_flags + cc_flag),
-                "cxx": ["-O3", "-std=c++17"],
+                "cxx": ["-O3"],
             },
         )
     )
