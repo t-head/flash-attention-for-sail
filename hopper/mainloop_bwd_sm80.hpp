@@ -922,11 +922,11 @@ struct CollectiveMainloopBwdSm80 {
         int covered_until = 0;  // Only lane 0 of warp 0 consumes this value.
 #ifdef FLASHATTENTION_BWD_HDIM256
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-        // Dense local backward can also publish a K tile's completed Q prefix.
-        // Only reuse the preprocessed flags when every cursor slot was cleared.
-        bool const use_local_cursor = UseLocalDqStripes && !Varlen
+        // The fused dispatch accepts only fixed square attention, so every
+        // K cursor fits in the flags initialized by the Q preprocess.
+        bool const use_local_cursor = FusedLocalKv || (UseLocalDqStripes && !Varlen
             && params.seqused_q == nullptr && params.seqused_k == nullptr
-            && cute::ceil_div(seqlen_info.seqlen_k, kBlockN) <= cute::ceil_div(seqlen_info.seqlen_q, kBlockM);
+            && cute::ceil_div(seqlen_info.seqlen_k, kBlockN) <= cute::ceil_div(seqlen_info.seqlen_q, kBlockM));
 #else
         constexpr bool use_local_cursor = false;
 #endif
@@ -936,6 +936,12 @@ struct CollectiveMainloopBwdSm80 {
         bool const two_keys = WaitLocalDq && !FusedLocalKv && !Has_softcap
             && int64_t(params.window_size_left) + params.window_size_right <= kBlockN;
         auto local_dq_rank = [&](int mb) {
+            // For the square fused grid only the first-writer test is needed.
+            // Later writers use the preceding K tile's completed Q prefix.
+            if (FusedLocalKv && use_local_cursor) {
+                int const first = n_block * (kBlockN / kBlockM) + cute::ceil_div(params.window_size_left, kBlockM);
+                return int(n_block != 0 && mb < first);
+            }
             // Invert BlockMN_t's left-window bound. Skipped K tiles never
             // advance the dQ semaphore for this Q tile.
             int const first_key = mb * kBlockM + seqlen_info.seqlen_k - seqlen_info.seqlen_q
@@ -2053,9 +2059,18 @@ struct CollectiveMainloopBwdSm80 {
                         int64_t const slot = partial_start + (local_dq.stripe_shift == 0 ? boundary_row
                             : prior_slots + n_block - local_first_n);
                         float* const partial = local_dq.partials + slot * (kBlockM * kHeadDim);
-                        float* const tile = &gdQaccum(0, m_block);
-                        {
-                            auto source = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
+                        auto source = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
+                        if constexpr (FusedLocalKv) {
+                            // Each private contribution is read by the same lane in the fold.
+                            static_assert(CUTE_STATIC_V(size(source)) % 4 == 0);
+                            auto* dst = reinterpret_cast<float4*>(partial) + thread_idx;
+                            #pragma unroll
+                            for (int i = 0; i < size(source); i += 4) {
+                                dst[i / 4 * NumMmaThreads] = make_float4(
+                                    source(i), source(i + 1), source(i + 2), source(i + 3));
+                            }
+                        } else {
+                            float* const tile = &gdQaccum(0, m_block);
                             auto dest = tdQgdQaccum(_, _, m_block);
                             #pragma unroll
                             for (int i = 0; i < size(source); ++i) {
@@ -2118,9 +2133,9 @@ struct CollectiveMainloopBwdSm80 {
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
 #ifdef FLASHATTENTION_BWD_HDIM256
                     if constexpr (FusedLocalKv) {
-                        // Every Q tile intersects a K tile in a fixed, square window.
-                        // Its first ordered writer initializes the public FP32 sum.
-                        if (local_dq_rank(m_block) == 0) {
+                        // Only multi-tile grids without replay pre-clear tile zero's prefix.
+                        // Otherwise the first K contributor initializes each public dQ sum.
+                        if ((n_block != 0 || seqlen_k <= kBlockN || local_dq.partials) && local_dq_rank(m_block) == 0) {
                             #pragma unroll
                             for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
                                 tdQgdQaccum_atomic(dq_accum_index(i)) = __fadd_rn(0.f, tdQrdQ_atomic(i));
@@ -2361,8 +2376,8 @@ struct CollectiveMainloopBwdSm80 {
                 // Publish only after all warps have finished writing this Q tile.
                 if constexpr (FusedLocalKv && Stagger_dQ_dV) {
                     if (thread_idx == 0) {
-                        int* flag = use_local_cursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
-                        int const next = use_local_cursor ? mb + 1 : local_dq_rank(mb) + 1;
+                        int* flag = params.dq_semaphore + cursor_index;
+                        int const next = mb + 1;
                         asm volatile ("ppu.st.release.gpu.b32 [%0], %1;\n"
                                       :: "l"(flag), "r"(next) : "memory");
                     }

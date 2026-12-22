@@ -944,7 +944,7 @@ public:
 
 #if defined(USE_PPU) && USE_AIU
 // Arrange independent query heads before K tiles to spread ordered dQ work.
-template<bool Varlen, int kBlock>
+template<bool Varlen, int kBlock, bool FusedLocalKv = false>
 class HeadFirstBwdTileScheduler : public SingleTileScheduler<Varlen, false, false, kBlock> {
     using Base = SingleTileScheduler<Varlen, false, false, kBlock>;
     static constexpr int MaxGridY = 65535;
@@ -970,6 +970,11 @@ public:
 
     static dim3 get_grid_shape(Params const& params, int num_sm) {
         if constexpr (!Varlen) {
+            // With a single K tile, visit the independent batches before
+            // launching the next head in the ordered KV reduction.
+            if (FusedLocalKv && params.batch_first && params.num_blocks == 1 && params.num_head <= MaxGridY) {
+                return {uint32_t(params.num_batch), uint32_t(params.num_head), 1};
+            }
             if (params.wide_tiles) {
                 return {uint32_t(params.num_head * KeysPerGroup), uint32_t(params.num_batch),
                         uint32_t(cute::ceil_div(params.num_blocks, KeysPerGroup))};
@@ -995,6 +1000,9 @@ public:
     template<bool IsProducerWarp=false>
     CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& params) const {
         if constexpr (!Varlen) {
+            if (FusedLocalKv && params.batch_first && params.num_blocks == 1 && params.num_head <= MaxGridY) {
+                return {0, int(blockIdx.y), int(blockIdx.x), 0};
+            }
             if (params.wide_tiles) {
                 int const tile = blockIdx.z * KeysPerGroup + blockIdx.x % KeysPerGroup;
                 int const head = blockIdx.x / KeysPerGroup;

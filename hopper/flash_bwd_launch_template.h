@@ -140,7 +140,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
     int num_m_block = cute::ceil_div(params.seqlen_q, kBlockM);
     auto prepare_with = [&](auto full_tile) {
-        using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/!FusedLocalKv, Varlen, HeadMajorDqFlags, decltype(full_tile)::value>;
+        using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags, decltype(full_tile)::value>;
         typename PreprocessKernel::Arguments preprocess_args {
             static_cast<Element const*>(params.o_ptr),
             {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -167,7 +167,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         if constexpr (FusedLocalKv) {
             using Paired = flash::FlashAttnBwdPreprocessKvGroup<PreprocessKernel, decltype(full_tile)::value>;
             typename Paired::Params paired {preprocess_params, params.dk_semaphore,
-                cute::ceil_div(params.seqlen_k, kBlockN), params.h_k};
+                cute::ceil_div(params.seqlen_k, kBlockN), params.h_k,
+                // Pre-clear only the Q prefix shared by ordered K tiles without replay.
+                (params.seqlen_k <= kBlockN || params.local_dq.partials) ? 0
+                    : kBlockN / kBlockM + cute::ceil_div(params.window_size_left, kBlockM)};
             if constexpr (decltype(full_tile)::value) { grid_m = dim3(params.h, num_m_block, params.b); }
             cutlass::kernel_launch<Paired>(grid_m, Paired::MaxThreadsPerBlock, Paired::SharedStorageSize, stream, paired, false /*launch_with_pdl*/);
         } else {
@@ -222,7 +225,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #endif
 #if defined(USE_PPU) && USE_AIU
     using LocalScheduler = std::conditional_t<Arch == 89 && kHeadDim == 256 && Is_local && Deterministic && !RawLocalDq,
-        flash::HeadFirstBwdTileScheduler<Varlen, kBlockN>, StandardScheduler>;
+        flash::HeadFirstBwdTileScheduler<Varlen, kBlockN, FusedLocalKv>, StandardScheduler>;
 #else
     using LocalScheduler = StandardScheduler;
 #endif
@@ -456,7 +459,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using PostprocessKernel = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
         AttnKernel::CollectiveMainloop::NumMmaThreads,
         typename AttnKernel::CollectiveMainloop::TiledMmadQ,
-        AttnKernel::CollectiveMainloop::dQ_swapAB, false, LocalOrdered, RawLocalDq
+        AttnKernel::CollectiveMainloop::dQ_swapAB, false, LocalOrdered, RawLocalDq, FusedLocalKv
         >;
     typename PostprocessKernel::Arguments postprocess_args {
         static_cast<ElementAccum*>(params.dq_accum_ptr),

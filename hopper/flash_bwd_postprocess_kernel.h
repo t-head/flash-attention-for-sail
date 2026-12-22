@@ -28,7 +28,7 @@ using namespace cute;
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
-          bool Defer_CVT_HeaddimSwap = false, bool FoldLocalDq = false, bool RawLocalDq = false>
+          bool Defer_CVT_HeaddimSwap = false, bool FoldLocalDq = false, bool RawLocalDq = false, bool FusedLocalKv = false>
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -263,7 +263,7 @@ public:
                     if (first_n >= end_n) { return; }
                     for (int n = first_n; n < end_n; ++n) {
                         auto const* plane = partials + int64_t(slot) * elements;
-                        if constexpr (RawLocalDq) {
+                        if constexpr (RawLocalDq || FusedLocalKv) {
                             static_assert(CUTE_STATIC_V(size(tdQrdQaccum)) % 4 == 0);
                             auto const* vectors = reinterpret_cast<float4 const*>(plane) + thread_idx;
                             #pragma unroll

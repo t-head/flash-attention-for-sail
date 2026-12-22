@@ -769,7 +769,6 @@ struct CollectiveEpilogueBwdGQAGroup {
         int* const ready = params.ready + tile_idx;
         static_assert(CUTE_STATIC_V(size(dk)) * NumEpilogueThreads == TileElements);
 
-        // The first addition starts from +0, matching the zero-initialized atomics.
         auto accumulate = [&](int previous) {
             using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>;
             Barrier::wait_eq(ready, thread_idx, 0, previous);
@@ -778,10 +777,10 @@ struct CollectiveEpilogueBwdGQAGroup {
                 for (int group = 0; group < size(values) / 4; ++group) {
                     auto const first = tile[group * NumEpilogueThreads];
                     int const i = group * 4;
-                    values(i  ) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.x) : first.x), values(i  ));
-                    values(i+1) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.y) : first.y), values(i+1));
-                    values(i+2) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.z) : first.z), values(i+2));
-                    values(i+3) = __fadd_rn((previous == 1 ? __fadd_rn(0.f, first.w) : first.w), values(i+3));
+                    values(i  ) = __fadd_rn(first.x, values(i  ));
+                    values(i+1) = __fadd_rn(first.y, values(i+1));
+                    values(i+2) = __fadd_rn(first.z, values(i+2));
+                    values(i+3) = __fadd_rn(first.w, values(i+3));
                 }
             };
             reduce(first_k, dk);
@@ -795,8 +794,12 @@ struct CollectiveEpilogueBwdGQAGroup {
                 #pragma unroll
                 for (int group = 0; group < size(values) / 4; ++group) {
                     int const i = group * 4;
+                    // Initialize from +0 before publication, matching the first atomic add.
+                    auto value = [&](int j) {
+                        return rank == 0 ? __fadd_rn(0.f, values(j)) : values(j);
+                    };
                     tile[group * NumEpilogueThreads] = make_float4(
-                        values(i), values(i+1), values(i+2), values(i+3));
+                        value(i), value(i+1), value(i+2), value(i+3));
                 }
             };
             publish(first_k, dk);

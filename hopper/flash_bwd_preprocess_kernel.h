@@ -144,7 +144,7 @@ public:
 #ifdef FLASHATTENTION_BWD_HDIM256
     operator()(Params const& params, char*) { prepare(params, blockIdx.x, blockIdx.y, blockIdx.z); }
 
-    CUTLASS_DEVICE void prepare(Params const& params, int m_block, int bidh, int bidb) {
+    CUTLASS_DEVICE void prepare(Params const& params, int m_block, int bidh, int bidb, bool clear_dq = true) {
         static constexpr int kBlockM = get<0>(TileShape_MK{});
 
         int const thread_idx = threadIdx.x;
@@ -238,7 +238,11 @@ public:
             gLSElog2(thread_idx) = lse == -INFINITY ? 0.f : lse * float(M_LOG2E);
         }
 
+#ifdef FLASHATTENTION_BWD_HDIM256
+        if (Clear_dQaccum && clear_dq) {
+#else
         if constexpr (Clear_dQaccum) {
+#endif
             Tensor mdQaccum = make_tensor(make_gmem_ptr(params.ptr_dQaccum), params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
             Tensor gdQaccum = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));
             GmemTiledCopyAccum gmem_tiled_copy_dQaccum;
@@ -274,12 +278,13 @@ struct FlashAttnBwdPreprocessKvGroup {
         int* ready;
         int k_tiles;
         int kv_heads;
+        int clear_tiles;
     };
 
     CUTLASS_DEVICE void operator()(Params const& params, char* smem) {
         int const m_block = HeadFirst ? blockIdx.y : blockIdx.x;
         int const head = HeadFirst ? blockIdx.x : blockIdx.y;
-        Prepare{}.prepare(params.prepare, m_block, head, blockIdx.z);
+        Prepare{}.prepare(params.prepare, m_block, head, blockIdx.z, m_block < params.clear_tiles);
         if (threadIdx.x == 0 && head < params.kv_heads && m_block < params.k_tiles) {
             int64_t const bh = int64_t(blockIdx.z) * params.kv_heads + head;
             params.ready[bh * params.k_tiles + m_block] = 0;

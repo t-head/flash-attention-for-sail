@@ -2250,9 +2250,11 @@ static D256LocalDqWorkspace plan_local_dq(int m, int n, int left, int right,
     // accumulation avoids the extra writes and reads of partials.
     if (crossing == 0 || planes * std::max(4, crossing) > 2 * workers) { return {}; }
 
-    // A wide left-only band with at most one and a half waves of work can replay each
-    // overlap directly instead of waiting for its preceding K tile.
-    if (right == 0 && n <= crossing && m >= crossing && planes * n * 2 <= workers * 3) {
+    // A left-only band can replay its overlap directly. Also cover a
+    // partial final wave of GQA when the grid fits in one wave.
+    bool const short_band = n <= crossing && planes * n * 2 <= workers * 3;
+    bool const thin_grid = group > 2 && n <= crossing + crossing / 2 && planes * n <= workers;
+    if (right == 0 && m >= crossing && (short_band || thin_grid)) {
         int const count = D256LocalDqWorkspace::short_slots_before(n, m, crossing);
         if (count <= slots) { return {nullptr, 0, 0, crossing, count}; }
     }
@@ -2529,6 +2531,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         dv = torch::empty_like(v);
     }
 
+#if defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    bool const ordered_window = kBlockM == 64 && kBlockN == 128
+        && arch == 89 && q_type == torch::kBFloat16 && !is_varlen && deterministic && softcap == 0.0
+        && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
+        && !is_causal && (window_size_left >= 0 || window_size_right >= 0);
+#else
+    constexpr bool ordered_window = false;
+#endif
     auto opts = q.options();
     // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
     // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
@@ -2541,6 +2553,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
 #if defined(USE_PPU) && USE_AIU
     bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
     if (enable_bwd_seqlen_padding && total_q > 0) {
+        auto aligned_rows = [batch_size](at::Tensor const& x) {
+            return reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && x.stride(-2) % 8 == 0
+                && x.stride(-3) % 8 == 0 && (batch_size == 1 || x.stride(0) % 8 == 0);
+        };
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
             at::Tensor q_padded = torch::zeros({total_q_padded, num_heads, head_size}, opts);
@@ -2560,13 +2576,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
             at::Tensor dout_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
             dout_padded.narrow(1, 0, seqlen_q).copy_(dout);
             dout = dout_padded;
-            at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
-            out_padded.narrow(1, 0, seqlen_q).copy_(out);
-            out = out_padded;
+            // O is read only by the predicated backward preprocessing copy.
+            // Keep a padded copy for layouts that cannot issue its aligned vector loads.
+            if (!ordered_window || !aligned_rows(out)) {
+                at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
+                out_padded.narrow(1, 0, seqlen_q).copy_(out);
+                out = out_padded;
+            }
         } else if (head_size == 256 && q_type == torch::kBFloat16 && deterministic
                    && !is_causal && (window_size_left >= 0 || window_size_right >= 0)
-                   && (reinterpret_cast<uintptr_t>(dout.data_ptr()) % 16 != 0
-                       || dout.stride(-2) % 8 || dout.stride(-3) % 8 || (batch_size > 1 && dout.stride(0) % 8))) {
+                   && !aligned_rows(dout)) {
             // Full tiles read dO in 16-byte vectors. A contiguous view can
             // still have an unaligned storage offset.
             dout = dout.clone(at::MemoryFormat::Contiguous);
@@ -2612,16 +2631,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     at::Tensor dq_accum, dk_accum, dv_accum;
     int const m_blocks = (seqlen_q + kBlockM - 1) / kBlockM;
     int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
-#if defined(USE_PPU) && USE_AIU \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
-    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
-    bool const ordered_window = kBlockM == 64 && kBlockN == 128
-        && arch == 89 && q_type == torch::kBFloat16 && !is_varlen && deterministic && softcap == 0.0
-        && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
-        && !is_causal && (window_size_left >= 0 || window_size_right >= 0);
-#else
-    constexpr bool ordered_window = false;
-#endif
     int64_t const q_heads = int64_t(batch_size) * num_heads;
     D256LocalDqWorkspace local_dq;
     bool fuse_kv = false;
