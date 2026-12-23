@@ -1445,25 +1445,64 @@ def test_d256_packed_workspace(lengths, capacity, heads, causal):
                 for h in (heads[0], heads[1], heads[1]))
     dout = torch.randn_like(qkv[0])
 
-    def step(cu_k):
+    def step(cu_k, *, public=False):
         torch.cuda.reset_peak_memory_stats()
         start = torch.cuda.memory_allocated()
         out, lse = flash_attn_varlen_func(
             *qkv, cu, cu_k, capacity, capacity, causal=causal, deterministic=True,
             num_splits=1, return_attn_probs=True,
         )
-        result = (out.detach(), lse, *torch.autograd.grad(out, qkv, dout))
-        return result, torch.cuda.max_memory_allocated() - start
+        if public:
+            with torch.no_grad():
+                grads = torch.ops.flash_attn_3.bwd(
+                    dout, *qkv, out, lse, cu_seqlens_q=cu, cu_seqlens_k=cu_k,
+                    max_seqlen_q=capacity, max_seqlen_k=capacity, is_causal=causal, deterministic=True,
+                )[:3]
+        else:
+            grads = torch.autograd.grad(out, qkv, dout)
+        return (out.detach(), lse, *grads), torch.cuda.max_memory_allocated() - start
 
-    # Equal values in distinct buffers select the generic backward path.
-    reference, baseline = step(cu.clone())
+    reference, baseline = step(cu, public=True)
     actual, peak = step(cu)
+    _assert_d256_bitwise(actual, step(cu.clone())[0])
     # Keep the existing tighter check for short, high-ratio packs.
     allowance_mib = 8 if heads == (16, 2) else 256
     assert peak <= baseline + allowance_mib * 1024**2
     _assert_d256_bitwise(actual, step(cu)[0])
     for name, got, ref in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
         _assert_d256_close(got, ref, name)
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("heads,kv_heads,dtype", [(3, 3, torch.bfloat16), (6, 2, torch.float16), (5, 1, torch.bfloat16)])
+@pytest.mark.parametrize("causal", [False, True])
+def test_d256_independent_packed_lengths(heads, kv_heads, dtype, causal):
+    torch.manual_seed(42)
+    lengths = (0, 63, 129, 1, 4097, 0, 8193, 257, 0)
+    cu = torch.tensor(list(itertools.accumulate(lengths, initial=0)), device="cuda", dtype=torch.int32)
+    cu_k = cu.clone()
+    qkv = tuple(torch.randn(sum(lengths), h, 264, device="cuda", dtype=dtype)[..., :256].requires_grad_()
+                for h in (heads, kv_heads, kv_heads))
+    dout = torch.randn_like(qkv[0])
+
+    def step():
+        out, lse = flash_attn_varlen_func(
+            *qkv, cu, cu_k, max(lengths), max(lengths), causal=causal, deterministic=True,
+            sm_margin=2, num_splits=1, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    for sizes in (lengths, lengths[::-1]):
+        cu_k.copy_(torch.tensor(list(itertools.accumulate(sizes, initial=0)), device="cuda", dtype=torch.int32))
+        actual = step()
+        _assert_d256_bitwise(actual, step())
+        with torch.no_grad():
+            reference = torch.ops.flash_attn_3.bwd(
+                dout, *qkv, *actual[:2], cu_seqlens_q=cu, cu_seqlens_k=cu_k,
+                max_seqlen_q=max(lengths), max_seqlen_k=max(lengths), is_causal=causal, deterministic=True,
+            )
+        for name, got, ref in zip(("dQ", "dK", "dV"), actual[2:], reference[:3]):
+            _assert_d256_close(got, ref, name)
 
 
 @requires_sm89_d256_varlen_backward
@@ -1622,7 +1661,7 @@ def test_d256_batched_fixed_training(batch, seqlen_q, seqlen_k, deterministic, c
 
     packed = tuple(t.detach().flatten(0, 1).requires_grad_() for t in qkv)
     cu_q = torch.arange(0, (batch + 1) * seqlen_q, seqlen_q, device=dout.device, dtype=torch.int32)
-    # Distinct offsets force the generic reference for bidirectional attention.
+    # Exercise independently allocated offsets for bidirectional attention.
     cu_k = cu_q if causal and seqlen_q == seqlen_k else torch.arange(
         0, (batch + 1) * seqlen_k, seqlen_k, device=dout.device, dtype=torch.int32
     )

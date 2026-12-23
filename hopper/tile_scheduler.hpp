@@ -946,35 +946,6 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
 namespace d256_bwd {
 
-// Map a contiguous K tile grid to the live sequences of a short packed batch.
-template<int kBlock>
-class PackedBwdTileScheduler : public SingleTileScheduler<true, false, false, kBlock> {
-    using Base = SingleTileScheduler<true, false, false, kBlock>;
-
-public:
-    using Params = typename Base::Params;
-    using WorkTileInfo = typename Base::WorkTileInfo;
-    using Base::Base;
-
-    static dim3 get_grid_shape(Params const& params, int) {
-        return {uint32_t(params.num_head), uint32_t(params.num_blocks), 1};
-    }
-
-    template<bool IsProducerWarp=false>
-    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& params) const {
-        int tile = int(blockIdx.y);
-        int start = __ld_smem(params.cu_seqlens);
-        for (int seq = 0; seq < params.num_batch; ++seq) {
-            int const end = __ld_smem(params.cu_seqlens + seq + 1);
-            int const count = cute::ceil_div(end - start, kBlock);
-            if (tile < count) { return {tile, int(blockIdx.x), seq, 0}; }
-            tile -= count;
-            start = end;
-        }
-        return {0, 0, -1, 0};
-    }
-};
-
 // The device plan assigns each CTA a disjoint range of the packed K tiles.
 // Adjacent jobs can belong to different sequences or Q heads.
 class D256PackedPartitionScheduler {
@@ -1013,57 +984,6 @@ public:
     CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo tile) const {
         if (++tile.block < tile.end) { return tile; }
         return get_job(p, tile.job + 1, tile.last_job);
-    }
-};
-
-// One CTA owns each (Q head, K partition) for all tiles in that partition.
-template<int kBlockN>
-class BwdKeyPartitionScheduler {
-public:
-    using SharedStorage = int;
-    struct Params {
-        int blocks, heads, batches, partitions;
-        int const* cu_seqlens;
-    };
-    CUTLASS_DEVICE explicit BwdKeyPartitionScheduler(SharedStorage*) {}
-    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
-        Params p{args.num_blocks, args.num_head, args.num_batch, args.num_splits, args.cu_seqlens};
-        return p;
-    }
-    static dim3 get_grid_shape(Params const& p, int) {
-        return {uint32_t(p.partitions), uint32_t(p.heads), uint32_t(p.batches)};
-    }
-    CUTLASS_DEVICE static int partition_index() {
-        return blockIdx.x;
-    }
-    CUTLASS_DEVICE static int head_index() {
-        return blockIdx.y;
-    }
-    struct WorkTileInfo {
-        int block, end;
-        CUTLASS_DEVICE bool is_valid(Params const&) const { return block < end; }
-        CUTLASS_DEVICE auto get_block_coord(Params const&) const {
-            return cute::make_tuple(block, head_index(), int(blockIdx.z), partition_index());
-        }
-    };
-    CUTLASS_DEVICE void init_consumer() const {}
-    CUTLASS_DEVICE void prefetch_next_work(Params const&, WorkTileInfo&) const {}
-    template<bool IsProducerWarp = false>
-    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
-        int end = p.blocks;
-        if (p.cu_seqlens) {
-            int const batch = int(blockIdx.z);
-            int const length = __ld_smem(p.cu_seqlens + batch + 1) - __ld_smem(p.cu_seqlens + batch);
-            end = cute::min(end, cute::ceil_div(length, kBlockN));
-        }
-        return {partition_index(), end};
-    }
-    template<bool IsProducerWarp = false>
-    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& tile) const {
-        // Reverse every other group of K tiles so that early and late
-        // partitions receive complementary amounts of causal work.
-        int const slot = tile.block % p.partitions;
-        return {tile.block + 2 * (p.partitions - slot) - 1, tile.end};
     }
 };
 

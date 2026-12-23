@@ -45,7 +45,7 @@ CUTLASS_DEVICE int cvt_swzl_acc_permute_index_hdim256(int i) {
 }
 
 template <class TileShape_MNK_, class Element_, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1>
+          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1, bool D256Cvt=false>
 struct CollectiveEpilogueBwd {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -81,9 +81,9 @@ struct CollectiveEpilogueBwd {
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
 #if defined(USE_PPU) && USE_AIU
 #ifndef FLASHATTENTION_D256_BWD
-    // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
+    // The mainloop selects the matching CVT layout for HD256.
 #endif
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || D256Cvt) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif

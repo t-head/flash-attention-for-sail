@@ -292,11 +292,11 @@ struct CollectiveMainloopBwdSm80 {
     //  1. PdS copy atoms (Trans=false) need BlockW >= 2*CUBE_W = 128
     //  2. Epilogue register permutation assumes 64 accumulator elements/thread (= kBlockN*kHeadDim/NumThreads with kBlockN=128)
 #ifdef FLASHATTENTION_D256_BWD
-    // The two-stage BF16 varlen paths undo the CVT column permutation in
+    // The two-stage HD256 paths undo the CVT column permutation in
     // the dQ and dK/dV writes.
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && kBlockN >= 128
-        && (kHeadDim == 128 || (D256Training && Varlen && (Is_causal || ParallelD256_) && !Has_softcap
-                               && kStages == 2 && std::is_same_v<Element, cutlass::bfloat16_t>));
+        && (kHeadDim == 128 || (D256Training && Varlen && !Is_local && !Has_softcap
+                               && kStages == 2 && sizeof(Element) == 2));
 #else
     // kHeadDim == 256 is excluded: the permuted accumulator layout is not undone correctly on the dQ
     // path there (dQ comes out wrong by O(1) while dK/dV stay correct).
@@ -799,12 +799,11 @@ struct CollectiveMainloopBwdSm80 {
 
 #ifdef FLASHATTENTION_D256_BWD
     static constexpr bool DirectRowStats = D256Training && kBlockN == 128 && kStages == 2
-        && (Varlen || UseDqSemaphore) && (Is_causal || ParallelD256) && !Has_softcap
-        && !SdP_swapAB && std::is_same_v<Element, cutlass::bfloat16_t>;
+        && Varlen && !Is_local && !Has_softcap && !SdP_swapAB && sizeof(Element) == 2;
     static constexpr bool PackedOrderedWrites = DirectRowStats && UseDqSemaphore && Varlen;
     static constexpr bool HeadMajorDqFlags = Varlen && UseDqSemaphore && !Is_local
         && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-        && std::is_same_v<Element, cutlass::bfloat16_t>
+        && (std::is_same_v<Element, cutlass::bfloat16_t> || PackedD256)
         && (!DirectRowStats || PackedD256)
         ;
 #endif
@@ -1138,27 +1137,15 @@ struct CollectiveMainloopBwdSm80 {
         Tensor mV = make_tensor(make_gmem_ptr(params.ptr_V), params.shape_V, params.stride_V)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
         Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, !is_varlen_q ? bidb : 0);
         Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, !is_varlen_q ? bidb : 0);
-#ifdef FLASHATTENTION_D256_BWD
-        ElementAccum* dq_accum = params.ptr_dQaccum;
-        if constexpr (OwnsDqPartition && !ParallelD256) {
-            int64_t const plane_stride = get<1>(params.stride_dQaccum) * get<1>(params.shape_dQaccum);
-            dq_accum += get<3>(block_coord) * plane_stride;
-        }
-        Tensor mdQaccum = make_tensor(make_gmem_ptr(dq_accum),
-                                      params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen_q ? bidb : 0);
-#else
         Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum*>(params.ptr_dQaccum)),
                                       params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen_q ? bidb : 0);
-#endif
 
         Tensor gQ = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
         Tensor gdO = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
         Tensor gK = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mK)), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
         Tensor gV = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mV)), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
 #ifdef FLASHATTENTION_D256_BWD
-        int const stats_offset =
-            OwnsDqPartition && !ParallelD256 ? 0 :
-            seqlen_info.offset_q_padded;
+        int const stats_offset = seqlen_info.offset_q_padded;
         Tensor gLSE = local_tile(domain_offset(make_coord(stats_offset), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
         Tensor gdPsum = local_tile(domain_offset(make_coord(stats_offset), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
 #else
@@ -2065,9 +2052,8 @@ struct CollectiveMainloopBwdSm80 {
         auto deferred_dq = cute::conditional_return<DeferDq>(
             partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{})),
             nullptr);
-        constexpr int DqPlaneCount = 9;
         constexpr int DqTileElements = kBlockM * kHeadDim;
-        int64_t owned_row_stride = int64_t(get<2>(params.shape_Q)) * DqPlaneCount * DqTileElements;
+        constexpr int owned_row_stride = DqTileElements;
         int64_t current_dq_offset = 0;
         bool first_dq_in_partition = false;
         if constexpr (ParallelD256) {
@@ -2075,15 +2061,8 @@ struct CollectiveMainloopBwdSm80 {
             auto const* group = &params.pack_plan->groups[bidb * get<2>(params.shape_Q) + bidh];
             auto const* job = &params.pack_plan->jobs[__ld_smem(&group->first_job) + part];
             int const begin_n = __ld_smem(&job->begin_n);
-            int const begin_m = Is_causal ? begin_n * (kBlockN / kBlockM) : 0;
-            owned_row_stride = DqTileElements;
-            current_dq_offset = (int64_t(__ld_smem(&job->dq_tile_offset)) + m_block_min - begin_m) * DqTileElements;
+            current_dq_offset = (int64_t(__ld_smem(&job->dq_tile_offset)) + m_block_min) * DqTileElements;
             first_dq_in_partition = n_block == begin_n;
-        } else if constexpr (OwnsDqPartition) {
-            int const part = get<3>(block_coord);
-            current_dq_offset = int64_t(m_block_min) * owned_row_stride
-                + (int64_t(bidh) * DqPlaneCount + part) * DqTileElements;
-            first_dq_in_partition = n_block == part;
         }
         // The Q loops advance by one tile at a time. Derive current and deferred
         // dQ addresses from the same workspace position.
@@ -2871,7 +2850,7 @@ struct CollectiveMainloopBwdSm80 {
                     int const q_end = std::min((mb + 1) * kBlockM, seqlen_q);
                     int const k_end = (n_block + 1) * get<1>(TileShape_MNK{});
                     int const limit = q_end + seqlen_k - seqlen_q;
-                    int const last_key_end = limit;
+                    int const last_key_end = Is_causal ? limit : seqlen_k;
                     // The last contributing K tile has no successor to release.
                     if (k_end >= last_key_end) { return; }
                 }

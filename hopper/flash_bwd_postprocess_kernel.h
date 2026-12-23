@@ -32,7 +32,7 @@ namespace d256_bwd {
 
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
 #ifdef FLASHATTENTION_D256_BWD
-          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false, bool LocalAccum = false, bool ParallelDq = false, bool CausalDq = true>
+          bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false, bool CausalDq = true>
 #else
           bool Defer_CVT_HeaddimSwap = false>
 #endif
@@ -162,7 +162,6 @@ public:
         int const* seqused = nullptr;
 #ifdef FLASHATTENTION_D256_BWD
         D256PackedBwdPlan const* pack_plan = nullptr;
-        int causal_offset = 0;
         int first_m = 0;
 #endif
     };
@@ -199,7 +198,7 @@ public:
         int const thread_idx = threadIdx.x;
         int m_block = blockIdx.x;
 #ifdef FLASHATTENTION_D256_BWD
-        if constexpr (ParallelDq) { m_block += params.first_m; }
+        if constexpr (OrderedDq) { m_block += params.first_m; }
 #endif
         int const bidh = blockIdx.y;
         int const bidb = blockIdx.z;
@@ -211,71 +210,48 @@ public:
         // Step 1: load dQaccum from gmem to smem
 #ifdef FLASHATTENTION_D256_BWD
         if constexpr (OrderedDq) {
-            constexpr int parts = 9;
-            constexpr int key_tile = 128;
             constexpr int tile_vectors = kBlockM * kHeadDim / 4;
             static_assert(!IsSm90 && kBlockM == 64 && kHeadDim == 256);
             const auto* source = reinterpret_cast<const float4*>(params.ptr_dQaccum);
             auto* destination = reinterpret_cast<float4*>(shared_storage.smem_dqacc.data());
             const int heads = get<1>(params.shape_dQaccum);
-            if constexpr (ParallelDq) {
-                constexpr int vectors_per_thread = tile_vectors / kNThreads;
-                static_assert(tile_vectors % kNThreads == 0);
-                auto const* group = &params.pack_plan->groups[bidb * heads + bidh];
-                int const planes = __ld_smem(&group->parts);
-                auto const* jobs = params.pack_plan->jobs + __ld_smem(&group->first_job);
-                auto const* first = source + (int64_t(__ld_smem(&jobs[0].dq_tile_offset)) + m_block) * tile_vectors;
-                float4 sum[vectors_per_thread];
+            constexpr int vectors_per_thread = tile_vectors / kNThreads;
+            static_assert(tile_vectors % kNThreads == 0);
+            auto const* group = &params.pack_plan->groups[bidb * heads + bidh];
+            int const planes = __ld_smem(&group->parts);
+            auto const* jobs = params.pack_plan->jobs + __ld_smem(&group->first_job);
+            // A separate Q timeline may have a masked prefix or an empty KV segment.
+            bool const valid = planes > 0 && m_block >= __ld_smem(&jobs[0].first_m);
+            auto const* first = valid ? source + (int64_t(__ld_smem(&jobs[0].dq_tile_offset)) + m_block) * tile_vectors : source;
+            float4 sum[vectors_per_thread];
+            #pragma unroll
+            for (int i = 0; i < vectors_per_thread; ++i) {
+                sum[i] = valid ? first[thread_idx + i * kNThreads] : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+            for (int part = 1; part < planes; ++part) {
+                if constexpr (CausalDq) {
+                    if (m_block < __ld_smem(&jobs[part].first_m)) { break; }
+                }
+                auto const* plane = source
+                    + (int64_t(__ld_smem(&jobs[part].dq_tile_offset)) + m_block) * tile_vectors;
                 #pragma unroll
                 for (int i = 0; i < vectors_per_thread; ++i) {
-                    sum[i] = first[thread_idx + i * kNThreads];
+                    float4 const x = plane[thread_idx + i * kNThreads];
+                    sum[i].x += x.x;
+                    sum[i].y += x.y;
+                    sum[i].z += x.z;
+                    sum[i].w += x.w;
                 }
-                for (int part = 1; part < planes; ++part) {
-                    int const begin_m = CausalDq ? __ld_smem(&jobs[part].begin_n) * (key_tile / kBlockM) : 0;
-                    if constexpr (CausalDq) {
-                        if (m_block < begin_m) { break; }
-                    }
-                    auto const* plane = source
-                        + (int64_t(__ld_smem(&jobs[part].dq_tile_offset)) + m_block - begin_m) * tile_vectors;
-                    #pragma unroll
-                    for (int i = 0; i < vectors_per_thread; ++i) {
-                        float4 const x = plane[thread_idx + i * kNThreads];
-                        sum[i].x += x.x;
-                        sum[i].y += x.y;
-                        sum[i].z += x.z;
-                        sum[i].w += x.w;
-                    }
-                }
-                #pragma unroll
-                for (int i = 0; i < vectors_per_thread; ++i) {
-                    destination[thread_idx + i * kNThreads] = sum[i];
-                }
-            } else {
-                int64_t const first = (int64_t(m_block) * heads + bidh) * tile_vectors * parts;
-                // A THD chunk can start after the beginning of the K prefix.
-                int const last_valid_part = is_varlen
-                    ? (m_block * kBlockM + params.causal_offset) / key_tile : parts - 1;
-                #pragma unroll
-                for (int i = thread_idx; i < tile_vectors; i += kNThreads) {
-                    const float4* first_part = source + first + i;
-                    float4 sum = first_part[0];
-                    #pragma unroll
-                    for (int part = 1; part < parts; ++part) {
-                        float4 const x = part <= last_valid_part
-                            ? first_part[part * tile_vectors] : make_float4(0.f, 0.f, 0.f, 0.f);
-                        sum.x += x.x;
-                        sum.y += x.y;
-                        sum.z += x.z;
-                        sum.w += x.w;
-                    }
-                    destination[i] = sum;
-                }
+            }
+            #pragma unroll
+            for (int i = 0; i < vectors_per_thread; ++i) {
+                destination[thread_idx + i * kNThreads] = sum[i];
             }
             __syncthreads();
         } else {
             Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                           params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
-            int const accum_offset = LocalAccum ? 0 : seqlen_info.offset_padded;
+            int const accum_offset = seqlen_info.offset_padded;
             Tensor gdQaccum = local_tile(domain_offset(make_coord(accum_offset * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
 #ifndef FLASHATTENTION_DISABLE_SM90
             if constexpr (IsSm90) {  // Use BulkCopy

@@ -69,11 +69,17 @@ struct PackedBwdScheduler : SingleTileBwdGroupScheduler<true, kBlock> {
     using WorkTileInfo = typename Base::WorkTileInfo;
     struct Params : Base::Params {
         int compact_blocks = 0;
+        int group_width = 0;
     };
     static Params to_underlying_arguments(TileSchedulerArguments const& args) {
         return {Base::to_underlying_arguments(args)};
     }
     static dim3 get_grid_shape(Params const& p, int num_sm) {
+        if (p.group_width) {
+            int const groups = p.num_batch * p.kvheads_divmod.divisor;
+            int const bands = 1 + (groups - 1) / p.group_width;
+            return {unsigned(p.group_width * p.num_blocks), unsigned(bands), unsigned(p.ratio)};
+        }
         if (!p.compact_blocks) { return Base::get_grid_shape(p, num_sm); }
         return {unsigned(p.compact_blocks * (p.num_head / p.ratio)), unsigned(p.ratio), 1};
     }
@@ -82,12 +88,20 @@ struct PackedBwdScheduler : SingleTileBwdGroupScheduler<true, kBlock> {
         if (!p.compact_blocks) {
             int batch, n, head;
             if constexpr (Interleave) {
-                // A wave advances one K tile across batches and independent KV heads.
-                int const tile = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+                // Both orders visit K tiles and Q heads within a KV group in increasing order.
                 int group, kv;
-                int const nh = p.groups_divmod.divmod(group, tile);
-                batch = p.kvheads_divmod.divmod(kv, group);
-                head = kv * p.ratio + p.blocks_divmod.divmod(n, nh);
+                if (p.group_width) {
+                    n = p.groups_divmod.divmod(group, int(blockIdx.x));
+                    group += int(blockIdx.y) * p.group_width;
+                    batch = p.kvheads_divmod.divmod(kv, group);
+                    if (batch >= p.num_batch) { return {0, 0, -1}; }
+                    head = kv * p.ratio + int(blockIdx.z);
+                } else {
+                    int const tile = blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
+                    int const nh = p.groups_divmod.divmod(group, tile);
+                    batch = p.kvheads_divmod.divmod(kv, group);
+                    head = kv * p.ratio + p.blocks_divmod.divmod(n, nh);
+                }
             } else {
                 batch = blockIdx.z;
                 head = blockIdx.y;

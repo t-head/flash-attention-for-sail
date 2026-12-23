@@ -251,24 +251,25 @@ struct Flash_bwd_params : public Flash_fwd_params {
 // A CTA owns a contiguous range of K tiles in one or more packed heads.
 struct D256PackedBwdPlan {
     static constexpr int MaxCtas = 64;
-    static constexpr int MaxGroups = 8 * 4;
 
     struct Group {
         int first_job, parts;
     };
     struct Job {
-        int batch, head, begin_n, end_n, part, dq_tile_offset;
+        int batch, head, begin_n, end_n, part, dq_tile_offset, first_m;
     };
 
     int cta_jobs[MaxCtas + 1];
-    Group groups[MaxGroups];
-    Job jobs[MaxCtas + MaxGroups];
+    // The group and job arrays follow this header in the same device allocation.
+    Group* groups;
+    Job* jobs;
+    static int64_t bytes(int batches, int heads, int ctas) {
+        int64_t const groups = int64_t(batches) * heads;
+        return sizeof(D256PackedBwdPlan) + groups * sizeof(Group) + (groups + ctas) * sizeof(Job);
+    }
 };
 
 struct D256OrderedBwdWorkspace {
-    float* dk_partials;
-    float* dv_partials;
-    int partitions;
     int lse_head_stride;
     int stats_head_stride;
     bool accumulate_kv = false;
@@ -278,13 +279,9 @@ struct D256OrderedBwdWorkspace {
     int first_m = 0, end_m = 0;  // Zero end_m selects the unstriped kernel.
 };
 int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
-void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int, int, int, bool, int, int, int, int, hggcStream_t);
-void prepare_d256_thd_chunks(int* chunks, int const* cu_seqlens, int count, int chunk_rows,
-                            hggcStream_t stream);
+void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int const*, int, int, int, bool, int, int, int, int, hggcStream_t);
 void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);
-void run_d256_pipelined_bwd(Flash_bwd_params&, hggcStream_t);
-void launch_d256_ordered_sum(float* destination, float const* source, int elements, int groups,
-                             int parts, hggcStream_t stream, bool accumulate, int const* cu_seqlens_q);
+void run_d256_pipelined_bwd(Flash_bwd_params&, hggcStream_t, int cache_bytes);
 #endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
