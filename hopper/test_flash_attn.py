@@ -1854,6 +1854,149 @@ def test_d256_fixed_sliding_window_ordered_stripes(seqlen, heads, kv_heads, wind
 
 
 @requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("heads,kv_heads", [(1, 1), (5, 1), (4, 4), (12, 4)])
+@pytest.mark.parametrize("causal,deterministic", [(True, True), (False, True), (True, False)])
+def test_d256_packed_cross_attention_heads(heads, kv_heads, causal, deterministic):
+    # More than eight sequences, differing capacities, a short tail, and
+    # fully masked query rows. Check against the bottom-right causal mask.
+    torch.random.manual_seed(14)
+    lq = (17, 0, 239, 128, 7, 65, 513, 1, 129, 64, 111)
+    lk = (3, 0, 129, 99, 17, 64, 385, 3, 257, 35, 112)
+
+    def offsets(lengths):
+        return torch.tensor([0, *lengths], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+
+    q, k, v = [
+        torch.randn(n, h, 256, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        for n, h in ((sum(lq), heads), (sum(lk), kv_heads), (sum(lk), kv_heads))
+    ]
+    cu_q, cu_k = offsets(lq), offsets(lk)
+    dout = torch.randn_like(q)
+
+    def step():
+        out, lse = flash_attn_varlen_func(
+            q, k, v, cu_q, cu_k, 769, 511, causal=causal, deterministic=deterministic,
+            num_splits=1, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, (q, k, v), dout)
+
+    actual = step()
+    if deterministic:
+        _assert_d256_bitwise(actual, step())
+    ref_q, ref_k, ref_v = [x.detach().float().requires_grad_(True) for x in (q, k, v)]
+    outputs = []
+    for a, b, c in zip(ref_q.split(lq), ref_k.split(lk), ref_v.split(lk)):
+        if a.shape[0] == 0:
+            continue
+        scores = (a.transpose(0, 1) @ b.repeat_interleave(heads // kv_heads, dim=1).permute(1, 2, 0)) / 16
+        if causal:
+            mask = torch.ones(a.shape[0], b.shape[0], dtype=torch.bool, device="cuda")
+            mask = mask.triu(1 + b.shape[0] - a.shape[0])
+            scores = scores.masked_fill(mask, -torch.inf)
+            scores = scores.masked_fill(mask.all(-1, keepdim=True), 0)
+        prob = scores.softmax(-1)
+        if causal:
+            prob = prob.masked_fill(mask, 0)
+        outputs.append((prob @ c.repeat_interleave(heads // kv_heads, dim=1).transpose(0, 1)).transpose(0, 1))
+    ref = torch.autograd.grad(torch.cat(outputs), (ref_q, ref_k, ref_v), dout.float())
+    for name, got, expected in zip(("dQ", "dK", "dV"), actual[2:], ref):
+        _assert_d256_close(got, expected, name)
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("heads,kv_heads", [(3, 1), (8, 8), (12, 2)])
+@pytest.mark.parametrize("causal", [True, False])
+def test_d256_fixed_rectangular_groups(heads, kv_heads, causal):
+    torch.random.manual_seed(14)
+    qkv = [
+        torch.randn(2, n, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for n, h in ((2113, heads), (1025, kv_heads), (1025, kv_heads))
+    ]
+    dout = torch.randn_like(qkv[0])
+
+    def step():
+        out, lse = flash_attn_func(*qkv, causal=causal, deterministic=True, num_splits=1, return_attn_probs=True)
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    actual = step()
+    _assert_d256_bitwise(actual, step())
+    with torch.no_grad():
+        ref = torch.ops.flash_attn_3.bwd(dout, *qkv, *actual[:2], is_causal=causal, deterministic=True)[:3]
+    for name, got, expected in zip(("dQ", "dK", "dV"), actual[2:], ref):
+        _assert_d256_close(got, expected, name)
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("heads,kv_heads", [(8, 1), (12, 2), (16, 2)])
+@pytest.mark.parametrize("lengths", [(8193,), (8193, 129, 65), (129, 0, 8193, 1)])
+def test_d256_deterministic_distinct_offsets(heads, kv_heads, lengths):
+    torch.random.manual_seed(136)
+    n, capacity = sum(lengths), max(lengths)
+    qkv = tuple(
+        torch.randn(n, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for h in (heads, kv_heads, kv_heads)
+    )
+    dout = torch.randn_like(qkv[0])
+    cu_q = torch.tensor([0, *lengths], device="cuda", dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    cu_k = cu_q.clone()
+    assert cu_q.data_ptr() != cu_k.data_ptr()
+
+    def step(offsets):
+        out, lse = flash_attn_varlen_func(
+            *qkv, cu_q, offsets, capacity, capacity, causal=True, deterministic=True,
+            num_splits=1, return_attn_probs=True,
+        )
+        return (out.detach(), lse, *torch.autograd.grad(out, qkv, dout))
+
+    first = step(cu_k)
+    _assert_d256_bitwise(first, step(cu_k))
+    with torch.no_grad():
+        ref = torch.ops.flash_attn_3.bwd(
+            dout, *qkv, *first[:2], cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+            max_seqlen_q=capacity, max_seqlen_k=capacity, is_causal=True, deterministic=True,
+        )[:3]
+    for name, actual, expected in zip(("dQ", "dK", "dV"), first[2:], ref):
+        _assert_d256_close(actual, expected, name)
+
+    if len(lengths) > 1:
+        # Reuse the same storage with a different unpadded timeline, then restore it.
+        cu_k[1] -= 1
+        _assert_d256_bitwise(step(cu_k), step(cu_k.clone()))
+        cu_k.copy_(cu_q)
+        _assert_d256_bitwise(first, step(cu_k))
+
+
+@requires_sm89_d256_varlen_backward
+@pytest.mark.parametrize("heads,kv_heads", [
+    (8, 1), (12, 2), (24, 4), (3, 1), (5, 1), (4, 1), (4, 4), (1, 1), (32, 4),
+])
+@pytest.mark.parametrize("length", [257, 8193])
+def test_d256_deterministic_packed_heads(heads, kv_heads, length):
+    # Exercise MHA direct stores, odd GQA ratios and striped KV reductions.
+    torch.random.manual_seed(109)
+    total = length + 127
+    cu = torch.tensor([0, length, length, total], dtype=torch.int32, device="cuda")
+    qkv = tuple(
+        torch.randn(total, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for h in (heads, kv_heads, kv_heads)
+    )
+    dout = torch.randn_like(qkv[0])
+
+    def step():
+        return _d256_varlen_step(qkv, cu, dout, deterministic=True, max_seqlen=length)
+
+    actual = step()
+    _assert_d256_bitwise(actual, step())
+    with torch.no_grad():
+        reference = torch.ops.flash_attn_3.bwd(
+            dout, *qkv, *actual[:2], cu_seqlens_q=cu, cu_seqlens_k=cu,
+            max_seqlen_q=length, max_seqlen_k=length, is_causal=True, deterministic=True,
+        )[:3]
+    for name, result, expected in zip(("dQ", "dK", "dV"), actual[2:], reference):
+        _assert_d256_close(result, expected, name)
+
+
+@requires_sm89_d256_varlen_backward
 @pytest.mark.parametrize("seqlen,heads,kv_heads", [
     *((s, 16, 2) for s in (1, 129, 32767, 32768, 32769, 131073)),
     (4097, 12, 2), (4097, 24, 4),  # Above the single-sequence deterministic phase threshold.
