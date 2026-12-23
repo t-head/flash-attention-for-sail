@@ -1,6 +1,6 @@
 /******************************************************************************
  * Copyright (c) 2022-2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
- * Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Tri Dao.
+ * Copyright (c) 2024, Tri Dao.
  ******************************************************************************/
 
 #pragma once
@@ -113,6 +113,7 @@ public:
         EpilogueArguments epilogue{};
         cutlass::KernelHardwareInfo hw_info{};
         TileSchedulerArguments scheduler{};
+        int32_t const* qsa_any_fallback_ptr = nullptr;
     };
 
     // Kernel entry point API
@@ -121,6 +122,7 @@ public:
         EpilogueParams epilogue{};
         cutlass::KernelHardwareInfo hw_info{};
         TileSchedulerParams scheduler{};
+        int32_t const* qsa_any_fallback_ptr = nullptr;
     };
 
     //
@@ -148,7 +150,8 @@ public:
             CollectiveMainloop::to_underlying_arguments(args.mainloop),
             CollectiveEpilogue::to_underlying_arguments(args.epilogue),
             hw_info,
-            TileScheduler::to_underlying_arguments(args.scheduler)
+            TileScheduler::to_underlying_arguments(args.scheduler),
+            args.qsa_any_fallback_ptr
         };
     }
 
@@ -186,6 +189,7 @@ public:
     CUTLASS_DEVICE
     void
     operator()(Params const& params, char* smem_buf) {
+        if (params.qsa_any_fallback_ptr && __ldg(params.qsa_any_fallback_ptr) == 0) { return; }
 
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
 
@@ -316,7 +320,7 @@ public:
             }
             flash::Softmax<CollectiveMainloop::QsaReplicateQK
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                               ? kBlockM / 8 : (Is_QSA ? 4 * kBlockM / NumThreads
+                               ? kBlockM / 8 : (Is_QSA ? (CollectiveMainloop::GroupPrefix && NumThreads == 256 ? 8 : 4) * kBlockM / NumThreads
                                                       : 2 * (2 * kBlockM / NumThreads)),
 #else
                                ? kBlockM / 8 : 2 * (2 * kBlockM / NumThreads),
@@ -352,7 +356,7 @@ public:
                 // LSE coordinates always use the M-split mainloop TiledMma:
                 // softmax.row_sum is produced on the QK M-split layout even
                 // when TiledMmaEpilogue is N-split.
-                epilogue.template store<CollectiveMainloop::UseInterleavedKVLayout>(
+                epilogue.template store<CollectiveMainloop::UseInterleavedKVLayout || CollectiveMainloop::Group4PairedV>(
                     params.epilogue, tOrO, softmax.row_sum, shared_storage, TiledMmaEpilogue{},
                     threadIdx.x, block_coord, TiledMma{});
             } else {
@@ -368,7 +372,7 @@ public:
 
 } // namespace flash
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU
+#ifdef FLASHATTENTION_D256_FWD_IMPL
 #include "mainloop_fwd_sm80.hpp"
 
 namespace flash {
@@ -383,7 +387,7 @@ CUTLASS_DEVICE void d256_team_wait_fragment(Fragment&& fragment) {
 }
 
 // Prefetch the next group of B fragments while the current group issues its MMAs.
-template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false, int EarlyLoads = 0, int Advance = 0,
+template <int Group, bool Bound, int ReleaseGroup = -1, bool HookBeforeLastMma = false, int EarlyLoads = 0,
           class Acc, class A, class B, class Mma, class Load, class Hook>
 CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hook hook) {
     using namespace cute;
@@ -419,7 +423,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
             if constexpr (HookBeforeLastMma && g + 2 == total / Group) { __ppu_sched_bound(); }
             for_each(make_int_sequence<Group>{}, [&](auto offset) {
                 constexpr int i = g * Group + decltype(offset)::value;
-                if constexpr (HookBeforeLastMma && i + Group + Advance == total) { hook(); }
+                if constexpr (HookBeforeLastMma && i + Group == total) { hook(); }
                 #pragma unroll
                 for (int m = 0; m < size<1>(a); ++m) {
                     cute::gemm(mma, a(_, m, i / n_tiles), b(_, i % n_tiles, i / n_tiles),
@@ -434,8 +438,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
 
 // Four 128-thread teams handle one Q head per team. Teams 0/2
 // and 1/3 share tensor units, alternating GEMMs while their partner runs softmax.
-template <class Mainloop, class Epilogue, class Scheduler, bool Packed = false, bool LateQkRelease = false,
-          bool HeadPairs = false>
+template <class Mainloop, class Epilogue, class Scheduler, bool SingleKV>
 struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     using Base = FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler>;
     using Params = typename Base::Params;
@@ -454,7 +457,8 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     // A 128-column half of V occupies 12 KiB. On long causal tiles,
     // alternate just the second half, keeping a single copy of K and the
     // first half. Q and the epilogue use the same region outside the loop.
-    static constexpr bool SplitV = LateQkRelease && Mainloop::Is_causal && !HeadPairs;
+    static constexpr bool LateQkRelease = Mainloop::Varlen || !Mainloop::Is_causal;
+    static constexpr bool SplitV = LateQkRelease && Mainloop::Is_causal;
     static constexpr int kHalfV = kKeyRows * kHeadDim / 2;
     struct KVStorage {
         Element v[SplitV ? 3 * kHalfV : kQueryRows * kHeadDim];
@@ -475,15 +479,17 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     static_assert(cute::size<2>(TileShape{}) == kHeadDim && SharedStorageSize <= 256 * 1024);
     static_assert(Mainloop::NumMmaThreads == kTeamThreads && Mainloop::Share_QV_Smem);
     static_assert(!Mainloop::Is_local && (Mainloop::Is_causal || !Mainloop::Varlen));
-    static_assert((!Packed || Mainloop::Varlen) && !Mainloop::PackGQA && !Mainloop::PagedKV);
+    static_assert(!SingleKV || !LateQkRelease);
+    static_assert(!Mainloop::PackGQA && !Mainloop::PagedKV);
 
     static dim3 get_block_shape() { return dim3(NumThreads, 1, 1); }
 
     static dim3 get_grid_shape(Params const& params, int /*blocks_per_sm*/ = 1) {
         dim3 grid = Base::get_grid_shape(params);
-        static_assert(!HeadPairs || !Packed);
-        if constexpr (HeadPairs) { grid.x = cute::ceil_div(grid.x, 2u); }
-        if constexpr (Packed) {
+        bool const pairs = grid.y % kTeams != 0;
+        grid.y /= pairs ? 2 : kTeams;
+        if (pairs) { grid.x = cute::ceil_div(grid.x, 2u); }
+        if (Mainloop::Varlen && params.scheduler.cu_seqlens && grid.z > 1) {
             int const total_rows = cute::get<0>(params.mainloop.shape_Q);
             // One direct slot per sequence plus one slot per interior 64-row
             // boundary in the concatenated tensor. No prefix-sum workspace.
@@ -500,17 +506,18 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         using namespace cute;
         int const team = __ppu_read_firstlane(threadIdx.x / kTeamThreads);
         int const tid = threadIdx.x % kTeamThreads;
+        bool const pairs = LateQkRelease && params.scheduler.num_head % kTeams != 0;
         int const flat_tile = int(blockIdx.x) + int(gridDim.x) * int(blockIdx.y);
         int const slot = flat_tile / int(gridDim.y);
-        int const group = flat_tile % int(gridDim.y);
+        int const group = SingleKV ? int(blockIdx.y) : flat_tile % int(gridDim.y);
         // For two heads per tile, teams 0/2 and 1/3 own adjacent Q tiles.
         // Both partners in a barrier pair retire together on an odd tail.
-        int m_block = params.scheduler.num_blocks - 1 - (HeadPairs ? 2 * slot + (team & 1) : slot);
-        if constexpr (HeadPairs) { if (m_block < 0) { return; } }
-        int const bidh = HeadPairs ? 2 * group + team / 2 : kTeams * group + team;
+        int m_block = SingleKV ? 0 : params.scheduler.num_blocks - 1 - (pairs ? 2 * slot + (team & 1) : slot);
+        if (pairs && m_block < 0) { return; }
+        int const bidh = pairs ? 2 * group + team / 2 : kTeams * group + team;
         int bidb = blockIdx.z;
-        if constexpr (Packed) {
-            if (gridDim.z == 1) {
+        if constexpr (Mainloop::Varlen) {
+            if (gridDim.z == 1 && params.scheduler.num_batch > 1) {
                 int const* cu = params.scheduler.cu_seqlens;
                 int const batches = params.scheduler.num_batch;
                 int const extra = int(gridDim.x) - batches;
@@ -548,7 +555,7 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
             , params.mainloop.is_generation_phase, params.mainloop.mrope_position_deltas_ptr
 #endif
         };
-        if (m_block * kQueryRows >= seqlen_info.seqlen_q) { return; }
+        if (!SingleKV && m_block * kQueryRows >= seqlen_info.seqlen_q) { return; }
 
         auto& storage = *reinterpret_cast<TeamStorage*>(smem_buf + team * kTeamBytes);
         TiledMma mma;
@@ -557,9 +564,8 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         cute::tuple<int32_t, int32_t, int32_t, int32_t> const coord{m_block, bidh, bidb, 0};
         Epilogue epilogue;
         if (compute(params.mainloop, output, softmax, tid, seqlen_info, coord, storage, team)) {
-            auto const barrier = static_cast<cutlass::arch::ReservedNamedBarriers>(4 + team);
-            epilogue.store(params.epilogue, output, softmax.row_sum, storage.io, mma, tid, coord, mma,
-                           0 /*team_barrier*/, barrier);
+            epilogue.template store<false, true>(params.epilogue, output, softmax.row_sum, storage.io,
+                                                  mma, tid, coord, mma, 4 + team);
         } else {
             epilogue.store_zero(params.epilogue, tid, coord);
         }
@@ -578,7 +584,7 @@ private:
         int const bidh = get<1>(coord);
         int const bidb = get<2>(coord);
         int const bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
-        auto [n_min, n_max] = Blocks::get_n_block_min_max(
+        auto [n_min, n_max] = SingleKV ? cute::make_tuple(0, 1) : Blocks::get_n_block_min_max(
             seqlen, m_block, bidb, 0, 1, params.window_size_left, params.window_size_right,
             params.attention_chunk_divmod, params.qhead_per_khead_divmod);
         if (n_min >= n_max) { return false; }
@@ -590,7 +596,7 @@ private:
         auto sK = make_tensor(make_smem_ptr(shared_k), typename Mainloop::SmemLayoutK{});
         auto sVt = make_tensor(make_smem_ptr(shared_v), typename Mainloop::SmemLayoutVt{});
 
-        int const batch = Mainloop::Varlen ? 0 : bidb;
+        int const batch = Mainloop::Varlen && params.cu_seqlens_q ? 0 : bidb;
         auto mQ = make_tensor(make_gmem_ptr(params.ptr_Q + seqlen.offset_q * get<0>(params.stride_Q)),
                               params.shape_Q_packed, params.stride_Q_packed)(_, _, bidh, batch);
         auto mK = make_tensor(make_gmem_ptr(params.ptr_K + seqlen.offset_k * get<0>(params.stride_K)),
@@ -630,19 +636,16 @@ private:
         int const team_barrier = 4 + team;
         int const first_barrier = 8 + 2 * (team & 1);
         int const second_barrier = first_barrier + 1;
-        // The packed loop knows its first and final handoff at each call site.
-        constexpr bool StaticTeamPhases = Packed;
-        int const phases = n_max - n_min + 1;
         bool const first_team = team < 2;
         auto team_sync = [&](auto fence) CUTLASS_LAMBDA_FUNC_INLINE {
             __ppu_sched_bound();
             __ppu_barrier_sync(team_barrier, kTeamThreads, decltype(fence)::value);
             __ppu_sched_bound();
         };
-        auto begin_gemm = [&](int phase, auto first) CUTLASS_LAMBDA_FUNC_INLINE {
+        auto begin_gemm = [&](auto first) CUTLASS_LAMBDA_FUNC_INLINE {
             __ppu_sched_bound();
             if (first_team) {
-                if (StaticTeamPhases ? !decltype(first)::value : phase > 0) {
+                if (!decltype(first)::value) {
                     __ppu_barrier_sync(first_barrier, 2 * kTeamThreads, 0);
                 }
             } else {
@@ -650,11 +653,11 @@ private:
             }
             __ppu_sched_bound();
         };
-        auto end_gemm = [&](int phase, auto last) CUTLASS_LAMBDA_FUNC_INLINE {
+        auto end_gemm = [&](auto last) CUTLASS_LAMBDA_FUNC_INLINE {
             __ppu_sched_bound();
             if (first_team) {
                 __ppu_barrier_arrive(second_barrier, 2 * kTeamThreads, 0);
-            } else if (StaticTeamPhases ? !decltype(last)::value : phase + 1 < phases) {
+            } else if (!decltype(last)::value) {
                 __ppu_barrier_arrive(first_barrier, 2 * kTeamThreads, 0);
             }
         };
@@ -732,7 +735,7 @@ private:
                     reinterpret_cast<int*>(raw_pointer_cast(r.data())),
                     v16 + (col / 8) * (2 * kKeyRows * 8 + tail) + k * 128 + col % 8, kKeyRows * 8, 64, 0);
             };
-            d256_team_gemm<6, false, -1, true, LateQkRelease ? 2 : 0, SplitV && !Mainloop::Varlen ? 1 : 0>(output, rP, rV, mma, load_v_fragment, before_last_mma);
+            d256_team_gemm<6, false, -1, true, LateQkRelease ? 2 : 0>(output, rP, rV, mma, load_v_fragment, before_last_mma);
         };
 
         auto softmax_step = [&](auto first, auto mask_mode, auto check_inf, int key_block) CUTLASS_LAMBDA_FUNC_INLINE {
@@ -800,20 +803,24 @@ private:
             });
         };
 
-        begin_gemm(0, cute::true_type{});
+        // A single tile never overwrites K or V. Keep the team-local load
+        // waits, but don't serialize independent heads at the GEMM handoffs.
+        if constexpr (!SingleKV) { begin_gemm(cute::true_type{}); }
         flash::cp_async_wait<1>();
         team_sync(_0{});
         qk([] {});
-        team_sync(_0{});
-        if (block - 1 >= n_min) { load_k(block - 1); }
-        cute::cp_async_fence();
-        end_gemm(0, cute::false_type{});
+        if constexpr (!SingleKV) {
+            team_sync(_0{});
+            if (block - 1 >= n_min) { load_k(block - 1); }
+            cute::cp_async_fence();
+            end_gemm(cute::false_type{});
+        }
         softmax_step(cute::true_type{}, _1{}, cute::true_type{}, block);
         clear(output);
 
-        auto step = [&](int key_block, int phase) CUTLASS_LAMBDA_FUNC_INLINE {
+        auto step = [&](int key_block) CUTLASS_LAMBDA_FUNC_INLINE {
             flash::cp_async_wait<1>();
-            begin_gemm(phase, cute::false_type{});
+            begin_gemm(cute::false_type{});
             pv(key_block + 1, [&] {
                 // At most seven fragments of the previous tile's tail are
                 // still live. The common half was consumed before this
@@ -823,30 +830,30 @@ private:
                 load_v(key_block);
                 cute::cp_async_fence();
             });
-            qk([&] { end_gemm(phase, cute::false_type{}); });
+            qk([&] { end_gemm(cute::false_type{}); });
             team_sync(_0{});
             if (key_block - 1 >= n_min) { load_k(key_block - 1); }
             cute::cp_async_fence();
         };
 
-        int phase = 1;
         --block;
         CUTLASS_PRAGMA_NO_UNROLL
-        for (; block >= n_mask && block >= n_min; --block, ++phase) {
-            step(block, phase);
+        for (; block >= n_mask && block >= n_min; --block) {
+            step(block);
             softmax_step(cute::false_type{}, _2{}, cute::true_type{}, block);
         }
         CUTLASS_PRAGMA_NO_UNROLL
-        for (; block >= n_min; --block, ++phase) {
-            step(block, phase);
+        for (; block >= n_min; --block) {
+            step(block);
             softmax_step(cute::false_type{}, _0{}, cute::false_type{}, block);
         }
 
-        begin_gemm(phase, cute::false_type{});
-        flash::cp_async_wait<1>();
+        if constexpr (!SingleKV) { begin_gemm(cute::false_type{}); }
+        // Without a next-K group, V is the most recent committed load.
+        flash::cp_async_wait<SingleKV ? 0 : 1>();
         team_sync(_0{});
         pv(n_min, [] {});
-        end_gemm(phase, cute::true_type{});
+        if constexpr (!SingleKV) { end_gemm(cute::true_type{}); }
         auto scale = softmax.finalize(1.f);
         softmax.rescale_o(output, scale);
 

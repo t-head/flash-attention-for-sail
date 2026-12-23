@@ -180,6 +180,11 @@ struct Flash_fwd_params : public Qkv_params {
     bool qsa_allow_aiu;
     // Decode prepare publishes explicit (M tile, KV head, request, split) tasks.
     bool prepared_decode_tiles;
+    int32_t const* qsa_any_fallback_ptr = nullptr;
+    void const* qsa_combine_priv_ptr = nullptr;
+    float const* qsa_combine_priv_lse_ptr = nullptr;
+    int32_t const* qsa_combine_routes_ptr = nullptr;
+    int32_t const* qsa_any_private_ptr = nullptr;
     // The S extra matrix, (num_heads)
     void *__restrict__ s_aux_ptr;
 
@@ -195,9 +200,10 @@ struct Flash_fwd_params : public Qkv_params {
 #endif
 };
 
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_FWD) && defined(USE_PPU) && USE_AIU \
+#if defined(FLASHATTENTION_PPU_SM89) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#define FLASHATTENTION_HAS_D256_FWD
 namespace flash {
 
 inline bool is_d256_training_fwd_shape(Flash_fwd_params const& params) {

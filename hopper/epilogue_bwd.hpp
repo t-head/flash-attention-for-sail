@@ -45,7 +45,8 @@ CUTLASS_DEVICE int cvt_swzl_acc_permute_index_hdim256(int i) {
 }
 
 template <class TileShape_MNK_, class Element_, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1>
+          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1,
+          bool D256Cvt=false>
 struct CollectiveEpilogueBwd {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -75,15 +76,12 @@ struct CollectiveEpilogueBwd {
                         GmemLayoutAtom{},
                         Layout<Shape<_1, Int<kGmemElemsPerLoad>>>{}));  // Val layout, 8 or 16 vals per store
 
-    // The mainloop CVT + swizzled smem load fast path produces a permuted accumulator layout that
-    // has to be undone here. It is only implemented for kHeadDim == 128 on compute capability >= 89.
-    // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
+    // Match the mainloop layout. MHA writes BF16 directly, so the register
+    // and column permutations must both be undone before the global store.
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
 #if defined(USE_PPU) && USE_AIU
-#ifndef FLASHATTENTION_D256_BWD
-    // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
-#endif
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89
+        && (kHeadDim == 128 || (kHeadDim == 256 && D256Cvt)) && kBlockN >= 128;
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif

@@ -33,7 +33,7 @@ namespace d256_bwd {
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
 #ifdef FLASHATTENTION_D256_BWD
           bool Defer_CVT_HeaddimSwap = false, bool OrderedDq = false, bool LocalAccum = false, bool ParallelDq = false, bool CausalDq = true,
-          bool FoldLocalDq = false, bool RawLocalDq = false>
+          bool FoldLocalDq = false, bool RawLocalDq = false, bool FoldStripedKV = false>
 #else
           bool Defer_CVT_HeaddimSwap = false>
 #endif
@@ -48,7 +48,17 @@ public:
     static_assert(ArchTag::kMinComputeCapability >= 75);
     static constexpr bool IsSm90 = ArchTag::kMinComputeCapability >= 90;
 
-    static constexpr uint32_t MaxThreadsPerBlock = kNThreads;
+#ifdef FLASHATTENTION_D256_BWD
+    static constexpr bool DirectPackedDq = OrderedDq && ParallelDq && CausalDq;
+#else
+    static constexpr bool DirectPackedDq = false;
+#endif
+    // Split the columns of one packed tile across disjoint CTAs. Each
+    // output still has a single owner that visits every plane in K order.
+    static constexpr int LaneGroups = DirectPackedDq ? 2 : 1;
+    static constexpr int FragmentGroups = DirectPackedDq ? 2 : 1;
+    static constexpr int BlocksPerTile = LaneGroups * FragmentGroups;
+    static constexpr uint32_t MaxThreadsPerBlock = kNThreads / LaneGroups;
     static constexpr uint32_t MinBlocksPerMultiprocessor = 2;
 
     static constexpr int kBlockM = get<0>(TileShape_MK{});
@@ -124,11 +134,11 @@ public:
 
     struct CUTE_ALIGNAS(128) SharedStorage {
 #ifdef FLASHATTENTION_D256_BWD
-        cute::array_aligned<ElementAccum, FoldLocalDq ? 0 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+        cute::array_aligned<ElementAccum, (FoldLocalDq || DirectPackedDq) ? 0 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
 #else
         cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
 #endif
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
+        cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ> / BlocksPerTile> smem_dq;
 #ifndef FLASHATTENTION_DISABLE_SM90
         alignas(16) cutlass::arch::ClusterTransactionBarrier barrier_dQaccum;
 #endif
@@ -209,7 +219,7 @@ public:
         Tensor sdQt = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQt{});
 
         int const thread_idx = threadIdx.x;
-        int m_block = blockIdx.x;
+        int m_block = blockIdx.x / BlocksPerTile;
 #ifdef FLASHATTENTION_D256_BWD
         if constexpr (ParallelDq) { m_block += params.first_m; }
 #endif
@@ -294,7 +304,33 @@ public:
                 }
             }
         };
-        if constexpr (OrderedDq) {
+        if constexpr (FoldStripedKV) {
+            // Fold only the live Q-head planes for this KV head.
+            static_assert(kBlockM == 128 && kHeadDim == 256 && !IsSm90);
+            constexpr int vectors = kBlockM * kHeadDim / 4;
+            int64_t const stride = get<0>(params.shape_dQaccum) / 4;
+            auto const* base = reinterpret_cast<const float4*>(params.ptr_dQaccum)
+                + int64_t(seqlen_info.offset_padded + m_block * kBlockM) * (kHeadDim / 4);
+            auto* out = reinterpret_cast<float4*>(shared_storage.smem_dqacc.data());
+            // Inactive sequences have already been reduced into plane zero.
+            bool const live = seqlen_info.seqlen > params.first_m * (kBlockM / 2);
+            #pragma unroll 4
+            for (int i = thread_idx; i < vectors; i += kNThreads) {
+                float4 x = base[i];
+                if (live) {
+                    #pragma unroll 3
+                    for (int j = 1; j < get<1>(params.shape_dQaccum); ++j) {
+                        float4 const y = base[i + j * stride];
+                        x.x += y.x;
+                        x.y += y.y;
+                        x.z += y.z;
+                        x.w += y.w;
+                    }
+                }
+                out[i] = x;
+            }
+            __syncthreads();
+        } else if constexpr (OrderedDq) {
             constexpr int parts = 9;
             constexpr int key_tile = 128;
             constexpr int tile_vectors = kBlockM * kHeadDim / 4;
@@ -307,32 +343,131 @@ public:
                 static_assert(tile_vectors % kNThreads == 0);
                 auto const* group = &params.pack_plan->groups[bidb * heads + bidh];
                 int const planes = __ld_smem(&group->parts);
-                auto const* jobs = params.pack_plan->jobs + __ld_smem(&group->first_job);
-                auto const* first = source + (int64_t(__ld_smem(&jobs[0].dq_tile_offset)) + m_block) * tile_vectors;
-                float4 sum[vectors_per_thread];
-                #pragma unroll
-                for (int i = 0; i < vectors_per_thread; ++i) {
-                    sum[i] = first[thread_idx + i * kNThreads];
-                }
-                for (int part = 1; part < planes; ++part) {
-                    int const begin_m = CausalDq ? __ld_smem(&jobs[part].begin_n) * (key_tile / kBlockM) : 0;
-                    if constexpr (CausalDq) {
+                if constexpr (DirectPackedDq) {
+                    // dQ's FP32 layout has a scalar for each lane at each
+                    // fragment index. Fold planes in order into that register
+                    // and avoid the FP32 store/barrier/reload through TSM.
+                    constexpr int elements = kBlockM * kHeadDim;
+                    constexpr int count = CUTE_STATIC_V(size(tdQrdQaccum)) / FragmentGroups;
+                    static_assert(elements == kNThreads * count * FragmentGroups);
+                    // The producer stores [fragment index][512 lanes]. In
+                    // D256GradLayout the high fragment bit selects 128
+                    // columns and each lane group covers 64 of those.
+                    static_assert(!dQ_swapAB && !Defer_CVT_HeaddimSwap && kNThreads == 512);
+                    constexpr int Width = kHeadDim / BlocksPerTile;
+                    constexpr int Vec = 16 / sizeof(Element);
+                    static_assert(Width * kBlockM == MaxThreadsPerBlock * count && Vec == 8);
+                    int const group_id = blockIdx.x % BlocksPerTile;
+                    int const lane = thread_idx + (group_id % LaneGroups) * MaxThreadsPerBlock
+                        + (group_id / LaneGroups) * count * kNThreads;
+                    auto partial = make_tensor<float>(Int<count>{});
+                    int const first_id = __ld_smem(&group->first_job);
+                    // The planner preserves logical K order. A link contains
+                    // the physical parent in its low byte and an optional
+                    // one-based tail index in its upper byte.
+                    auto resolve = [&](int part) {
+                        int const j = first_id + part;
+                        if (planes >= 0) { return j; }
+                        auto const* link = &params.pack_plan->groups[D256PackedBwdPlan::MaxGroups - 1 - j / 2];
+                        return (j & 1) ? __ld_smem(&link->parts) : __ld_smem(&link->first_job);
+                    };
+                    auto load_plane = [&](int code, int begin_m, auto initial) {
+                        auto const* job = &params.pack_plan->jobs[code & 255];
+                        auto const* plane = params.ptr_dQaccum
+                            + (int64_t(__ld_smem(&job->dq_tile_offset)) + m_block - begin_m) * elements;
+                        float values[count];
+                        #pragma unroll
+                        for (int i = 0; i < count; ++i) { values[i] = plane[lane + i * kNThreads]; }
+                        // Finish the old partition before adding it to dQ.
+                        // Reversing these two additions changes rounding.
+                        int const slot = code >> 8;
+                        if (slot && m_block >= 2 * __ld_smem(&job->end_n)) {
+                            auto const* extra = &params.pack_plan->jobs[slot - 1];
+                            int const start = 2 * __ld_smem(&job->end_n);
+                            auto const* tail = params.ptr_dQaccum
+                                + (int64_t(__ld_smem(&extra->dq_tile_offset)) + m_block - start) * elements;
+                            #pragma unroll
+                            for (int i = 0; i < count; ++i) {
+                                values[i] = __fadd_rn(values[i], tail[lane + i * kNThreads]);
+                            }
+                        }
+                        #pragma unroll
+                        for (int i = 0; i < count; ++i) {
+                            if constexpr (decltype(initial)::value) { partial(i) = values[i]; }
+                            else { partial(i) = __fadd_rn(partial(i), values[i]); }
+                        }
+                    };
+                    load_plane(resolve(0), 0, cute::true_type{});
+                    int const active = planes < 0 ? -planes : planes;
+                    #pragma unroll 1
+                    for (int part = 1; part < active; ++part) {
+                        int const code = resolve(part);
+                        int const begin_m = __ld_smem(&params.pack_plan->jobs[code & 255].begin_n) * (key_tile / kBlockM);
                         if (m_block < begin_m) { break; }
+                        load_plane(code, begin_m, cute::false_type{});
                     }
-                    auto const* plane = source
-                        + (int64_t(__ld_smem(&jobs[part].dq_tile_offset)) + m_block - begin_m) * tile_vectors;
+                    // Use the first lane group's MMA coordinates within
+                    // this subtile. Swizzle entire 16-byte vectors so the
+                    // final store remains contiguous and naturally aligned.
+                    int const n0 = group_id * Width;
+                    int const m0 = m_block * kBlockM;
+                    auto coord = tiled_mma_dQ.get_thread_slice(thread_idx).partition_C(cute::make_identity_tensor(TileShape_MK{}));
+                    auto out = make_tensor(make_gmem_ptr(params.ptr_dQ), params.shape_dQ, params.stride_dQ)(_, _, bidh, !is_varlen ? bidb : 0);
+                    auto scratch_idx = [&](int row, int col) {
+                        return row * Width + (col ^ ((row % (Width / Vec)) * Vec));
+                    };
+                    auto* scratch = shared_storage.smem_dq.data();
+                    #pragma unroll
+                    for (int i = 0; i < count; ++i) { partial(i) *= params.softmax_scale; }
+                    auto packed = make_tensor_like<Element>(partial);
+                    flash::convert_type_out(partial, packed);
+                    #pragma unroll
+                    for (int i = 0; i < count; i += 2) {
+                        int const row = get<0>(coord(i));
+                        int const col = get<1>(coord(i));
+                        *reinterpret_cast<uint32_t*>(scratch + scratch_idx(row, col)) = recast<uint32_t>(packed)(i / 2);
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (int i = 0; i < count / Vec; ++i) {
+                        int const x = thread_idx * Vec + i * MaxThreadsPerBlock * Vec;
+                        int const row = x / Width;
+                        int const col = x % Width;
+                        if (m0 + row < seqlen_info.seqlen) {
+                            using Store = cute::uint128_t;
+                            auto* ptr = reinterpret_cast<Store*>(&out(seqlen_info.offset + m0 + row, n0 + col));
+                            *ptr = *reinterpret_cast<Store const*>(scratch + scratch_idx(row, col));
+                        }
+                    }
+                    return;
+                } else {
+                    auto const* jobs = params.pack_plan->jobs + __ld_smem(&group->first_job);
+                    auto const* first = source + (int64_t(__ld_smem(&jobs[0].dq_tile_offset)) + m_block) * tile_vectors;
+                    float4 sum[vectors_per_thread];
                     #pragma unroll
                     for (int i = 0; i < vectors_per_thread; ++i) {
-                        float4 const x = plane[thread_idx + i * kNThreads];
-                        sum[i].x += x.x;
-                        sum[i].y += x.y;
-                        sum[i].z += x.z;
-                        sum[i].w += x.w;
+                        sum[i] = first[thread_idx + i * kNThreads];
                     }
-                }
-                #pragma unroll
-                for (int i = 0; i < vectors_per_thread; ++i) {
-                    destination[thread_idx + i * kNThreads] = sum[i];
+                    for (int part = 1; part < planes; ++part) {
+                        int const begin_m = CausalDq ? __ld_smem(&jobs[part].begin_n) * (key_tile / kBlockM) : 0;
+                        if constexpr (CausalDq) {
+                            if (m_block < begin_m) { break; }
+                        }
+                        auto const* plane = source
+                            + (int64_t(__ld_smem(&jobs[part].dq_tile_offset)) + m_block - begin_m) * tile_vectors;
+                        #pragma unroll
+                        for (int i = 0; i < vectors_per_thread; ++i) {
+                            float4 const x = plane[thread_idx + i * kNThreads];
+                            sum[i].x += x.x;
+                            sum[i].y += x.y;
+                            sum[i].z += x.z;
+                            sum[i].w += x.w;
+                        }
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < vectors_per_thread; ++i) {
+                        destination[thread_idx + i * kNThreads] = sum[i];
+                    }
                 }
             } else {
                 int64_t const first = (int64_t(m_block) * heads + bidh) * tile_vectors * parts;
@@ -355,7 +490,7 @@ public:
                     destination[i] = sum;
                 }
             }
-            __syncthreads();
+            if constexpr (!DirectPackedDq) { __syncthreads(); }
         } else if constexpr (FoldLocalDq) {
             load_local_dq();
         } else {
@@ -430,7 +565,7 @@ public:
 
         // Step 2: convert the FP32 fragment to fp16/bf16.
 #ifdef FLASHATTENTION_D256_BWD
-        if constexpr (!FoldLocalDq)
+        if constexpr (!FoldLocalDq && !DirectPackedDq)
 #endif
         {
             Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(sdQaccum);
@@ -495,6 +630,7 @@ public:
 #ifdef FLASHATTENTION_D256_BWD
 template <class Convert>
 struct FlashAttnBwdPostprocessKvPair {
+    using ArchTag = typename Convert::ArchTag;
     static constexpr int MaxThreadsPerBlock = Convert::MaxThreadsPerBlock;
     static constexpr int MinBlocksPerMultiprocessor = Convert::MinBlocksPerMultiprocessor;
     static constexpr int SharedStorageSize = Convert::SharedStorageSize;

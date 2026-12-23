@@ -33,6 +33,118 @@ namespace flash {
 
 using namespace cute;
 
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3, typename Tensor4,
+         typename TiledMma, typename TiledCopyA, typename TiledCopyB, typename ThrCopyA, typename ThrCopyB, typename Hook>
+CUTLASS_DEVICE void gemm_sm80_pfa2(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsA,
+                                   Tensor4 const& tCsB, TiledMma tiled_mma,
+                                   TiledCopyA smem_tiled_copy_A, TiledCopyB smem_tiled_copy_B,
+                                   ThrCopyA smem_thr_copy_A, ThrCopyB smem_thr_copy_B, Hook fn) {
+    Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
+    Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
+    #pragma hggc mmatiestrictly
+    {
+        cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
+        cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
+        #pragma unroll
+        for (int i = 0; i < size<2>(tCrA); ++i) {
+            if (i + 1 < size<2>(tCrA)) {
+                cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1));
+                cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
+            }
+            if (i == 0) { fn(); }
+            __ppu_sched_bound();
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    }
+}
+
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+template<typename Element, typename TensorS, typename TensorQ, typename TensorK,
+         typename SmemQ, typename SmemK, typename TiledMma, typename Hook>
+CUTLASS_DEVICE void gemm_sm80_group4_paired_qk(
+        TensorS &tSrS, TensorQ &tSrQ_cur, TensorK &tSrK,
+        SmemQ const& sQ, SmemK const& sK, TiledMma tiled_mma_qk,
+        int thread_idx, Hook qk_prefetch) {
+    int const warp_id = __ppu_read_firstlane(thread_idx >> 5);
+    int const q_warp_base = __ppu_read_firstlane(int(cute::cast_smem_ptr_to_uint(cute::raw_pointer_cast(sQ.data())) >> 4) + warp_id * 256);
+    int const k_base_s = __ppu_read_firstlane(int(cute::cast_smem_ptr_to_uint(cute::raw_pointer_cast(sK.data())) >> 4));
+    auto load_q_atom = [&](auto atom_c, auto&& q_frag) {
+        constexpr int Atom = decltype(atom_c)::value;
+        constexpr int pair = Atom / 8;
+        constexpr int sub = (Atom / 4) % 2;
+        constexpr int col = Atom % 4;
+        constexpr int Lbo = 64 + (sub == 0 ? 1 : -1);
+        int const addr = q_warp_base + pair * 1024 + sub + col * 2;
+        auto* dst = reinterpret_cast<int*>(cute::raw_pointer_cast(q_frag.data()));
+        cute::PPU0015_TSM_LD_SWZL_IMPL<Element, false, false>()(dst, addr, Lbo, 128, 0);
+    };
+    auto load_k_atom = [&](auto atom_c, auto ntile_c, auto&& k_frag) {
+        constexpr int Atom = decltype(atom_c)::value;
+        constexpr int nt = decltype(ntile_c)::value;
+        constexpr int pair = Atom / 8;
+        constexpr int sub = (Atom / 4) % 2;
+        constexpr int col = Atom % 4;
+        constexpr int Sbo = 128 + (sub == 0 ? 1 : -1);
+        int const addr = k_base_s + nt * 256 + pair * 512 + sub + col * 2;
+        auto* dst = reinterpret_cast<int*>(cute::raw_pointer_cast(k_frag.data()));
+        cute::PPU0015_TSM_LD_SWZL_IMPL<Element, false, false>()(dst, addr, 64, Sbo, 0);
+    };
+    #pragma hggc mmatiestrictly
+    {
+        load_q_atom(cute::_0{}, tSrQ_cur(_, cute::_0{}, cute::_0{}));
+        load_k_atom(cute::_0{}, cute::_0{}, tSrK(_, cute::_0{}, cute::_0{}));
+        load_k_atom(cute::_0{}, cute::_1{}, tSrK(_, cute::_1{}, cute::_0{}));
+        qk_prefetch();
+        load_q_atom(cute::_1{}, tSrQ_cur(_, cute::_0{}, cute::_1{}));
+        load_k_atom(cute::_1{}, cute::_0{}, tSrK(_, cute::_0{}, cute::_1{}));
+        load_k_atom(cute::_1{}, cute::_1{}, tSrK(_, cute::_1{}, cute::_1{}));
+        cute::for_each(cute::make_int_sequence<16>{}, [&](auto kc) {
+            constexpr int ik = decltype(kc)::value;
+            if constexpr (ik + 2 < 16) {
+                load_q_atom(cute::Int<ik + 2>{}, tSrQ_cur(_, cute::_0{}, cute::Int<ik + 2>{}));
+                load_k_atom(cute::Int<ik + 2>{}, cute::_0{}, tSrK(_, cute::_0{}, cute::Int<ik + 2>{}));
+                load_k_atom(cute::Int<ik + 2>{}, cute::_1{}, tSrK(_, cute::_1{}, cute::Int<ik + 2>{}));
+            }
+            __ppu_sched_bound();
+            cute::gemm(tiled_mma_qk, tSrQ_cur(_, cute::_0{}, kc), tSrK(_, cute::_0{}, kc), tSrS(_, cute::_0{}, cute::_0{}));
+            cute::gemm(tiled_mma_qk, tSrQ_cur(_, cute::_0{}, kc), tSrK(_, cute::_1{}, kc), tSrS(_, cute::_0{}, cute::_1{}));
+        });
+    }
+}
+
+template<typename Element, typename TensorO, typename TensorP, typename TensorV,
+         typename SmemV, typename TiledMma>
+CUTLASS_DEVICE void gemm_rs_sm80_group4_paired_v(
+        TensorO &tOrO, TensorP &tOrP, TensorV &tOrV,
+        SmemV const& sV, TiledMma tiled_mma) {
+    int const v_base_s = __ppu_read_firstlane(int(cute::cast_smem_ptr_to_uint(cute::raw_pointer_cast(sV.data())) >> 4));
+    auto load_v_atom = [&](auto n_c, auto k_c, auto&& v_frag) {
+        constexpr int NIdx = decltype(n_c)::value;
+        constexpr int KTile = decltype(k_c)::value;
+        constexpr int band = NIdx / 4;
+        constexpr int pair = band / 2;
+        constexpr int sub = band & 1;
+        constexpr int col = (NIdx % 4) * 2;
+        int const addr = v_base_s + pair * 512 + sub + KTile * 256 + col;
+        auto* dst = reinterpret_cast<int*>(cute::raw_pointer_cast(v_frag.data()));
+        cute::PPU0015_TSM_LD_SWZL_IMPL<Element, true, false>()(dst, addr, 128, 64, 0);
+    };
+    #pragma hggc mmatiestrictly
+    {
+        cute::for_each(cute::make_int_sequence<2>{}, [&](auto kc) {
+            cute::for_each(cute::make_int_sequence<16>{}, [&](auto nc) {
+                load_v_atom(nc, kc, tOrV(_, nc, kc));
+            });
+            cute::for_each(cute::make_int_sequence<16>{}, [&](auto nc) {
+                cute::gemm(tiled_mma, tOrP(_, cute::_0{}, kc), tOrV(_, nc, kc), tOrO(_, cute::_0{}, nc));
+            });
+        });
+    }
+}
+#endif
+#endif
+
 template <int kNWarps, int Stages, bool Q_in_regs, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
 #if defined(USE_PPU) && USE_AIU
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKV_, bool PagedKVAiu_, int kBlockNPagedPerAiuLoad_, bool AppendKV_,
@@ -70,6 +182,7 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool PackGQA = PackGQA_;
     static constexpr bool Split = Split_;
     static constexpr bool Is_QSA = Is_QSA_;
+    static constexpr bool GroupPrefix = Is_QSA && QsaConfig::GroupPrefix;
 #ifdef FLASHATTENTION_QSA_FP8
     static constexpr bool Is_QSA_FP8 = Is_QSA && Is_FP8;
 #else
@@ -195,7 +308,7 @@ struct CollectiveMainloopFwdSm80 {
 #else
     static constexpr int kMmaM = 16;
 #endif
-    using TiledMma = TiledMMA<
+    using TiledMmaDefault = TiledMMA<
         MMA_Atom_Arch,
         std::conditional_t<QsaReplicateQK,
                            Layout<Shape<_1, Int<kNWarps>, _1>>,
@@ -205,11 +318,16 @@ struct CollectiveMainloopFwdSm80 {
         std::conditional_t<std::is_same_v<Element, cutlass::float_e4m3_t>,
                            Tile<Int<kMmaM * kNWarps>, _16, _32>,
                            Tile<Int<kMmaM * kNWarps>, _16, _16>>>>;
+    using TiledMma = std::conditional_t<GroupPrefix && kNWarps == 8,
+        TiledMMA<MMA_Atom_Arch, Layout<Shape<_4, _2, _1>>, Tile<_64, _32, _16>>,
+        TiledMmaDefault>;
 
-    // Replicate a complete wider QK tile; PV still partitions output columns.
-    using TiledMmaQK = std::conditional_t<QsaReplicateQK && kBlockN == 32,
+    // Replicated QK keeps each softmax row within a warp while PV splits columns.
+    using TiledMmaQK = std::conditional_t<GroupPrefix && kNWarps == 8,
+        TiledMMA<MMA_Atom_Arch, Layout<Shape<_4, _1, _1>>, Tile<_64, _16, _16>>,
+        std::conditional_t<QsaReplicateQK && kBlockN == 32,
         TiledMMA<MMA_Atom_Arch, Layout<Shape<_1, _1, _1>>, Tile<Int<kBlockM>, _16, _16>>,
-        TiledMma>;
+        TiledMma>>;
 
 #if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_FP8)
     // Epilogue twin of TiledMma for the zero-shfl FP8 V-direct PV path
@@ -287,13 +405,37 @@ struct CollectiveMainloopFwdSm80 {
         decltype(tile_to_shape(SmemLayoutAtomQKV{}, select<0, 2>(TileShape_MNK{}))),
         decltype(tile_to_shape(SmemLayoutAtomQKVSwizzle{}, select<0, 2>(TileShape_MNK{})))>;
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
-    using SmemLayoutQ = std::conditional_t<DecoupledD256Tuning, D256PairedQLayout::Layout, SmemLayoutQDefault>;
+    static constexpr bool Group4PairedQK = GroupPrefix && !Is_FP8 && kBlockM == 64 && kBlockN == 32 && kHeadDim == 256 && kStages == 1;
+    static constexpr bool Group4PairedV = Group4PairedQK;
+    using SmemLayoutQPaired64 = decltype(cute::composition(
+        cute::Swizzle<3, 3, 3>{},
+        cute::Layout<cute::Shape<cute::Shape<cute::_8, cute::_8>,
+                                 cute::Shape<cute::_64, cute::_2, cute::_2>>,
+                     cute::Stride<cute::Stride<cute::_64, cute::_1024>,
+                                  cute::Stride<cute::_1, cute::_512, cute::Int<64 * 128>>>>{}));
+    using SmemLayoutVPaired32 = decltype(cute::composition(
+        cute::Swizzle<3, 3, 3>{},
+        cute::Layout<cute::Shape<cute::Shape<cute::_16, cute::_2>,
+                                 cute::Shape<cute::_64, cute::_2, cute::_2>,
+                                 cute::_1>,
+                     cute::Stride<cute::Stride<cute::_64, cute::_2048>,
+                                  cute::Stride<cute::_1, cute::_1024, cute::Int<32 * 128>>,
+                                  cute::Int<32 * 256>>>{}));
+    using SmemLayoutQ = std::conditional_t<DecoupledD256Tuning, D256PairedQLayout::Layout,
+        std::conditional_t<Group4PairedQK, SmemLayoutQPaired64, SmemLayoutQDefault>>;
 #else
+    static constexpr bool Group4PairedQK = false;
+    static constexpr bool Group4PairedV = false;
     using SmemLayoutQ = SmemLayoutQDefault;
 #endif
-    using SmemLayoutK = std::conditional_t<!PagedKV || PagedKVAiu,
+    using SmemLayoutKDefault = std::conditional_t<!PagedKV || PagedKVAiu,
         decltype(tile_to_shape(SmemLayoutAtomQKV{}, make_shape(shape<1>(TileShape_MNK{}), shape<2>(TileShape_MNK{}), Int<kStages>{}))),
         decltype(tile_to_shape(SmemLayoutAtomQKVSwizzle{}, make_shape(shape<1>(TileShape_MNK{}), shape<2>(TileShape_MNK{}), Int<kStages>{})))>;
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+    using SmemLayoutK = std::conditional_t<Group4PairedQK, SmemLayoutVPaired32, SmemLayoutKDefault>;
+#else
+    using SmemLayoutK = SmemLayoutKDefault;
+#endif
 
 #if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_FP8)
     using SmemLayoutV_ROW_Default = std::conditional_t<!PagedKV || PagedKVAiu,
@@ -301,8 +443,13 @@ struct CollectiveMainloopFwdSm80 {
         decltype(tile_to_shape(SmemLayoutAtomQKVSwizzle{}, make_shape(shape<2>(TileShape_MNK_PV{}), shape<1>(TileShape_MNK_PV{}), Int<kStages>{})))>;
     // FP8 QSA alone uses padded row-major V.
     static constexpr int VSmemStride = kHeadDimV + 16;
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+    using SmemLayoutV_ROW_NonFP8 = std::conditional_t<Group4PairedV, SmemLayoutVPaired32, SmemLayoutV_ROW_Default>;
+#else
+    using SmemLayoutV_ROW_NonFP8 = SmemLayoutV_ROW_Default;
+#endif
     using SmemLayoutV_ROW = std::conditional_t<Is_QSA_FP8,
-        Layout<Shape<Int<kBlockN>,Int<kHeadDimV>,Int<kStages>>, Stride<Int<VSmemStride>,_1,Int<kBlockN*VSmemStride>>>, SmemLayoutV_ROW_Default>;
+        Layout<Shape<Int<kBlockN>,Int<kHeadDimV>,Int<kStages>>, Stride<Int<VSmemStride>,_1,Int<kBlockN*VSmemStride>>>, SmemLayoutV_ROW_NonFP8>;
     // Transposed view of SmemLayoutV_ROW. Under FP8 (V-direct) it only shapes
     // the tOrV B fragment and tOsVt (never consumed); BF16 uses it for the
     // tOsVt smem reads.
@@ -321,9 +468,14 @@ struct CollectiveMainloopFwdSm80 {
     using SmemLayoutVt = decltype(make_smem_layout_vt());
     using SmemLayoutV = std::conditional_t<V_colmajor, SmemLayoutVt, SmemLayoutV_ROW>;
 #else
-    using SmemLayoutV = std::conditional_t<!PagedKV || PagedKVAiu,
+    using SmemLayoutVDefault = std::conditional_t<!PagedKV || PagedKVAiu,
         decltype(tile_to_shape(SmemLayoutAtomQKV{}, make_shape(shape<2>(TileShape_MNK_PV{}), shape<1>(TileShape_MNK_PV{}), Int<kStages>{}))),
         decltype(tile_to_shape(SmemLayoutAtomQKVSwizzle{}, make_shape(shape<2>(TileShape_MNK_PV{}), shape<1>(TileShape_MNK_PV{}), Int<kStages>{})))>;
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+    using SmemLayoutV = std::conditional_t<Group4PairedV, SmemLayoutVPaired32, SmemLayoutVDefault>;
+#else
+    using SmemLayoutV = SmemLayoutVDefault;
+#endif
     using SmemLayoutVt = decltype(
         composition(SmemLayoutV{},
                     make_ordered_layout(make_shape(shape<1>(TileShape_MNK_PV{}), shape<2>(TileShape_MNK_PV{}), Int<kStages>{}),
@@ -683,6 +835,29 @@ struct CollectiveMainloopFwdSm80 {
                 };
     }
 
+    template <typename Scores, typename Lengths>
+    CUTLASS_DEVICE static void
+    mask_group_prefix(Scores& scores, Lengths const& lengths, int const qk_thread_idx, int const block) {
+        Tensor coords = TiledMmaQK{}.get_thread_slice(qk_thread_idx).partition_C(
+            cute::make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{}));
+        bool needs_mask = false;
+        #pragma unroll
+        for (int i = 0; i < size(lengths); ++i) {
+            needs_mask |= (block + 1) * kBlockN > lengths(i);
+        }
+        if (needs_mask) {
+            Tensor columns = make_tensor(coords.data(), flash::convert_layout_acc_rowcol(coords.layout()))(_0{}, _);
+            Tensor values = make_tensor(scores.data(), flash::convert_layout_acc_rowcol(scores.layout()));
+            #pragma unroll
+            for (int i = 0; i < size<0>(values); ++i) {
+                #pragma unroll
+                for (int j = 0; j < size<1>(values); ++j) {
+                    if (block * kBlockN + get<1>(columns(j)) >= lengths(i)) { values(i, j) = -INFINITY; }
+                }
+            }
+        }
+    }
+
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     template <bool ReuseTokens=false, typename SharedStorage, typename FrgTensorO, typename Softmax>
 #else
@@ -740,7 +915,8 @@ struct CollectiveMainloopFwdSm80 {
         bool const is_varlen_k = Varlen && params.cu_seqlens_k;
 
         auto shape_V = make_shape(get<0>(params.shape_K), params.headdim_v, get<2>(params.shape_K), get<3>(params.shape_K));
-        int const bidb_kv = params.kv_batch_idx == nullptr ? bidb : params.kv_batch_idx[bidb];
+        int const bidb_kv_raw = params.kv_batch_idx == nullptr ? bidb : params.kv_batch_idx[bidb];
+        int const bidb_kv = GroupPrefix && bidb_kv_raw < 0 && params.ptr_v_descale != nullptr ? 0 : bidb_kv_raw;
         Tensor mQ = make_tensor(make_gmem_ptr(params.ptr_Q + seqlen_info.offset_q * get<0>(params.stride_Q)), params.shape_Q_packed, params.stride_Q_packed)(_, _, bidh, !is_varlen_q ? bidb : 0);
         Tensor gQ = local_tile(make_mix_tensor_like(mQ), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));  // (M, K)
         Tensor mK = make_tensor(make_gmem_ptr(params.ptr_K + seqlen_info.offset_k * get<0>(params.stride_K)), params.shape_K, params.stride_K)(_, _, bidh_kv, !is_varlen_k ? bidb_kv : 0);
@@ -784,7 +960,8 @@ struct CollectiveMainloopFwdSm80 {
         TiledMma tiled_mma;
         TiledMmaQK tiled_mma_qk;
         auto thr_mma = tiled_mma.get_slice(thread_idx);
-        int const qk_thread_idx = QsaReplicateQK ? (thread_idx & 31) : thread_idx;
+        int const qk_thread_idx = GroupPrefix && kNWarps == 8 ? (thread_idx & 127)
+            : QsaReplicateQK ? (thread_idx & 31) : thread_idx;
         auto thr_mma_qk = tiled_mma_qk.get_slice(qk_thread_idx);
 
         // Allocate "fragments/descriptors"
@@ -818,7 +995,8 @@ struct CollectiveMainloopFwdSm80 {
         const int tid_thread_slice = thread_idx;
 #endif
         // TSM uses a warp-uniform descriptor; LDSM uses lane-local addresses.
-        int const qk_tid_thread_slice = QsaReplicateQK ? 0 : tid_thread_slice;
+        int const qk_tid_thread_slice = GroupPrefix && kNWarps == 8 ? (tid_thread_slice & 127)
+            : QsaReplicateQK ? 0 : tid_thread_slice;
         // Copy Atom retiling
         auto smem_tiled_copy_Q = make_tiled_copy_A(SmemCopyAtomQ{}, tiled_mma_qk);
         auto smem_thr_copy_Q = !PackGQA || QsaTsmQ ? smem_tiled_copy_Q.get_thread_slice(qk_tid_thread_slice) : smem_tiled_copy_Q.get_thread_slice(qk_thread_idx);
@@ -839,7 +1017,9 @@ struct CollectiveMainloopFwdSm80 {
                 return sQ;
             } else
 #endif
-            if constexpr (QsaTsmQ) {
+            if constexpr (Group4PairedQK) {
+                return smem_thr_copy_Q.partition_S(make_mix_tensor_like(make_tensor(sQ.data(), make_layout(make_shape(Int<kBlockM>{}, Int<kHeadDim>{})))));
+            } else if constexpr (QsaTsmQ) {
                 return smem_thr_copy_Q.partition_S(make_mix_tensor_like(make_tensor(sQ.data(), make_layout(shape(sQ)))));
             } else if constexpr (!PackGQA) {
                 return smem_thr_copy_Q.partition_S(make_mix_tensor_like(sQ));
@@ -849,7 +1029,9 @@ struct CollectiveMainloopFwdSm80 {
         }();
 #if defined(USE_PPU) && USE_AIU
         Tensor tSsK = [&]() -> auto {
-            if constexpr (QsaTsmK) {
+            if constexpr (Group4PairedQK) {
+                return smem_thr_copy_K.partition_S(make_mix_tensor_like(make_tensor(sK.data(), make_layout(make_shape(Int<kBlockN>{}, Int<kHeadDim>{}, Int<kStages>{})))));
+            } else if constexpr (QsaTsmK) {
                 return smem_thr_copy_K.partition_S(make_mix_tensor_like(make_tensor(sK.data(), make_layout(shape(sK)))));
             } else if constexpr (!PagedKV || PagedKVAiu) {
                 return smem_thr_copy_K.partition_S(make_mix_tensor_like(sK));
@@ -858,7 +1040,9 @@ struct CollectiveMainloopFwdSm80 {
             }
         }();
         Tensor tOsVt = [&]() -> auto {
-            if constexpr (QsaTsmKV) {
+            if constexpr (Group4PairedV) {
+                return smem_thr_copy_V.partition_S(make_mix_tensor_like(make_tensor(sVt.data(), make_layout(make_shape(Int<kHeadDimV>{}, Int<kBlockN>{}, Int<kStages>{})))));
+            } else if constexpr (QsaTsmKV) {
                 return smem_thr_copy_V.partition_S(make_mix_tensor_like(make_tensor(sVt.data(), make_layout(shape(sVt)))));
             } else
             if constexpr (!PagedKV || PagedKVAiu) {
@@ -888,6 +1072,52 @@ struct CollectiveMainloopFwdSm80 {
 
         int const seqlen_q = seqlen_info.seqlen_q;
         int const seqlen_k = seqlen_info.seqlen_k;
+        auto prefix_lengths = [&] {
+            if constexpr (GroupPrefix) {
+                static_assert(!Is_FP8);
+                auto const* prefix_selected = reinterpret_cast<int const*>(params.ptr_q_descale);
+                Tensor coords = tiled_mma_qk.get_thread_slice(qk_thread_idx).partition_C(
+                    cute::make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{}));
+                Tensor rows = make_tensor(coords.data(), flash::convert_layout_acc_rowcol(coords.layout()))(_, _0{});
+                auto lengths = make_tensor<int>(make_shape(size(rows)));
+                #pragma unroll
+                for (int i = 0; i < size(rows); ++i) {
+                    int const row = params.qhead_per_khead_divmod.divide(get<0>(rows(i)));
+                    lengths(i) = row < seqlen_q ? __ldg(prefix_selected + seqlen_info.offset_q + row) : seqlen_k;
+                }
+                return lengths;
+            } else { return cute::tuple<>{}; }
+        }();
+#ifdef FLASHATTENTION_QSA_GROUP4_FAST
+        int const n_block_min_group_mask = [&] {
+            if constexpr (GroupPrefix) {
+                auto const* prefix_selected = reinterpret_cast<int const*>(params.ptr_q_descale);
+                int min_len = seqlen_k;
+                #pragma unroll 1
+                for (int r = 0; r < seqlen_q; ++r) {
+                    min_len = min(min_len, __ldg(prefix_selected + seqlen_info.offset_q + r));
+                }
+                return max(n_block_min, min_len / kBlockN);
+            } else { return n_block_min; }
+        }();
+#endif
+        auto bitmask_offsets = [&] {
+            if constexpr (QsaConfig::Bitmask) {
+                Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_MNK{}));
+                Tensor tScS = thr_mma_qk.partition_C(cS);
+                Tensor coords = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol<false>(tScS.layout()));
+                static_assert(kBlockN == 64 && size<0>(coords) == 2);
+                auto offsets = make_tensor<int>(Shape<_2>{});
+                auto const* rows = reinterpret_cast<int32_t const*>(params.ptr_q_descale);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int const row = params.qhead_per_khead_divmod.divide(
+                        m_block * kBlockM + get<0>(coords(mi, _0{})));
+                    offsets(mi) = row < seqlen_q ? __ldg(rows + seqlen_info.offset_q + row) : -1;
+                }
+                return offsets;
+            } else { return cute::tuple<>{}; }
+        }();
         int n_block = n_block_max - 1;
 
         // Prologue: load Q, K, V
@@ -931,7 +1161,7 @@ struct CollectiveMainloopFwdSm80 {
                             valid_token ? 0 : QRowsPerCopy);
                     });
                 } else {
-                    using PackGQAt = flash::PackGQAManager<kBlockM, kHeadDim, NumMmaThreads, Element, Is_QSA, QsaConfig>;
+                    using PackGQAt = flash::PackGQAManager<kBlockM, kHeadDim, NumMmaThreads, Element, Is_QSA && !GroupPrefix, QsaConfig>;
                     PackGQAt::load_Q(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
                 }
             }
@@ -960,7 +1190,7 @@ struct CollectiveMainloopFwdSm80 {
             );
 #endif
         } else {
-            using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK{}), get<2>(TileShape_MNK{}), NumMmaThreads, Element, Is_QSA
+            using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK{}), get<2>(TileShape_MNK{}), NumMmaThreads, Element, Is_QSA && !GroupPrefix
             , QsaConfig
             >;
             PackGQAt::load_Q(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
@@ -991,30 +1221,46 @@ struct CollectiveMainloopFwdSm80 {
 #endif
             >;
 #endif
-#if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_FP8)
-        PagedKVManager_t paged_kv_manager = [&]() -> auto {
-            if constexpr (PagedKV) {
+#if defined(USE_PPU)
+        auto make_paged_kv_manager = [&](auto const& stride_v) {
+            if constexpr (GroupPrefix) {
+                bool const use_sorted_micro_pt = bidb_kv_raw < 0 && params.ptr_v_descale != nullptr;
+                auto const* pt_ptr = use_sorted_micro_pt
+                    ? reinterpret_cast<decltype(params.ptr_pagetable)>(params.ptr_v_descale)
+                    : params.ptr_pagetable;
+                auto const pt_stride = use_sorted_micro_pt
+                    ? make_stride(int64_t(get<0>(params.stride_v_descale)), _1{})
+                    : params.stride_pagetable;
+                int const pt_row = use_sorted_micro_pt ? (-1 - bidb_kv_raw) : bidb_kv;
                 return PagedKVManager_t(
-                    params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
+                    pt_ptr, params.shape_pagetable, pt_stride,
                     params.ptr_K, params.shape_K, params.stride_K,
-                    ptr_V, params.headdim_v, params.stride_V,
+                    ptr_V, params.headdim_v, stride_v,
                     params.page_size_divmod, params.page_size_divmod,
                     bidb_kv, bidh_kv, paged_kv_thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
                     0 /*bidb_kv_idx, not used since we don't use TMA for Sm8x*/,
-                    seqlen_info.offset_q, m_block
+                    pt_row, 0
                 );
-            } else {// not used, only for passing build check
+            } else {
                 return PagedKVManager_t(
                     params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
                     params.ptr_K, params.shape_K, params.stride_K,
-                    ptr_V, params.headdim_v, params.stride_K,
+                    ptr_V, params.headdim_v, stride_v,
                     params.page_size_divmod, params.page_size_divmod,
                     bidb_kv, bidh_kv, paged_kv_thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
                     0 /*bidb_kv_idx, not used since we don't use TMA for Sm8x*/,
                     seqlen_info.offset_q, m_block
                 );
             }
+        };
+#if !defined(FLASHATTENTION_DISABLE_FP8)
+        PagedKVManager_t paged_kv_manager = [&]() -> auto {
+            if constexpr (PagedKV) { return make_paged_kv_manager(params.stride_V); }
+            else { return make_paged_kv_manager(params.stride_K); } // not used, only for passing build check
         }();
+#else
+        PagedKVManager_t paged_kv_manager = make_paged_kv_manager(params.stride_V);
+#endif
 #else
         PagedKVManager_t paged_kv_manager(
             params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
@@ -1024,7 +1270,7 @@ struct CollectiveMainloopFwdSm80 {
             params.page_size_divmod /*blockN_per_page_size_divmod, not used since we don't use TMA*/,
             bidb_kv, bidh_kv, paged_kv_thread_idx, Is_QSA ? std::min(seqlen_info.seqlen_k, int(get<1>(params.shape_pagetable))) : seqlen_info.seqlen_k, seqlen_info.leftpad_k,
             0 /*bidb_kv_idx, not used since we don't use TMA for Sm8x*/,
-            seqlen_info.offset_q, m_block
+            GroupPrefix ? bidb_kv : seqlen_info.offset_q, GroupPrefix ? 0 : m_block
         );
 #endif
 
@@ -1187,7 +1433,8 @@ struct CollectiveMainloopFwdSm80 {
                     cute::for_each(cute::make_int_sequence<15>{}, [&](auto i) {
                         constexpr int atom = 1 + decltype(i)::value;
                         auto q = tSrQ(_, _0{}, Int<atom>{});
-                        D256PairedQLayout::load_fragment<atom>(smem_q, warp_idx, q);
+                        if constexpr (QsaConfig::Bitmask && atom < 5) { clear(q); }
+                        else { D256PairedQLayout::load_fragment<atom>(smem_q, warp_idx, q); }
                     });
                 } else
 #endif
@@ -1229,13 +1476,26 @@ struct CollectiveMainloopFwdSm80 {
             }
         };
         if constexpr (UseDecoupled) {
-            // First PV skips fully invalid V groups, so WG0 alone stages V.
-            if (c_ready_group == 0) {
-                load_V(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
-                cute::cp_async_fence();
-                flash::cp_async_wait<0>();
-                __ppu_barrier_sync(14, 128, 15u);
-                publish_ready(0);
+#ifdef FLASHATTENTION_ENABLE_QSA
+            if constexpr (QsaConfig::SingleTile && Is_causal && !QsaConfig::Bitmask) {
+                if (c_ready_group == 0) {
+                    flash::cp_async_wait<0>();
+                    __ppu_barrier_sync(14, 128, 15u);
+                    load_V(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
+                    cute::cp_async_fence();
+                    publish_ready(0);
+                }
+            } else
+#endif
+            {
+                // First PV skips fully invalid V groups, so WG0 alone stages V.
+                if (c_ready_group == 0) {
+                    load_V(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
+                    cute::cp_async_fence();
+                    flash::cp_async_wait<0>();
+                    __ppu_barrier_sync(14, 128, 15u);
+                    publish_ready(0);
+                }
             }
         } else
 #endif
@@ -1306,7 +1566,7 @@ struct CollectiveMainloopFwdSm80 {
         bool defer_v_wait = false;
         if constexpr (QsaConfig::AdaptiveVWait) {
             int64_t const cache_tokens = int64_t(get<0>(params.shape_K)) * get<3>(params.shape_K);
-            defer_v_wait = cache_tokens >= int64_t(get<0>(params.shape_Q)) * 1024;
+            defer_v_wait = GroupPrefix || cache_tokens >= int64_t(get<0>(params.shape_Q)) * 1024;
         }
 #endif
 
@@ -1316,7 +1576,11 @@ struct CollectiveMainloopFwdSm80 {
             static constexpr bool UseScheduledPv = DecoupledD256Tuning && !Is_first_iter;
 #endif
             static constexpr bool TrimHighRows = Is_QSA_FP8 && QsaConfig::FixedGroup && QsaConfig::Group == 6;
-            static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows;
+#ifdef FLASHATTENTION_QSA_GROUP4_FAST
+            static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows || QsaConfig::Bitmask;
+#else
+            static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows || GroupPrefix || QsaConfig::Bitmask;
+#endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             static constexpr bool QsaTileIndexPipeline = Is_QSA && PagedKV
                 && QsaConfig::DirectIndex && !PagedKVAiu && kStages == 1
@@ -1326,7 +1590,9 @@ struct CollectiveMainloopFwdSm80 {
             auto load_K_next_prefetched = [&] {
                 if (n_block - kStages >= n_block_min) {
                     if constexpr (QsaTileIndexPipeline) {
-                        paged_kv_manager.template load_page_table<false>(n_block - kStages);
+                        if constexpr (!QsaConfig::DirectIndex) {
+                            paged_kv_manager.template load_page_table<false>(n_block - kStages);
+                        }
                         paged_kv_manager.template load_K<false, true>(
                             n_block - kStages, sK(_, _, _0{}), qsa_k_next_tokens);
                     } else {
@@ -1365,7 +1631,17 @@ struct CollectiveMainloopFwdSm80 {
                 }
             } else
 #endif
-            sync();
+            {
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+                if constexpr (QsaTileIndexPipeline && Group4PairedQK) {
+                    if (n_block - kStages >= n_block_min) {
+                        paged_kv_manager.template prefetch_K_tokens<false>(
+                            n_block - kStages, qsa_k_next_tokens);
+                    }
+                }
+#endif
+                sync();
+            }
             auto load_V_next = [&] {
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
                 if constexpr (!UseDecoupled) {
@@ -1375,7 +1651,7 @@ struct CollectiveMainloopFwdSm80 {
                 }
                 cute::cp_async_fence();
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                if constexpr (QsaTileIndexPipeline) {
+                if constexpr (QsaTileIndexPipeline && !Group4PairedQK) {
                     if (n_block - kStages >= n_block_min) {
                         paged_kv_manager.template prefetch_K_tokens<false>(
                             n_block - kStages, qsa_k_next_tokens);
@@ -1398,9 +1674,19 @@ struct CollectiveMainloopFwdSm80 {
 #ifdef USE_PPU
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             if constexpr (DecoupledD256Tuning) {
-                flash::gemm_sm80_d256_qk_prefetch4(
-                    tSrS, tSrQ_cur, tSrK, tSsK(_, _, _, smem_pipe_read),
-                    tiled_mma_qk, smem_tiled_copy_K, smem_thr_copy_K, q0_prefetched);
+                if constexpr (QsaConfig::Bitmask) {
+                    flash::gemm_sm80_d256_qk_masked(
+                        tSrS, tSrQ_cur, tSrK, tSsK(_, _, _, smem_pipe_read),
+                        tiled_mma_qk, smem_tiled_copy_K, smem_thr_copy_K, q0_prefetched,
+                        [&](auto k, auto& q) {
+                            D256PairedQLayout::load_fragment<decltype(k)::value>(
+                                cute::raw_pointer_cast(sQ.data()), warp_idx, q);
+                        });
+                } else {
+                    flash::gemm_sm80_d256_qk_prefetch4(
+                        tSrS, tSrQ_cur, tSrK, tSsK(_, _, _, smem_pipe_read),
+                        tiled_mma_qk, smem_tiled_copy_K, smem_thr_copy_K, q0_prefetched);
+                }
             } else
 #endif
             if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad)) {
@@ -1410,14 +1696,31 @@ struct CollectiveMainloopFwdSm80 {
                 );
             } else {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                flash::gemm_sm80<Q_in_regs, false, false,
-                    Is_QSA && !QsaReplicateQK ? QsaConfig::PrefetchB : 1>(
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
+                if constexpr (Group4PairedQK && !Q_in_regs) {
+                    flash::gemm_sm80_group4_paired_qk<Element>(
+                        tSrS, tSrQ_cur, tSrK, sQ, sK, tiled_mma_qk, thread_idx, qk_prefetch
+                    );
+                } else
+#endif
+                if constexpr (GroupPrefix && !Q_in_regs) {
+                    flash::gemm_sm80_pfa2(
+                        tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                    );
+                } else {
+                    flash::gemm_sm80<Q_in_regs, false, false,
+                        Is_QSA && !QsaReplicateQK ? QsaConfig::PrefetchB : 1>(
+                        tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                    );
+                }
 #else
                 flash::gemm_sm80<Q_in_regs>(
-#endif
                     tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
                     tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
                 );
+#endif
             }
 #else
             flash::gemm_sm80<Q_in_regs>(
@@ -1438,6 +1741,7 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (Share_KV_Smem) { if constexpr (!TrimHighRows) { sync(); } }
                 else { load_K_next(); }
                 mask_fn(tSrS, n_block);
+                if constexpr (GroupPrefix) { mask_group_prefix(tSrS, prefix_lengths, qk_thread_idx, n_block); }
                 if constexpr (TrimHighRows) {
                     // Padded high rows have no observable output. Make their
                     // probability mass identically zero, keeping the six live rows unchanged.
@@ -1493,6 +1797,11 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (kStages == 1) { sync(); load_K_next(); }
 #endif
                 mask_fn(tSrS, n_block);
+#ifdef FLASHATTENTION_QSA_GROUP4_FAST
+                if constexpr (GroupPrefix && decltype(check_inf_type)::value) { mask_group_prefix(tSrS, prefix_lengths, qk_thread_idx, n_block); }
+#else
+                if constexpr (GroupPrefix) { mask_group_prefix(tSrS, prefix_lengths, qk_thread_idx, n_block); }
+#endif
             }
 #ifdef USE_PPU
             auto scores_scale = [&]() {
@@ -1610,6 +1919,15 @@ struct CollectiveMainloopFwdSm80 {
 #endif
                 }
             }
+#if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
+            if constexpr (UseDecoupled && QsaConfig::SingleTile && Is_causal && !QsaConfig::Bitmask && Is_first_iter) {
+                if (c_ready_group == 0) {
+                    if (n_block > n_block_min) { flash::cp_async_wait<1>(); }
+                    else { flash::cp_async_wait<0>(); }
+                }
+                __syncthreads();
+            }
+#endif
             Tensor tOrV = thr_mma.partition_fragment_B(sVt(_, _, _0{}));
 #ifdef USE_PPU
             // Move the waiting of load_V_next to the point before PV gemm for better performance.
@@ -1627,7 +1945,7 @@ struct CollectiveMainloopFwdSm80 {
                     : (PagedKVAiu && kHeadDim == 192 && kHeadDimV == 192 ? 2 : 0);
                 int const valid_k = Is_first_iter ? seqlen_k - n_block * kBlockN : kBlockN;
                 flash::gemm_rs_sm80_decoupled<kBlockN, VSourceN, kBlockKGmem, kHeadDimV,
-                        VWindow, UseScheduledPv, Check_inf, Is_first_iter>(
+                        VWindow, UseScheduledPv, Check_inf, Is_first_iter, QsaConfig::Bitmask>(
                     tSrS, softmax, tOrP, tOrV, tOsVt(_, _, _, smem_pipe_read),
                     tOrO, tiled_mma, smem_tiled_copy_V, smem_thr_copy_V, valid_k);
             } else
@@ -1743,7 +2061,14 @@ struct CollectiveMainloopFwdSm80 {
                     tOrO, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
                     kStages > 1 ? smem_pipe_read : 0, tiled_mma);
             } else {
-                flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
+                if constexpr (Group4PairedV) {
+                    flash::gemm_rs_sm80_group4_paired_v<Element>(tOrO, tOrP, tOrV, sV, tiled_mma);
+                } else
+#endif
+                {
+                    flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                }
             }
 #else
             flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
@@ -1770,6 +2095,40 @@ struct CollectiveMainloopFwdSm80 {
             smem_pipe_read = smem_pipe_read < kStages - 1 ? smem_pipe_read + 1 : 0;
         };
 
+        auto apply_bitmask = [&](auto& scores, int const block) {
+            if constexpr (QsaConfig::Bitmask) {
+                Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_MNK{}));
+                Tensor tScS = thr_mma_qk.partition_C(cS);
+                Tensor coords = make_tensor(tScS.data(), flash::convert_layout_acc_rowcol<false>(tScS.layout()));
+                Tensor rowcol = make_tensor(scores.data(), flash::convert_layout_acc_rowcol<false>(scores.layout()));
+                auto const* masks = reinterpret_cast<uint16_t const*>(params.ptr_k_descale);
+                if (params.qhead_per_khead_divmod.divisor == 16) {
+                    int const offset = __ppu_read_firstlane(bitmask_offsets(0));
+                    if (offset < 0) { return; }
+                    uint32_t const bits = __ppu_read_firstlane(uint32_t(__ldg(masks + offset + block)));
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        #pragma unroll
+                        for (int nj = 0; nj < size<1>(rowcol); ++nj) {
+                            int const col = get<1>(coords(_0{}, nj));
+                            if (!((bits >> (col >> 2)) & 1u)) { rowcol(mi, nj) = -INFINITY; }
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        if (bitmask_offsets(mi) >= 0) {
+                            uint32_t const bits = __ldg(masks + bitmask_offsets(mi) + block);
+                            #pragma unroll
+                            for (int nj = 0; nj < size<1>(rowcol); ++nj) {
+                                int const col = get<1>(coords(_0{}, nj));
+                                if (!((bits >> (col >> 2)) & 1u)) { rowcol(mi, nj) = -INFINITY; }
+                            }
+                        }
+                    }
+                }
+            }
+        };
         auto first_iter_mask_fn = [&](auto& tSrS, int n_block) {
             if constexpr (Is_QSA && (Is_causal || QsaConfig::DirectIndex)) {
                 flash::Mask<kBlockM, kBlockN, PackGQA, TiledMmaQK, false, Is_QSA> topk_mask(
@@ -1778,11 +2137,15 @@ struct CollectiveMainloopFwdSm80 {
                 topk_mask.template apply<true, false, false>(tSrS, m_block, n_block);
             }
             mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
+            if constexpr (QsaConfig::Bitmask) { apply_bitmask(tSrS, n_block); }
         };
         fwd_step(n_block, first_iter_mask_fn, cute::true_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
         --n_block;
         if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
-            auto mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
+            auto mask_fn = [&](auto& tSrS, int n_block) {
+                mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
+                if constexpr (QsaConfig::Bitmask) { apply_bitmask(tSrS, n_block); }
+            };
             int const n_block_min_causal_local_mask = BlockMN_t::get_n_block_min_causal_local_mask(
                 seqlen_info, m_block, n_block_min, params.window_size_right,
                 params.attention_chunk_divmod, params.qhead_per_khead_divmod);
@@ -1794,7 +2157,17 @@ struct CollectiveMainloopFwdSm80 {
         int const n_block_min_before_local_mask = BlockMN_t::get_n_block_min_before_local_mask(
             seqlen_info, m_block, n_block_min, params.window_size_left,
             params.attention_chunk_divmod, params.qhead_per_khead_divmod);
-        auto no_mask_fn = [](auto& tSrS, int n_block) { };
+        auto no_mask_fn = [&](auto& tSrS, int n_block) {
+            if constexpr (QsaConfig::Bitmask) { apply_bitmask(tSrS, n_block); }
+        };
+#ifdef FLASHATTENTION_QSA_GROUP4_FAST
+        if constexpr (GroupPrefix) {
+            #pragma unroll 1
+            for (; n_block >= n_block_min_group_mask; --n_block) {
+                fwd_step(n_block, no_mask_fn, cute::false_type{} /*is_first_iter*/, cute::true_type{} /*check_inf*/);
+            }
+        }
+#endif
         #pragma unroll 1
         for (; n_block >= n_block_min_before_local_mask; --n_block) {
             fwd_step(n_block, no_mask_fn, cute::false_type{} /*is_first_iter*/, cute::false_type{} /*check_inf*/);
@@ -1863,6 +2236,17 @@ struct CollectiveMainloopFwdSm80 {
             __ppu_sched_bound();
         }
     }
+
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+    template<int N, class Get, class Op>
+    CUTLASS_DEVICE static float hd128_reduce(Get get_value, Op op) {
+        if constexpr (N == 1) { return get_value(0); }
+        else {
+            return op(hd128_reduce<N / 2>(get_value, op),
+                      hd128_reduce<N / 2>([&](int i) { return get_value(i + N / 2); }, op));
+        }
+    }
+#endif
 
     template <typename SharedStorage, typename FrgTensorO, typename Softmax>
     CUTLASS_DEVICE bool
@@ -2033,6 +2417,94 @@ struct CollectiveMainloopFwdSm80 {
             Tensor probs = make_tensor(scores.data(), convert_layout_acc_Aregs<TiledMma>(scores.layout()));
             convert_type_out(probs, p_frag);
         };
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+        auto exact_skip_softmax = [&] {
+            // Speculatively reuse row_max on unmasked interior tiles without a pre-max reduction.
+            // Check per-thread row sum <= 256 (= 2^8): since all terms are >= 0, sum <= 256 guarantees
+            // every element satisfies z <= 8.0, so rescaling cannot trigger. On the rare fallback,
+            // compute the exact warp-reduced max_x and only update/rescale when max_x > 8.0f (or
+            // old_max == -INFINITY), matching Softmax::max_get_scale_skip for both BF16 and FP16.
+            Tensor x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+            constexpr int Rows = decltype(size<0>(x))::value, Cols = decltype(size<1>(x))::value;
+            constexpr int Parts = decltype(size<2>(p_frag))::value;
+            constexpr int Width = Cols / Parts;
+            static_assert(Cols % Parts == 0 && Width % 2 == 0);
+            float const scale = softmax.softmax_scale_log2;
+            float offsets[Rows], shifted[Rows], sums[Rows];
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                offsets[row] = softmax.row_max(row) == -INFINITY ? 0.f : softmax.row_max(row) * scale;
+                #pragma unroll
+                for (int col = 0; col < Cols; ++col) { x(row, col) = __fmaf_rn(x(row, col), scale, -offsets[row]); }
+            }
+            auto p_frag_rc = make_tensor(p_frag.data(),
+                make_layout(make_layout(get<0, 1>(p_frag.layout()), get<1>(p_frag.layout())),
+                            make_layout(get<0, 0>(p_frag.layout()), get<0, 2>(p_frag.layout())),
+                            get<2>(p_frag.layout())));
+            auto probabilities = [&](auto rare) {
+                cutlass::NumericArrayConverter<Element, float, 2> cvt2;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) { sums[row] = 0.f; }
+                #pragma unroll
+                for (int k = 0; k < Parts; ++k) {
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        float p_row[Width];
+                        #pragma unroll
+                        for (int col = 0; col < Width; ++col) {
+                            float const z = x(row, k * Width + col);
+                            if constexpr (decltype(rare)::value) { p_row[col] = exp2f(z - shifted[row]); }
+                            else { p_row[col] = exp2f(z); }
+                        }
+                        #pragma unroll
+                        for (int pair = 0; pair < Width / 2; ++pair) {
+                            cutlass::Array<float, 2> src2;
+                            src2[0] = p_row[2 * pair];
+                            src2[1] = p_row[2 * pair + 1];
+                            *reinterpret_cast<cutlass::Array<Element, 2>*>(&p_frag_rc(row, 2 * pair, k)) = cvt2(src2);
+                        }
+                        sums[row] += hd128_reduce<Width>([&](int i) { return p_row[i]; }, SumOp<float>{});
+                    }
+                }
+                bool maybe = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    maybe |= !(sums[row] <= 256.f) || (softmax.row_max(row) == -INFINITY);
+                }
+                return maybe;
+            };
+            if (__builtin_expect(__ballot_sync(0xffffffff, probabilities(false_type{})) != 0, 0)) {
+                __ppu_sched_bound();
+                typename Softmax::TensorT scales;
+                MaxOp<float> max_op;
+                bool need = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    float local = hd128_reduce<Cols>([&](int col) { return x(row, col); }, MaxOp<float>{});
+                    float max_x = Allreduce<4>::run(local, max_op);
+                    shifted[row] = max_x;
+                    need |= (softmax.row_max(row) == -INFINITY) || (max_x > 8.0f);
+                }
+                if (need) {
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        float const old_max = softmax.row_max(row);
+                        float const max_x = shifted[row];
+                        float const new_max = old_max == -INFINITY ? (max_x / scale) : fmaxf(old_max, (max_x + offsets[row]) / scale);
+                        float const cur_safe = new_max == -INFINITY ? 0.f : new_max;
+                        scales(row) = old_max == -INFINITY ? 0.f : (new_max > old_max ? exp2f((old_max - cur_safe) * scale) : 1.f);
+                        shifted[row] = new_max > old_max ? (cur_safe * scale - offsets[row]) : 0.f;
+                        softmax.row_max(row) = new_max;
+                        softmax.row_sum(row) = __fmul_rn(softmax.row_sum(row), scales(row));
+                    }
+                    softmax.rescale_o(output, scales);
+                    probabilities(true_type{});
+                }
+            }
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) { softmax.row_sum(row) += sums[row]; }
+        };
+#endif
         // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
         auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
         auto begin = [&](int phase) {
@@ -2113,10 +2585,14 @@ struct CollectiveMainloopFwdSm80 {
                     continue;
                 }
             }
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+            exact_skip_softmax();
+#else
             auto scales = softmax.template max_get_scale_skip<false, true>(scores);
             softmax.template online_softmax<false, true>(scores);
             if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
             convert_p();
+#endif
         }
         begin(n_tiles);
         flash::cp_async_wait<1>();
