@@ -581,6 +581,17 @@ struct CollectiveEpilogueBwdGQA {
         using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
         int const lane_idx = thread_idx % cutlass::NumThreadsPerWarp;
         int const lock_index = n_block * num_batch * num_head_kv;
+        auto add_dkv = [&](float* dst, float value) {
+            if constexpr (LocalDkvOrder && !Varlen) {
+                // The first head owns the tile until it signals the next head.
+                // Match the original FP32 addition to positive zero.
+                if (bidh_idx_in_group == 0) {
+                    *dst = __fadd_rn(0.f, value);
+                    return;
+                }
+            }
+            atomicAdd(dst, value);
+        };
         auto wait_dkv = [&] {
             if constexpr (LocalDkvOrder) {
                 if (bidh_idx_in_group > 0) {
@@ -646,7 +657,7 @@ struct CollectiveEpilogueBwdGQA {
                 int const dst = !Use_CVT_SWZL_LD ? i
                               : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                               : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
+                add_dkv(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
@@ -688,7 +699,7 @@ struct CollectiveEpilogueBwdGQA {
                 int const dst = !Use_CVT_SWZL_LD ? i
                               : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                               : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
+                add_dkv(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }

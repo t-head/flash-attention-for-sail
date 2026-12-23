@@ -13,6 +13,7 @@
 
 #include "seqlen.h"
 #include "utils.h"
+#include "flash.h"
 
 namespace flash {
 
@@ -263,7 +264,38 @@ public:
         }
 
     }
+};
 
+// Packed segments can leave K tiles untouched. Initialize the complete
+// public FP32 buffers (including padding) and both counter arrays with the
+// Q preprocess grid. Flatten before any per-segment Q tail can return.
+template <class Prepare>
+struct FlashAttnBwdPreprocessPackedKv : Prepare {
+    struct Params {
+        typename Prepare::Params prepare;
+        float4 *dk, *dv;
+        int64_t vectors;
+        int* counters;
+        int64_t flags;
+    };
+
+    CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
+        int64_t const block = (int64_t(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
+        int64_t const first = block * blockDim.x + threadIdx.x;
+        int64_t const stride = int64_t(gridDim.z) * gridDim.y * gridDim.x * blockDim.x;
+        for (int64_t i = first; i < p.vectors; i += stride) {
+            p.dk[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            p.dv[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        for (int64_t i = first; i < p.flags; i += stride) { p.counters[i] = 0; }
+        if (gridDim.z == 1 && p.prepare.num_batch > 1) {
+            int m = blockIdx.x;
+            int const b = D256PackedTiles::locate<64>(p.prepare.cu_seqlens, p.prepare.num_batch, m);
+            Prepare{}.prepare(p.prepare, m, blockIdx.y, b);
+        } else {
+            Prepare{}(p.prepare, smem);
+        }
+    }
 };
 
 template <class Prepare, bool HeadFirst>

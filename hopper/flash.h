@@ -202,6 +202,24 @@ struct Flash_fwd_params : public Qkv_params {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// Match SeqlenInfo::offset_padded. Consecutive starts are separated
+// by at least ceil(segment_length / Block) tiles, even for empty segments.
+// Use the existing prefix sums on the device, with no work queue or host read.
+struct D256PackedTiles {
+    template<int Block>
+    CUTLASS_DEVICE static int locate(int const* cu, int batches, int& tile) {
+        int lo = 0, base = 0;
+        while (lo + 1 < batches) {
+            int const mid = lo + (batches - lo) / 2;
+            int const start = cu[mid] / Block + mid;
+            if (start <= tile) { lo = mid; base = start; }
+            else { batches = mid; }
+        }
+        tile -= base;
+        return lo;
+    }
+};
+
 struct D256LocalDqWorkspace {
     float* partials = nullptr;
     int stripe_shift = 0;
@@ -210,6 +228,7 @@ struct D256LocalDqWorkspace {
     // Single-K-tile stripes pack a head's boundary fragments into one group.
     int slots_per_boundary = 0;
 
+    static constexpr int CursorBatchRows = 64;
     static constexpr int RawContributions = -1;
 
     // Number of live (K tile, Q tile) pairs before K tile n. The full
@@ -284,6 +303,8 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
     bool deterministic;
     bool d256_fused_local_kv;
+    bool d256_reverse_q;
+    bool d256_interleave_keys;
     index_t dq_accum_split_stride;
     D256LocalDqWorkspace local_dq;
 };

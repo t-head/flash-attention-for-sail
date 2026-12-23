@@ -2236,19 +2236,30 @@ void run_mha_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 // A 64x256 FP32 fragment is 64 KiB. Share one budget across all
 // batch/head pairs, regardless of the replay layout.
 static D256LocalDqWorkspace plan_local_dq(int m, int n, int left, int right,
-                                         int64_t planes, int group, int64_t workers) {
+                                         int64_t planes, int group, int64_t workers, bool& prefer_scan) {
     if (planes <= 0 || left < 0 || right < 0 || workers <= 0 || n < 2) { return {}; }
     int const before = (int64_t(right) + 63) / 64;
     int const after = (int64_t(left) + 63) / 64;
     int const crossing = before + after;
-    // A long run of K tiles can use wider stripes without starving the
-    // grid. Reserve 1 MiB of the 32/56 MiB allowance for allocator rounding.
-    int64_t const budget = int64_t(n > workers && n >= 4LL * crossing ? 31 : 55) << 20;
-    int64_t const slots = budget / (64 * 256 * sizeof(float)) / planes;
+    // One global cap including all heads. Phase out half the allowance
+    // as a single head gets enough independent K work to fill more waves.
+    int64_t const cap = (55LL << 20) / (64 * 256 * sizeof(float));
+    int64_t const slots = std::max(cap / 2, cap * std::min<int64_t>(workers, n) / n) / planes;
     if (!slots) { return {}; }
     // When independent work already hides the window overlap, ordered
     // accumulation avoids the extra writes and reads of partials.
     if (crossing == 0 || planes * std::max(4, crossing) > 2 * workers) { return {}; }
+
+    // Compare FP32 traffic in tiles per Q head. A stripe start exposes
+    // two Q tiles per K block. Discount the overlapping read while they
+    // fill the SMs, charging at most one store and one reload per partial.
+    int64_t const pass = m + 2LL * m / group;
+    auto costly = [&](int64_t partials, int starts) {
+        int64_t const ready = std::min(workers, planes * starts * 2);
+        int64_t const traffic = partials * std::min(workers, 2 * ready);
+        prefer_scan = planes * (n - 1) >= workers && traffic > pass * ready;
+        return prefer_scan;
+    };
 
     // A left-only band can replay its overlap directly. Also cover a
     // partial final wave of GQA when the grid fits in one wave.
@@ -2256,13 +2267,25 @@ static D256LocalDqWorkspace plan_local_dq(int m, int n, int left, int right,
     bool const thin_grid = group > 2 && n <= crossing + crossing / 2 && planes * n <= workers;
     if (right == 0 && m >= crossing && (short_band || thin_grid)) {
         int const count = D256LocalDqWorkspace::short_slots_before(n, m, crossing);
+        if (costly(count, n)) { return {}; }
         if (count <= slots) { return {nullptr, 0, 0, crossing, count}; }
     }
     // Raw mode also uses unordered FP32 KV adds. Only a pair can share
     // the zeroed sum without introducing a third, order-dependent term.
-    if (group <= 2 && crossing <= 9 && planes * n <= workers * (group == 1 ? 3 : 1)) {
+    if (group <= 2 && planes * n <= workers * (group == 1 ? 3 : 1)) {
         int const count = D256LocalDqWorkspace::raw_tail_slots_before(n, m, after, before);
-        if (count <= slots) {
+        // Compare replay traffic with a pass over the FP32 gradients.
+        // Right-heavy bands use forward Q order. Credit their exposed
+        // prefix at each K boundary, capped at one Q pass. This
+        // never raises the shared allocation limit.
+        int64_t const exposed = std::min<int64_t>(m, int64_t(n - 1) * std::max(0, before - after));
+        int64_t const traffic = planes * (pass + exposed);
+        // In a multi-wave grid the last partial wave still costs a round.
+        int64_t const quantum = planes * n > workers ? workers : 1;
+        if (count <= slots && planes * count <= (traffic + quantum - 1) / quantum * quantum) {
+            // After two waves the exposed prefix no longer hides the
+            // tail conversion. Compare it with the same ordered sweep.
+            if (planes * n >= 2 * workers && costly(count, n)) { return {}; }
             return {nullptr, D256LocalDqWorkspace::RawContributions, before, after, count};
         }
     }
@@ -2274,10 +2297,10 @@ static D256LocalDqWorkspace plan_local_dq(int m, int n, int left, int right,
         int const width = 1 << shift;
         int const boundaries = (n - 1) / width;
         if (2 * width < crossing || int64_t(boundaries) * count > slots) { continue; }
-        // In long narrow bands, a nearly full wave of stripes already
-        // hides the short dependency chain. Double their width when possible.
-        if (crossing <= 8 && n >= 3 * workers && boundaries > 1
-            && planes * n * 5 >= width * workers * 4) { continue; }
+        // Avoid another replay boundary when even the wider stripes
+        // supply a full wave of independent work.
+        if (boundaries > 1 && planes * (1 + boundaries / 2) >= workers) { continue; }
+        if (costly(int64_t(boundaries) * count, boundaries + 1)) { return {}; }
         return {nullptr, shift, before, crossing, count};
     }
     return {};
@@ -2384,15 +2407,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_scale = softmax_scale_.value();
     }
 
-    // This needs to go before kBlockM & kBlockN since we rely on the correct window_size and is_causal to set kBlockM
-    if (window_size_left >= seqlen_k - 1) { window_size_left = -1; }
-    if (window_size_right >= seqlen_q - 1) { window_size_right = -1; }
+    int const arch = dprops->major * 10 + dprops->minor;
+    // A bucket's maximum can change without changing a single segment.
+    // Canonicalize against a stable upper bound before choosing local,
+    // causal or dense backward, so the Q reduction order is invariant.
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_BACKWARD) \
+    && !defined(FLASHATTENTION_DISABLE_LOCAL)
+    bool const ordered_d256 = arch == 89 && deterministic && softcap == 0.0
+        && head_size == 256 && head_size_v == 256 && seqlen_k > 0;
+#else
+    constexpr bool ordered_d256 = false;
+#endif
+    bool const packed_window = ordered_d256 && is_varlen && !seqused_q_ && !seqused_k_;
+    if (window_size_left >= (packed_window && is_varlen_k ? total_k : seqlen_k) - 1) { window_size_left = -1; }
+    if (window_size_right >= (packed_window && is_varlen_q ? total_q : seqlen_q) - 1) { window_size_right = -1; }
     if (is_causal) { window_size_right = 0; }
     // There's a case where is_causal=false, window_size=(-1, 0). Then set_params_bprop will set params.is_causal=true.
     // If we don't have is_causal here matching params.is_causal, we might get the wrong kBlockM (and cause IMA).
     is_causal = window_size_left < 0 && window_size_right == 0;
 
-    int const arch = dprops->major * 10 + dprops->minor;
     int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
     int const head_size_v_rounded = head_size_rounded;
 #ifdef USE_PPU
@@ -2531,32 +2565,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         dv = torch::empty_like(v);
     }
 
-#if defined(USE_PPU) && USE_AIU \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
-    && !defined(FLASHATTENTION_DISABLE_BACKWARD)
-    bool const ordered_window = kBlockM == 64 && kBlockN == 128
-        && arch == 89 && q_type == torch::kBFloat16 && !is_varlen && deterministic && softcap == 0.0
-        && head_size == 256 && head_size_v == 256 && seqlen_q == seqlen_k && seqlen_k > 0
+    bool const ordered_hd256 = ordered_d256 && kBlockM == 64 && kBlockN == 128
         && !is_causal && (window_size_left >= 0 || window_size_right >= 0);
-#else
-    constexpr bool ordered_window = false;
-#endif
+    bool const ordered_window = ordered_hd256 && !is_varlen && seqlen_q == seqlen_k;
     auto opts = q.options();
-    // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
-    // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
-    // When seqlen is not divisible by kBlockM/kBlockN, the last tile reads past
-    // the end of the tensor, causing IMA. Padding ensures OOB reads land in
-    // valid (allocated) memory.
-    // Only enable on sm89 with hdim128/256 and when the CVT tiles are actually used (see
-    // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
-    // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
+    auto aligned_rows = [batch_size](at::Tensor const& x) {
+        return reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && x.stride(-2) % 8 == 0
+            && x.stride(-3) % 8 == 0 && (batch_size == 1 || x.stride(0) % 8 == 0);
+    };
+    // The HD256 mainloop uses sequence-bounded AIU loads (no HD128 CVT
+    // swizzle). Preprocess predicates the O/dO tail. Keep the existing
+    // padding and realignment path for views and other dispatches.
+    auto dense = [&](at::Tensor const& x) { return x.is_contiguous() && aligned_rows(x); };
+    bool const enable_bwd_seqlen_padding = arch == 89 && use_cvt_tiles && head_size_rounded == 256
+        && !(deterministic && !has_softcap && !is_causal && (window_size_left >= 0 || window_size_right >= 0)
+             && dense(q) && dense(k) && dense(v) && dense(out) && dense(dout));
     if (enable_bwd_seqlen_padding && total_q > 0) {
-        auto aligned_rows = [batch_size](at::Tensor const& x) {
-            return reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && x.stride(-2) % 8 == 0
-                && x.stride(-3) % 8 == 0 && (batch_size == 1 || x.stride(0) % 8 == 0);
-        };
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
             at::Tensor q_padded = torch::zeros({total_q_padded, num_heads, head_size}, opts);
@@ -2583,7 +2608,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                 out_padded.narrow(1, 0, seqlen_q).copy_(out);
                 out = out_padded;
             }
-        } else if (head_size == 256 && q_type == torch::kBFloat16 && deterministic
+        } else if (head_size == 256 && deterministic
                    && !is_causal && (window_size_left >= 0 || window_size_right >= 0)
                    && !aligned_rows(dout)) {
             // Full tiles read dO in 16-byte vectors. A contiguous view can
@@ -2633,18 +2658,95 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     int const n_blocks = (seqlen_k + kBlockN - 1) / kBlockN;
     int64_t const q_heads = int64_t(batch_size) * num_heads;
     D256LocalDqWorkspace local_dq;
-    bool fuse_kv = false;
-    if (ordered_window) {
-        int const group = num_heads / num_heads_k;
-        // Fusing the final conversion trades two launches for a chain of FP32
-        // publications. Cumulative waits grow quadratically with the group.
-        int64_t const band = (window_size_left < 0 ? int64_t(seqlen_k) : window_size_left)
-                           + (window_size_right < 0 ? int64_t(seqlen_q) : window_size_right);
-        int64_t const work = std::min<int64_t>(m_blocks, 2 + (band + kBlockM - 1) / kBlockM);
-        fuse_kv = group > 1 && int64_t(group - 1) * (group - 1) <= std::max<int64_t>(work, 4);
-        if (fuse_kv || group == 1 || band > kBlockN) {
+    bool fuse_kv = false, prefer_scan = false;
+    // Keep arithmetic order invariant across stream reservations. Use the
+    // device partition for reduction plans and params.num_sm for CTA order.
+    int64_t workers = dprops->multiProcessorCount;
+#ifdef USE_PPU
+    if (ordered_hd256 && std::string(dprops->name).find("810E") != std::string::npos) { workers = 20; }
+#endif
+    int const group = num_heads / num_heads_k;
+    // A K tile's Q interval is rounded outwards at BOTH ends, as in
+    // get_m_block_min_max. Work here counts serial iterations per CTA.
+    int64_t const left = window_size_left, right = window_size_right;
+    auto rows = [&](int64_t side) { return side < 0 ? int64_t(m_blocks) : (side + kBlockM - 1) / kBlockM; };
+    int64_t const work = std::min<int64_t>(m_blocks, kBlockN / kBlockM + rows(left) + rows(right));
+    if (ordered_window && q_type == torch::kBFloat16) {
+        int64_t const waits = int64_t(group - 1) * (group - 1);
+        fuse_kv = group > 1 && waits <= std::max<int64_t>(work, 4);
+        if (fuse_kv || group == 1 || left < 0 || right < 0 || left + right > kBlockN) {
             local_dq = plan_local_dq(m_blocks, n_blocks, window_size_left, window_size_right, q_heads,
-                                     group, int64_t(dprops->multiProcessorCount) - sm_margin);
+                                     group, workers, prefer_scan);
+        }
+    }
+    // A 64x128 HD256 CTA occupies one SM. Reverse Q within a CTA
+    // to work on its independent edge before waiting for the preceding K.
+    // A rectangular MHA with K >= Q has a key on every query's
+    // bottom-right diagonal. Its cursors must fit the existing Q flags.
+    bool const fixed_cursor = ordered_window || (!is_varlen && num_heads == num_heads_k
+        && seqlen_k >= seqlen_q && n_blocks <= m_blocks);
+    // In a head-first wave, follower i can wait for i earlier KV
+    // updates. Spread K even for a narrow window if the total waiting
+    // work of one group can occupy an entire wave of single-CTA SMs.
+    bool const packed_contention = is_varlen && int64_t(group) * (group - 1) / 2 >= workers;
+    bool reverse_q = false;
+    bool interleave_keys = false;
+    if (ordered_hd256 && !seqused_q_ && !seqused_k_ && workers > 0 && total_q > 0 && total_k > 0
+        && (fixed_cursor || is_varlen) && left >= 0 && right >= 0 && (left + right > kBlockN || packed_contention)
+        && (n_blocks <= 65535 || (is_varlen && int64_t(total_k) <= 65535LL * kBlockN))) {
+        if (is_varlen) {
+            // Choose the traversal from the mask. Prefix compaction and CTA
+            // order are independent of it and may vary with the bucket.
+            reverse_q = true;
+            interleave_keys = packed_contention;
+        } else {
+            int64_t const publishers = int64_t(batch_size) * num_heads_k;
+            int64_t const kv_tiles = publishers * n_blocks;
+            int64_t const pending = group == 1 ? 0 : std::max<int64_t>(q_heads, 2LL * (group - 1));
+            // Reuse the Q flag tail where possible. Otherwise charge only
+            // the additional KV flags, offset by any freed FP32 partials.
+            int64_t const spare = q_heads * (m_blocks - n_blocks);
+            int64_t const freed = q_heads * local_dq.slots_per_boundary * kBlockM * head_size;
+            bool const needs_flags = spare < 2 * kv_tiles && freed < kv_tiles;
+            bool const replay = local_dq.stripe_shift == D256LocalDqWorkspace::RawContributions
+                || (group > 1 && local_dq.slots_per_boundary && local_dq.stripe_shift == 0);
+            // Each independent edge can start before the preceding K
+            // tile publishes. A wide window alone cannot hide this wait.
+            int64_t const edges = std::max<int64_t>(1, (m_blocks - rows(left) + 1) / 2);
+            int64_t const free_ctas = q_heads * edges;
+            // A batched forward cursor needs a wave sharing the Q prefix.
+            // Count K tiles whose clipped Q interval covers that entire
+            // prefix, including the bottom-right offset of rectangular MHA.
+            int const batch_rows = D256LocalDqWorkspace::CursorBatchRows;
+            int64_t const diagonal = int64_t(seqlen_k) - seqlen_q;
+            int64_t const first = std::max<int64_t>(0, ((batch_rows - 1) * kBlockM + diagonal - left) / kBlockN);
+            int64_t const end = std::min<int64_t>(n_blocks, (diagonal + right + kBlockM + kBlockN - 1) / kBlockN);
+            // Batch flag updates only if the independent frontier can keep
+            // the SMs occupied while consumers wait for the next update.
+            bool const batched_cursor = group == 1 && m_blocks >= batch_rows
+                && (end - first) * q_heads >= workers && free_ctas >= workers;
+            bool const ready = kv_tiles + pending <= workers;
+            bool const interleave = !ready && (!fuse_kv || (!needs_flags && (group - 2) * kv_tiles >= 2 * workers));
+            // Compare the dependent KV hand-offs with the independent
+            // groups covering the two unfused conversion launches.
+            int64_t const handoffs = int64_t(group - 1) * (group - 1);
+            // Only followers that fit alongside the first KV publishers
+            // and have an independent Q edge can occupy this wave.
+            int64_t const followers = std::clamp(std::min(free_ctas, workers) - kv_tiles, int64_t(0), pending);
+            bool const exposed = edges > 1 && handoffs * n_blocks + followers >= workers
+                && (free_ctas >= workers || publishers * work < workers * (group - 1));
+            // If separate KV counters would require another clear, credit
+            // independent stripe starts already paid for by the replay plan.
+            int64_t const stripes = local_dq.stripe_shift > 0
+                ? 1 + ((n_blocks - 1) >> local_dq.stripe_shift) : 1;
+            bool const pressure = group > 2 ? exposed : publishers * (spare < 2 * kv_tiles ? stripes : 1) * work < workers;
+            bool const covered = !ready || (!local_dq.slots_per_boundary && q_heads * work >= workers * (group - 1));
+            bool const keep_fused = fuse_kv && !interleave && (needs_flags || (!pressure && covered));
+            reverse_q = prefer_scan || (!replay && !batched_cursor && !keep_fused);
+            interleave_keys = reverse_q && interleave;
+        }
+        if (reverse_q) {
+            local_dq = {};
         }
     }
     bool const raw_local_dq = local_dq.stripe_shift == D256LocalDqWorkspace::RawContributions;
@@ -2653,10 +2755,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     } else {
         dq_accum = torch::empty({num_heads, total_q_padded_rounded * head_size_rounded}, opts.dtype(at::kFloat));
     }
-    bool const fused_local_kv = fuse_kv && !raw_local_dq;
-    if (fused_local_kv) {
-        // Each ordered group initializes and completes its own FP32 tiles.
+    if (ordered_window && num_heads_k != num_heads && !raw_local_dq) {
+        // A square window includes the diagonal, so the first head writes
+        // every KV tile. Raw replay still needs zeroed atomic destinations.
         dk_accum = torch::empty({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
+        dv_accum = torch::empty_like(dk_accum);
+    } else if (reverse_q && is_varlen && num_heads_k != num_heads) {
+        // The packed preprocess initializes both independent buffers.
+        dk_accum = torch::empty({num_heads_k, total_k_padded_rounded, head_size_rounded}, opts.dtype(at::kFloat));
         dv_accum = torch::empty_like(dk_accum);
     } else if (num_heads_k != num_heads) {  // MQA / GQA
         if (!is_varlen) {
@@ -2705,6 +2811,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // Will be zero'ed out in the backward preprocess kernel
     bool const use_cursor = !is_varlen_q && !is_varlen_k && arch == 89 && params.is_bf16 && params.deterministic
         && !params.is_local && head_size_rounded == 256 && kBlockM == 64 && kBlockN == 128;
+    params.d256_reverse_q = reverse_q;
+    params.d256_interleave_keys = interleave_keys;
+    bool const fused_local_kv = fuse_kv && !raw_local_dq && !params.d256_reverse_q;
     at::Tensor dq_semaphore;
     if (fused_local_kv) {
         // Preprocess clears both sets of flags in a single allocation.
@@ -2713,6 +2822,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         dq_semaphore = torch::empty({q_flags + kv_flags}, opts.dtype(torch::kInt32));
         params.dq_semaphore = dq_semaphore.data_ptr<int>();
         params.dk_semaphore = params.dq_semaphore + q_flags;
+    } else if (reverse_q && !is_varlen && num_heads_k != num_heads) {
+        // The ordered sweep needs one Q cursor per K tile. Reuse the
+        // preprocess clear for both KV arrays. Round up the tail only
+        // when the last K block covers a single Q block.
+        int64_t const cleared = q_heads * m_blocks;
+        int64_t const needed = (q_heads + 2LL * batch_size * num_heads_k) * n_blocks;
+        dq_semaphore = torch::empty({std::max(cleared, needed)}, opts.dtype(torch::kInt32));
+        if (needed > cleared) { dq_semaphore.narrow(0, cleared, needed - cleared).zero_(); }
+        params.dq_semaphore = dq_semaphore.data_ptr<int>();
     } else if (!raw_local_dq) {
         dq_semaphore = use_cursor
             ? torch::zeros({int64_t(std::max(m_blocks, n_blocks)) * batch_size * num_heads}, opts.dtype(torch::kInt32))
@@ -2733,10 +2851,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         // The GQA epilogue waits for a counter that strictly increases in q-head-in-group order,
         // so these must start at zero. They also have to outlive this block because the kernel is
         // launched further below.
-        dk_semaphore = torch::zeros({(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
-        dv_semaphore = torch::zeros({(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
-        params.dk_semaphore = dk_semaphore.data_ptr<int>();
-        params.dv_semaphore = dv_semaphore.data_ptr<int>();
+        int64_t const kv_flags = int64_t(batch_size) * num_heads_k * n_blocks;
+        if (reverse_q && !is_varlen) {
+            params.dk_semaphore = params.dq_semaphore + q_heads * n_blocks;
+            params.dv_semaphore = params.dk_semaphore + kv_flags;
+        } else if (arch == 89 && head_size == 256 && head_size_v == 256 && params.is_local
+                   && softcap == 0.0 && n_blocks > 0 && batch_size > 0) {
+            // The two internal counters share a lifetime, but retain separate addresses.
+            dk_semaphore = torch::empty({2, n_blocks, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
+            if (!(reverse_q && is_varlen)) { dk_semaphore.zero_(); }
+            params.dk_semaphore = dk_semaphore.data_ptr<int>();
+            params.dv_semaphore = params.dk_semaphore + dk_semaphore.stride(0);
+        } else {
+            dk_semaphore = torch::zeros({(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
+            dv_semaphore = torch::zeros({(seqlen_k + kBlockN - 1) / kBlockN, batch_size, num_heads_k}, opts.dtype(torch::kInt32));
+            params.dk_semaphore = dk_semaphore.data_ptr<int>();
+            params.dv_semaphore = dv_semaphore.data_ptr<int>();
+        }
     }
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL

@@ -28,7 +28,7 @@ using namespace cute;
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
-          bool Defer_CVT_HeaddimSwap = false, bool FoldLocalDq = false, bool RawLocalDq = false, bool FusedLocalKv = false>
+          bool Defer_CVT_HeaddimSwap = false, bool FoldLocalDq = false, bool RawLocalDq = false, bool FusedLocalKv = false, bool DirectAccum = false>
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -114,7 +114,10 @@ public:
     static_assert(!Defer_CVT_HeaddimSwap || (kGmemElemsPerLoad == 8 && kGmemThreadsPerRow == 32),
                   "Defer_CVT_HeaddimSwap assumes 8 elements per thread and 32 threads per row");
 
-    struct CUTE_ALIGNAS(128) SharedStorage {
+    struct CUTE_ALIGNAS(128) OutputStorage {
+        cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
+    };
+    struct CUTE_ALIGNAS(128) StagedStorage {
         cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -122,6 +125,7 @@ public:
 #endif
     };
 
+    using SharedStorage = std::conditional_t<DirectAccum, OutputStorage, StagedStorage>;
     static constexpr int SharedStorageSize = sizeof(SharedStorage);
 
     using ShapedQ = cute::Shape<int32_t, int32_t, int32_t, int32_t>;   // (seqlen_q, d, head, batch)
@@ -178,25 +182,20 @@ public:
     CUTLASS_DEVICE
     void
     operator()(Params const& params, char* smem_buf) {
-        convert(params, smem_buf, blockIdx.z);
+        convert(params, smem_buf, blockIdx.z, blockIdx.x, blockIdx.y);
     }
 
     CUTLASS_DEVICE
     void
-    convert(Params const& params, char* smem_buf, int bidb) {
+    convert(Params const& params, char* smem_buf, int bidb, int m_block, int bidh) {
 
         static constexpr int kBlockM = get<0>(TileShape_MK{});
         SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
 
-        Tensor sdQaccum = make_tensor(make_smem_ptr(shared_storage.smem_dqacc.data()), SmemLayoutdQaccum{});
-        Tensor sdQaccum_flat = make_tensor(make_smem_ptr(shared_storage.smem_dqacc.data()), SmemLayoutdQaccumFlat{});
         Tensor sdQ = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQ{});
         Tensor sdQt = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQt{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
-
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
         bool const is_varlen = params.cu_seqlens;
         if (is_varlen && m_block * kBlockM >= seqlen_info.seqlen) { return; }
@@ -297,7 +296,21 @@ public:
                 }
             };
             load_local_dq();
+        } else if constexpr (DirectAccum) {
+            // SM89 linear FP32 layout. Consecutive lanes own consecutive
+            // values, so stage only the converted output in shared memory.
+            static_assert(!IsSm90 && kHeadDim == 256);
+            static_assert(kBlockM * kHeadDim == kNThreads * CUTE_STATIC_V(size(tdQrdQaccum)));
+            auto const* plane = params.ptr_dQaccum + (is_varlen ? 0 : bidb * get<2>(params.stride_dQaccum))
+                + int64_t(bidh) * get<1>(params.stride_dQaccum)
+                + (int64_t(seqlen_info.offset_padded) + int64_t(m_block) * kBlockM) * kHeadDim;
+            #pragma unroll
+            for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                tdQrdQaccum(i) = plane[thread_idx + i * kNThreads];
+            }
         } else {
+            Tensor sdQaccum = make_tensor(make_smem_ptr(shared_storage.smem_dqacc.data()), SmemLayoutdQaccum{});
+            Tensor sdQaccum_flat = make_tensor(make_smem_ptr(shared_storage.smem_dqacc.data()), SmemLayoutdQaccumFlat{});
             Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                           params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
             Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));  // (M * K)
@@ -388,6 +401,34 @@ public:
 
 };
 
+// One grid for the independent conversions. Every CTA still calls the
+// original conversion with its own strides, scale and segment offsets.
+template <class Q, class KV>
+struct FlashAttnBwdPostprocessGroup : KV {
+    static_assert(Q::MaxThreadsPerBlock == KV::MaxThreadsPerBlock);
+    static_assert(Q::SharedStorageSize <= KV::SharedStorageSize);
+    struct Params {
+        typename Q::Params q;
+        typename KV::Params k, v;
+        int q_tiles, group, k_tiles, packed_batches;
+    };
+
+    CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
+        int const tile = int(blockIdx.x) - p.q_tiles;
+        if (tile < 0) {
+            int row = int(blockIdx.x) / p.group;
+            int const head = int(blockIdx.y) * p.group + (int(blockIdx.x) - row * p.group);
+            int const b = p.packed_batches ? D256PackedTiles::locate<64>(p.q.cu_seqlens, p.packed_batches, row) : int(blockIdx.z);
+            Q{}.convert(p.q, smem, b, row, head);
+        } else {
+            bool const v = tile >= p.k_tiles;
+            int row = v ? tile - p.k_tiles : tile;
+            int const b = p.packed_batches ? D256PackedTiles::locate<128>(p.k.cu_seqlens, p.packed_batches, row) : int(blockIdx.z);
+            KV{}.convert(v ? p.v : p.k, smem, b, row, blockIdx.y);
+        }
+    }
+};
+
 template <class Convert>
 struct FlashAttnBwdPostprocessKvPair {
     using ArchTag = typename Convert::ArchTag;
@@ -401,7 +442,7 @@ struct FlashAttnBwdPostprocessKvPair {
     };
 
     CUTLASS_DEVICE void operator()(Params const& params, char* smem_buf) {
-        Convert{}.convert((blockIdx.z & 1) ? params.dv : params.dk, smem_buf, blockIdx.z >> 1);
+        Convert{}.convert((blockIdx.z & 1) ? params.dv : params.dk, smem_buf, blockIdx.z >> 1, blockIdx.x, blockIdx.y);
     }
 };
 

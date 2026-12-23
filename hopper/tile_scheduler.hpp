@@ -10,6 +10,7 @@
 
 #include "named_barrier.hpp"
 #include "utils.h"
+#include "flash.h"
 
 namespace flash {
 
@@ -960,6 +961,8 @@ public:
         bool group_k_tiles = false;
         bool key_first = false;
         bool wide_tiles = false;
+        int packed_tiles = 0;
+        int packed_group = 1;
     };
     using WorkTileInfo = typename Base::WorkTileInfo;
     using Base::Base;
@@ -991,6 +994,18 @@ public:
             }
             if (!params.key_first && params.batch_first && params.num_blocks <= MaxGridY) {
                 return {uint32_t(params.num_head), uint32_t(params.num_batch), uint32_t(params.num_blocks)};
+            }
+        }
+        if constexpr (Varlen) {
+            if (params.packed_tiles) {
+                if (params.batch_first) {
+                    int const group = params.packed_group;
+                    return {uint32_t(params.packed_tiles), uint32_t(params.num_head / group), uint32_t(group)};
+                }
+                return {uint32_t(params.num_head), uint32_t(params.packed_tiles), 1};
+            }
+            if (params.batch_first) {
+                return {uint32_t(params.num_blocks), uint32_t(params.num_batch), uint32_t(params.num_head)};
             }
         }
         if (params.key_first || params.num_blocks > MaxGridY) { return Base::get_grid_shape(params, num_sm); }
@@ -1033,6 +1048,20 @@ public:
         if (params.key_first || params.num_blocks > MaxGridY) { return Base::template get_initial_work<IsProducerWarp>(params); }
         WorkTileInfo work{int(blockIdx.y), int(blockIdx.x), int(blockIdx.z), 0};
         if constexpr (Varlen) {
+            if (params.packed_tiles) {
+                if (params.batch_first) {
+                    work.block_idx = blockIdx.x;
+                    work.bidh = blockIdx.y * gridDim.z + blockIdx.z;
+                }
+                work.bidb = D256PackedTiles::locate<kBlock>(params.cu_seqlens, params.num_batch, work.block_idx);
+            } else if (params.batch_first) {
+                int head = blockIdx.z;
+                if (params.packed_group > 1 && params.packed_group < params.num_head) {
+                    int const kv = params.num_head / params.packed_group;
+                    head = (head % kv) * params.packed_group + head / kv;
+                }
+                work = {int(blockIdx.x), head, int(blockIdx.y), 0};
+            }
             int const seq = work.bidb;
             int const seqlen = params.seqused ? __ld_smem(params.seqused + seq)
                 : (params.cu_seqlens ? __ld_smem(params.cu_seqlens + seq + 1)

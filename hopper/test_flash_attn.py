@@ -1443,6 +1443,10 @@ def _assert_window_bitwise(actual, reference):
         id="two-contributors-offset-keys",
         marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled"),
     ),
+    pytest.param((193, 0, 995), (193, 0, 995), torch.bfloat16, (173, 67), id="packed-local-frontier"),
+    pytest.param((405, 0, 871), (309, 0, 941), torch.float16, (207, 49), id="packed-offset-frontier",
+                 marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled")),
+    pytest.param((53, 65), (1031, 513), torch.bfloat16, (169, 64), id="packed-saturated-right"),
     pytest.param((8193,), (8193,), torch.bfloat16, (512, 128), id="middle-of-kv"),
     pytest.param(
         (513, 0, 257, 1025), (1025, 129, 0, 257), torch.float16, (0, 128),
@@ -1463,9 +1467,9 @@ def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype,
     cu_k = torch.tensor(k_offsets, device=dev, dtype=torch.int32)
     dout = torch.randn_like(qkv[0])
 
-    def step():
+    def step(q_prefix=cu_q, k_prefix=cu_k, mq=max(q_lengths), mk=max(k_lengths)):
         out, lse = flash_attn_varlen_func(
-            *qkv, cu_q, cu_k, max(q_lengths), max(k_lengths), window_size=window,
+            *qkv, q_prefix, k_prefix, mq, mk, window_size=window,
             deterministic=True, return_attn_probs=True,
         )
         return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
@@ -1473,6 +1477,13 @@ def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype,
     expected = step()
     for _ in range(4):
         _assert_window_bitwise(step(), expected)
+
+    # Padding a bucket or inserting empty segments does not change
+    # the reduction order of any nonempty segment.
+    bound = max(max(q_lengths), max(k_lengths))
+    _assert_window_bitwise(step(mq=bound + 128, mk=bound + 128), expected)
+    _assert_window_bitwise(step(torch.cat((cu_q[:1], cu_q)), torch.cat((cu_k[:1], cu_k)),
+                                bound + 64, bound + 256), expected)
 
     for b, (nq, nk) in enumerate(zip(q_lengths, k_lengths)):
         q_slice = slice(q_offsets[b], q_offsets[b + 1])
@@ -1521,6 +1532,8 @@ def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype,
     pytest.param(1, 1024, 2, 1, (512, 0), 0, id="short-gqa-replay"),
     pytest.param(1, 1024, 2, 1, (64, 1), 1, id="offset-dout"),
     pytest.param(1, 2048, 4, 1, (512, 0), 0, id="four-head-mqa"),
+    pytest.param(1, 1867, 4, 1, (849, 65), 0, id="ordered-gqa-past-right-tile"),
+    pytest.param(1, 1965, 1, 1, (603, 0), 0, id="ordered-mha-overlap"),
     pytest.param(1, 1031, 6, 1, (257, 127), 0, id="six-head-gqa"),
     pytest.param(2, 1024, 2, 1, (512, 0), 0, id="batched-replay"),
     pytest.param(2, 1153, 2, 1, (64, 1), 1, id="batched-raw-offset"),
