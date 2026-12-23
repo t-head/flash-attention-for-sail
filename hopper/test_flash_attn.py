@@ -1601,12 +1601,14 @@ def test_d256_varlen_bwd_packed_q_fixed_kv(q_lengths, seqlen_k, causal, determin
     (4, 2048, 2048),
     (2, 4097, 4097),
     (2, 8192, 8192),
+    (1, 8193, 8193),  # Full attention uses multiple Q stripes with the same K range.
     (2, 8193, 8193),
     (3, 129, 257),
     (2, 257, 129),
 ])
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_d256_batched_fixed_training(batch, seqlen_q, seqlen_k, deterministic):
+@pytest.mark.parametrize("causal", [False, True])
+def test_d256_batched_fixed_training(batch, seqlen_q, seqlen_k, deterministic, causal):
     torch.random.manual_seed(0)
     options = {"device": "cuda", "dtype": torch.bfloat16, "requires_grad": True}
     qkv = tuple(torch.randn(batch, rows, heads, 256, **options) for rows, heads in (
@@ -1615,17 +1617,18 @@ def test_d256_batched_fixed_training(batch, seqlen_q, seqlen_k, deterministic):
     dout = torch.randn_like(qkv[0])
 
     def step():
-        out, lse = flash_attn_func(*qkv, causal=True, deterministic=deterministic, return_attn_probs=True)
+        out, lse = flash_attn_func(*qkv, causal=causal, deterministic=deterministic, return_attn_probs=True)
         return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
 
     packed = tuple(t.detach().flatten(0, 1).requires_grad_() for t in qkv)
     cu_q = torch.arange(0, (batch + 1) * seqlen_q, seqlen_q, device=dout.device, dtype=torch.int32)
-    cu_k = cu_q if seqlen_q == seqlen_k else torch.arange(
+    # Distinct offsets force the generic reference for bidirectional attention.
+    cu_k = cu_q if causal and seqlen_q == seqlen_k else torch.arange(
         0, (batch + 1) * seqlen_k, seqlen_k, device=dout.device, dtype=torch.int32
     )
     ref_out, ref_lse = flash_attn_varlen_func(
         *packed, cu_q, cu_k, seqlen_q, seqlen_k,
-        causal=True, deterministic=True, return_attn_probs=True,
+        causal=causal, deterministic=True, return_attn_probs=True,
     )
     ref_grads = torch.autograd.grad(ref_out, packed, dout.flatten(0, 1))
     ref_tensors = [tensor.reshape_as(qkv[i]) for i, tensor in enumerate(ref_grads)]

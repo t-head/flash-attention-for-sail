@@ -226,8 +226,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
              OrderedD256, !ParallelD256>
     >;
     using KernelEpilogue = CollectiveEpilogue;
+    // The pipelined atomic path has no K-order dependency. Interleave
+    // independent heads within the L2 working set to shorten the causal tail.
     using DefaultScheduler = std::conditional_t<
-        Is_causal && (!Varlen || D256Batched),
+        Is_causal && (!Varlen || D256Batched || (!Deterministic && MainloopSm80::DirectRowStats)),
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
     >;
@@ -922,12 +924,13 @@ int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int h
 
 static __global__ void prepare_d256_packed_bwd_plan(
         D256PackedBwdPlan* plan, int const* cu_seqlens, int batches, int heads, int ctas, bool causal,
-        int first_m, int end_m, int spare_tiles) {
+        int first_m, int end_m, int full_m, int spare_tiles) {
     int m_tiles[8], n_tiles[8];
     int64_t total = 0;
     int begin = cu_seqlens ? __ld_smem(cu_seqlens) : 0;
     for (int b = 0; b < batches; ++b) {
-        int const end = cu_seqlens ? __ld_smem(cu_seqlens + b + 1) : 64 * end_m;
+        // A dense Q stripe still attends to all K rows in full attention.
+        int const end = cu_seqlens ? __ld_smem(cu_seqlens + b + 1) : 64 * full_m;
         int const rows = cute::ceil_div(end - begin, 64);
         m_tiles[b] = std::min(rows, end_m);
         n_tiles[b] = m_tiles[b] > first_m ? cute::ceil_div(causal ? m_tiles[b] : rows, 2) : 0;
@@ -983,8 +986,8 @@ static __global__ void prepare_d256_packed_bwd_plan(
 
 void prepare_d256_packed_bwd(D256PackedBwdPlan* plan, int const* cu_seqlens,
                            int batches, int heads, int ctas, bool causal, int first_m, int end_m,
-                           int workspace_tiles, hggcStream_t stream) {
-    prepare_d256_packed_bwd_plan<<<1, 1, 0, stream>>>(plan, cu_seqlens, batches, heads, ctas, causal, first_m, end_m, workspace_tiles);
+                           int full_m, int workspace_tiles, hggcStream_t stream) {
+    prepare_d256_packed_bwd_plan<<<1, 1, 0, stream>>>(plan, cu_seqlens, batches, heads, ctas, causal, first_m, end_m, full_m, workspace_tiles);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
@@ -1030,19 +1033,13 @@ void run_d256_ordered_bwd(Flash_bwd_params& params, D256OrderedBwdWorkspace cons
 
 void run_d256_pipelined_bwd(Flash_bwd_params& params, hggcStream_t stream) {
     bool const packed = params.cu_seqlens_q && params.cu_seqlens_k;
-    // Interleave independent batch/head groups for short fixed-length batches as well.
-    bool const short_batch = !params.cu_seqlens_q && !params.cu_seqlens_k
-        && params.b > 1 && params.seqlen_q == params.seqlen_k && params.seqlen_q <= 4096;
-    if (params.deterministic && (packed || short_batch)) {
+    // Interleave independent groups whenever a deterministic batch
+    // uses shared dQ, so adjacent K tiles do not queue on the same head.
+    if (params.deterministic && (packed || params.b > 1)) {
         flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
                       true, false, false, true, true, true,
                       1, 2, false, false, false, 4, 4, 2, 2, false,
                       false /*OrderedD256*/, true /*D256Batched*/, false /*CompactPack*/, true /*PackedD256*/>(params, stream);
-    } else if (params.deterministic && (params.cu_seqlens_q || params.b > 1)) {
-        flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
-                      true, false, false, true, true, true,
-                      1, 2, false, false, false, 4, 4, 2, 2, false,
-                      false /*OrderedD256*/, true /*D256Batched*/>(params, stream);
     } else if (params.deterministic) {
         flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
                       true, false, false, false, true, true,

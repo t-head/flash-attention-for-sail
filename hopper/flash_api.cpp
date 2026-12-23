@@ -16,6 +16,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 #include <cutlass/numeric_types.h>
 #include "flash.h"
@@ -2517,8 +2518,12 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const d256_shared_pack = is_varlen_q && is_varlen_k && batch_size > 1 && batch_size <= 8
         && seqlen_q >= d256_fixed_batched_phased_min_seqlen && seqlen_q == seqlen_k
         && cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr();
-    bool const d256_full_pack = d256_shared_pack && deterministic
-        && window_size_left < 0 && window_size_right < 0;
+    bool const full_attention = deterministic && !is_causal && window_size_left < 0 && window_size_right < 0;
+    // A full K tile has uniform work. Amortize the per-group launches over
+    // three waves of K tiles before splitting a dense or single-THD input.
+    bool const dense_full = full_attention && (!is_varlen_q || batch_size == 1)
+        && seqlen_q == seqlen_k && d256_phase_heads >= 2
+        && int64_t(d256_phase_heads) * (seqlen_k_rounded / kBlockN) >= 3LL * dprops->multiProcessorCount;
     // The ordered dQ reduction uses a shared Q/K timeline. Equal buffer sizes
     // do not imply equal live lengths.
     bool const d256_single_sequence = batch_size == 1 && total_q == total_k
@@ -2526,14 +2531,13 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && (is_varlen_q
             ? is_varlen_k && (!deterministic || cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr())
             : sm_margin == 0);
-    bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0)
-        && (!deterministic || int64_t(batch_size) * num_heads * (seqlen_k_rounded / kBlockN) <= INT_MAX);
-    bool const dense_phases = deterministic && (batch_size == 1
+    bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0);
+    bool const dense_phases = deterministic && (dense_full || (batch_size == 1
         ? seqlen_q > d256_fixed_short_max_seqlen
-        : !is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen);
+        : !is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen));
     // Amortize the per-group launch over at least one wave of key tiles.
     bool const enough_workers = d256_phase_heads >= 2
-        && (d256_phase_heads == 4 || seqlen_q >= d256_fixed_batched_phased_min_seqlen);
+        && (dense_full || d256_phase_heads == 4 || seqlen_q >= d256_fixed_batched_phased_min_seqlen);
     // When independent K tiles already span several waves the interleaved
     // baseline better hides semaphore latency on a short, single dense input.
     int64_t const kv_tiles = int64_t(num_heads_k) * (seqlen_k_rounded / kBlockN);
@@ -2547,8 +2551,11 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && !saturated_short && (!dense_phases || enough_workers)
         && int64_t(total_k_padded_rounded) * head_size_rounded <= INT_MAX
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
+        // LPT flattens the batch, query heads and K tiles into an int grid.
+        && int64_t(batch_size) * num_heads <= INT_MAX / std::max(1, seqlen_k_rounded / kBlockN)
         && (d256_single_sequence || d256_batch)
-        && total_q > 0 && total_k > 0 && (is_causal || d256_full_pack) && softcap == 0.0;
+        && total_q > 0 && total_k > 0 && softcap == 0.0
+        && (is_causal || dense_full || (full_attention && d256_shared_pack));
     const auto aligned_contiguous = [](at::Tensor const& tensor) {
         // Contiguous views can have a storage offset that breaks vector-load alignment.
         return tensor.is_contiguous() && reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0;
@@ -2733,7 +2740,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 // Longer sequences and smaller groups can fill the whole device by
                 // assigning K ranges by cost, using the same plan as packed inputs.
                 constexpr int partitions = d256_partitions;
-                bool const planned = parallel_pack || d256_phase_heads < 4
+                bool const planned = dense_full || parallel_pack || d256_phase_heads < 4
                     || seqlen_q > 4 * d256_fixed_short_max_seqlen;
                 int const sequences = parallel_pack ? batch_size : 1;
                 int pack_ctas = std::clamp(params.num_sm, 1, D256PackedBwdPlan::MaxCtas);
@@ -2745,9 +2752,10 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
 
                 // Budget all FP32 dQ and dK/dV planes together relative to the
                 // regular accumulators. Saved padding cannot increase this limit.
-                // Keep 4 MiB of the 256 MiB allowance for the plan and rounding.
+                // Reserve 4 MiB for the plan and rounding. Full dense attention
+                // can replay uniform K ranges with a smaller dQ scratch budget.
                 constexpr int64_t reserve_rows = (4LL << 20) / (256 * sizeof(float));
-                constexpr int64_t extra_rows = (256LL << 20) / (256 * sizeof(float)) - reserve_rows;
+                int64_t const extra_rows = ((dense_full ? 128LL : 256LL) << 20) / (256 * sizeof(float)) - reserve_rows;
                 int64_t const base_rows = is_varlen_q ? packed_batch_rows
                     : int64_t(batch_size) * (int64_t(num_heads) * q_rows + 2LL * num_heads_k * k_rows);
                 int64_t const limit = base_rows + extra_rows;
@@ -2776,16 +2784,27 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 at::Tensor plan_storage;
                 D256PackedBwdPlan* pack_plan = nullptr;
                 if (planned) {
+                    if (dense_full) {
+                        // Use the fewest CTAs that preserve the maximum number of
+                        // K tiles per worker. Every extra cut needs an FP32 dQ plane.
+                        int const tiles = query_heads * n_blocks;
+                        int const per_cta = (tiles + pack_ctas - 1) / pack_ctas;
+                        pack_ctas = (tiles + per_cta - 1) / per_cta;
+                    }
                     int64_t workspace_rows = d256_packed_dq_workspace_rows(
                         parallel_pack ? total_q : seqlen_q, q_limit, sequences, query_heads, pack_ctas, is_causal);
                     int64_t const kv_rows = 2LL * query_heads * k_rows;
                     int64_t budget = limit - kv_rows;
-                    if (parallel_pack && !full_packed_phase) {
+                    if (dense_full) {
+                        // Bound the live dQ working set even when many heads would
+                        // permit several GiB. All stripes reuse the same planes.
+                        budget = std::min<int64_t>(budget, (512LL << 20) / (256 * sizeof(float)));
+                    } else if (parallel_pack && !full_packed_phase) {
                         // Spend at most the BF16 copies removed for Q, dO, O, K and V
                         // on wider stripes. The overall FP32 cap still applies.
                         int64_t const released_rows = (3LL * num_heads + 2LL * num_heads_k) * total_q / 2;
                         budget = std::min(budget, base_rows - kv_rows + released_rows - reserve_rows);
-                    } else if (!parallel_pack && d256_phase_heads == 4) {
+                    } else if (!parallel_pack && is_causal && d256_phase_heads == 4) {
                         // Do not spend more than the old dense split on fixed batches.
                         int64_t const old_rows = int64_t(partitions * d256_phase_heads)
                             * round_multiple((q_limit + 3) / 4, kBlockN) + 2LL * (d256_phase_heads + 1) * k_rows;
@@ -2793,7 +2812,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                     }
                     // Prefer one fewer worker over replaying K/V if the last
                     // full-attention cut alone would require another Q stripe.
-                    if (!is_causal && pack_ctas > 1 && workspace_rows > budget
+                    if (parallel_pack && !is_causal && pack_ctas > 1 && workspace_rows > budget
                         && workspace_rows - budget <= round_multiple(q_limit, kBlockM)) {
                         --pack_ctas;
                         workspace_rows = d256_packed_dq_workspace_rows(
@@ -2803,11 +2822,14 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                         // Causal cuts need only the suffix below the diagonal. If a full
                         // plane per head fits, let the planner skip cuts that do not fit.
                         int const groups = is_causal && budget >= int64_t(query_heads) * q_rows ? 1 : sequences;
-                        int const jobs = pack_ctas - 1 + groups * query_heads;
+                        // With equal work per head, gcd(ctas, heads) boundaries
+                        // coincide and need no extra plane, including the last one.
+                        int const cuts = pack_ctas - (dense_full ? std::gcd(pack_ctas, query_heads) : 1);
+                        int const jobs = cuts + groups * query_heads;
                         int const per_job = std::max<int>(kBlockN, budget / jobs / kBlockN * kBlockN);
                         int const chunks = (q_limit - 1) / per_job + 1;
                         chunk_rows = round_multiple((q_limit - 1) / chunks + 1, kBlockN);
-                        workspace_rows = std::min(budget, int64_t(pack_ctas - 1) * chunk_rows
+                        workspace_rows = std::min(budget, int64_t(cuts) * chunk_rows
                             + int64_t(query_heads) * std::min<int64_t>(q_rows, int64_t(sequences) * chunk_rows));
                     }
                     TORCH_INTERNAL_ASSERT(workspace_rows > 0 && workspace_rows + kv_rows <= limit);
@@ -2817,7 +2839,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                     pack_plan = static_cast<D256PackedBwdPlan*>(plan_storage.data_ptr());
                     if (chunk_rows >= q_limit) {
                         prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, sequences, query_heads,
-                            pack_ctas, is_causal, 0, m_blocks, workspace_tiles, stream);
+                            pack_ctas, is_causal, 0, m_blocks, m_blocks, workspace_tiles, stream);
                     }
                 } else {
                     dq_accum = torch::empty({partitions, query_heads, q_elements}, fp32);
@@ -2891,7 +2913,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                         if (planned && chunk_rows < q_limit) {
                             // Finished sequences contribute nothing to later stripes. Only the first
                             // plane carries the cumulative KV gradient across stripes.
-                            if (is_varlen_q || q_start == 0) {
+                            // Dense full attention overwrites all live K rows on the first pass.
+                            if (!dense_full && (is_varlen_q || q_start == 0)) {
                                 int const first = q_start == 0 ? 0 : 1;
                                 dk_parts.slice(0, first).zero_();
                                 dv_parts.slice(0, first).zero_();
@@ -2899,7 +2922,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                             workspace.first_m = q_start / kBlockM;
                             workspace.end_m = (q_end + kBlockM - 1) / kBlockM;
                             prepare_d256_packed_bwd(pack_plan, params.cu_seqlens_k, sequences, query_heads,
-                                pack_ctas, is_causal, workspace.first_m, workspace.end_m, workspace_tiles, stream);
+                                pack_ctas, is_causal, workspace.first_m, workspace.end_m, m_blocks, workspace_tiles, stream);
                         }
                         if (!planned) {
                             // Bottom-right causal alignment pairs [q_start, q_end)

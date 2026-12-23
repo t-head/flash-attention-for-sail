@@ -998,7 +998,7 @@ struct CollectiveMainloopBwdSm80 {
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
 #ifdef FLASHATTENTION_D256_BWD
-        if constexpr (PackedOrderedWrites && !PackedD256) {
+        if constexpr (DirectRowStats && Varlen && !PackedD256 && !OwnsDqPartition) {
             // LPT schedules the maximum number of K tiles for each sequence.
             if (n_block * kBlockN >= seqlen_info.seqlen_k) { return false; }
         }

@@ -278,7 +278,7 @@ struct D256OrderedBwdWorkspace {
     int first_m = 0, end_m = 0;  // Zero end_m selects the unstriped kernel.
 };
 int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
-void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int, int, int, bool, int, int, int, hggcStream_t);
+void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int, int, int, bool, int, int, int, int, hggcStream_t);
 void prepare_d256_thd_chunks(int* chunks, int const* cu_seqlens, int count, int chunk_rows,
                             hggcStream_t stream);
 void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);
