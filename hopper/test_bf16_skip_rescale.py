@@ -1,5 +1,6 @@
 """BF16 query-chunking and runtime dispatch regressions for #112."""
 
+import math
 import os
 
 import pytest
@@ -10,11 +11,11 @@ from test_hggc_graph import capture_graph
 
 
 device_name = torch.cuda.get_device_name() if torch.cuda.is_available() else ""
+disable_hd128 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM128") == "TRUE"
 pytestmark = pytest.mark.skipif(
     not any(model in device_name for model in ("810E", "M890"))
-    or os.getenv("FLASH_ATTENTION_DISABLE_HDIM128") == "TRUE"
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
-    reason="requires 810E or M890 BF16 HD128 varlen forward",
+    reason="requires 810E or M890 BF16 varlen forward",
 )
 
 
@@ -49,6 +50,8 @@ def inputs(sq, sk, page_size=1):
 
 @pytest.fixture
 def varlen():
+    if disable_hd128:
+        pytest.skip("requires HD128")
     q, k, v = inputs(65, 65)
     cu_k = offsets(0, 65)
     cu_q = {width: offsets(0, width) for width in (31, 65)}
@@ -78,6 +81,32 @@ def test_query_chunking(varlen):
     check_switch(varlen, lambda: varlen(65)[-1, 0])
 
 
+@pytest.mark.skipif(os.getenv("FLASH_ATTENTION_DISABLE_HDIM256") == "TRUE", reason="requires HD256")
+def test_hd256_forward():
+    # SM89 uses the four-team kernel. The last query sees key 0 in the final KV tile.
+    n = 96
+    q = torch.zeros(1, n, 16, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(1, n, 2, 256, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(k)
+    q[..., 0] = 1
+    k[:, 0, :, 0] = 0.75
+    v[:, 0, :, 0] = 1
+
+    def forward():
+        return flash_attn_func(q, k, v, causal=True, softmax_scale=1.0, num_splits=1)[0, -1, :, 0]
+
+    # Updating the maximum makes key 0's unnormalized weight exactly one before BF16 conversion.
+    expected = torch.tensor(1 / (1 + (n - 1) * math.exp(-0.75)), dtype=torch.bfloat16).item()
+    torch.use_deterministic_algorithms(False)
+    default = forward()
+    assert (default != expected).all()
+    torch.use_deterministic_algorithms(True)
+    assert (forward() == expected).all()
+    torch.use_deterministic_algorithms(False)
+    assert torch.equal(forward(), default)
+
+
+@pytest.mark.skipif(disable_hd128, reason="requires HD128")
 @pytest.mark.skipif(os.getenv("FLASH_ATTENTION_DISABLE_PAGEDKV") == "TRUE", reason="requires paged KV")
 def test_varlen_vs_paged_chunks():
     # Original #112 reproducer, including the final partial chunk.
