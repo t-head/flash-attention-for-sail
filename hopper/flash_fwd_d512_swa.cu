@@ -609,9 +609,8 @@ void launch_d512_paged(D512SwaParams const& inputs, hggcStream_t stream) {
 }
 
 template <int WindowLeft, typename Element>
-void stage_d512_suffix(D512SwaParams& inputs, uint16_t* k, uint16_t* v, hggcStream_t stream) {
+void stage_d512_suffix(D512SwaParams& inputs, uint16_t* k, uint16_t* v, int64_t rows, hggcStream_t stream) {
     if (inputs.cu_q) {
-        int const rows = d512_swa_workspace_tokens(inputs.total_q, inputs.batch);
         gather_active_suffix<WindowLeft, true, Element><<<rows / kD512GatherRows, kThreads, 0, stream>>>(inputs, k, v);
     } else {
         dim3 grid((inputs.q_length + WindowLeft + kD512GatherRows - 1) / kD512GatherRows, inputs.batch);
@@ -630,30 +629,27 @@ void launch_d512_packed(D512SwaParams const& inputs, hggcStream_t stream) {
 }
 
 template <int WindowLeft>
-void launch_d512(D512SwaParams inputs, void* workspace, bool aligned, hggcStream_t stream) {
-    bool const split = inputs.num_splits > 1;
-    if (split) {
-        bool const valid = inputs.page_table && inputs.partial_o && inputs.partial_lse
-            && inputs.q_length <= kD512DirectPagedMaxQueries && d512_valid_split_count(inputs.num_splits);
-        CHECK_CUDA(valid ? hggcSuccess : hggcErrorInvalidValue);
-    }
-    if (!inputs.page_table) {
+void launch_d512(D512SwaParams inputs, flash::D512KVPlan plan, void* workspace, hggcStream_t stream) {
+    using Layout = flash::D512KVPlan::Layout;
+    if (plan.layout == Layout::Packed) {
         launch_d512_packed<WindowLeft>(inputs, stream);
         return;
     }
-    if (workspace) {
+
+    bool const split = inputs.num_splits > 1;
+    if (plan.layout == Layout::DirectPaged) {
+        if (split) { launch_d512_paged<WindowLeft, true, true>(inputs, stream); }
+        else { launch_d512_paged<WindowLeft, true>(inputs, stream); }
+    } else {
         auto* k = static_cast<uint16_t*>(workspace);
-        auto* v = k + d512_swa_workspace_tokens(inputs.total_q, inputs.batch) * kDim;
-        if (aligned) {
-            stage_d512_suffix<WindowLeft, uint4>(inputs, k, v, stream);
+        auto* v = k + plan.workspace_tokens * kDim;
+        if (plan.layout == Layout::UnalignedPaged) {
+            stage_d512_suffix<WindowLeft, uint16_t>(inputs, k, v, plan.workspace_tokens, stream);
         } else {
-            stage_d512_suffix<WindowLeft, uint16_t>(inputs, k, v, stream);
+            stage_d512_suffix<WindowLeft, uint4>(inputs, k, v, plan.workspace_tokens, stream);
         }
         if (split) { launch_d512_paged<WindowLeft, false, true>(inputs, stream); }
         else { launch_d512_paged<WindowLeft, false>(inputs, stream); }
-    } else {
-        if (split) { launch_d512_paged<WindowLeft, true, true>(inputs, stream); }
-        else { launch_d512_paged<WindowLeft, true>(inputs, stream); }
     }
     switch (inputs.num_splits) {
         case 2: launch_d512_merge<2>(inputs, stream); break;
@@ -664,7 +660,8 @@ void launch_d512(D512SwaParams inputs, void* workspace, bool aligned, hggcStream
 
 }  // namespace flash_d512_detail
 
-void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hggcStream_t stream) {
+void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan plan,
+                            void* workspace, hggcStream_t stream) {
     flash_d512_detail::D512SwaParams inputs{};
     inputs.q = static_cast<uint16_t const*>(params.q_ptr);
     inputs.k = static_cast<uint16_t const*>(params.k_ptr);
@@ -700,11 +697,10 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hgg
     inputs.partial_lse_split_stride = params.lseaccum_split_stride;
     inputs.partial_lse_batch_stride = params.lseaccum_batch_stride;
     inputs.partial_lse_head_stride = params.lseaccum_head_stride;
-    bool const aligned = !params.page_table || d512_paged_kv_aligned(params);
     if (params.window_size_left == 511) {
-        flash_d512_detail::launch_d512<511>(inputs, workspace, aligned, stream);
+        flash_d512_detail::launch_d512<511>(inputs, plan, workspace, stream);
     } else {
-        flash_d512_detail::launch_d512<512>(inputs, workspace, aligned, stream);
+        flash_d512_detail::launch_d512<512>(inputs, plan, workspace, stream);
     }
 }
 #endif

@@ -14,26 +14,17 @@
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <cmath>
 #include <limits>
-#ifdef USE_PPU
-// Host dispatch only needs type identities; keep native half headers out of
-// PyTorch's CUDA-compatible host translation unit.
-namespace cutlass {
-struct half_t;
-struct bfloat16_t;
-struct float_e4m3_t;
-}
-#else
 #include <cutlass/numeric_types.h>
-#endif
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
 #include "qsa/union_launch.h"
 #include "flash_fwd_dispatch.h"
+#include "flash_fwd_d512_swa.h"
 #include "decode_scratch.h"
 #endif
-#include "flash_fwd_d512_swa.h"
 #include "static_switch.h"
 #include "tile_size.h"
 #include "heuristics.h"
@@ -148,6 +139,19 @@ int adjust_num_splits(int num_splits_in, Flash_fwd_params const& params) {
 #ifdef FA3_HLLM_BUILD
 namespace hllm_fa3 {
 #endif // FA3_HLLM_BUILD
+
+#if defined(FLASHATTENTION_HAS_D256_FWD) || defined(FLASHATTENTION_PPU_D512_SWA)
+// AIU stores a signed 32-bit row stride and converts it to bytes before widening.
+// Both the team and regular kernels use this descriptor. Only copy unsafe views.
+static void normalize_aiu_input(at::Tensor& t) {
+    constexpr int64_t max_stride = std::numeric_limits<int>::max() / sizeof(at::BFloat16);
+    if (t.stride(-3) > max_stride || reinterpret_cast<uintptr_t>(t.data_ptr()) % 16
+            || t.stride(-3) % 8 || t.stride(-2) % 8 || (t.dim() == 4 && t.stride(0) % 8)) {
+        t = t.clone(at::MemoryFormat::Contiguous);
+        TORCH_CHECK(t.stride(-3) <= max_stride, "Attention row stride exceeds the AIU byte stride limit");
+    }
+}
+#endif
 
 void set_params_fprop(Flash_fwd_params &params,
                       // sizes
@@ -1016,7 +1020,7 @@ mha_fwd_get_scheduler_metadata(
         auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, params.page_table, is_varlen && params.num_splits > 1, params.softcap > 0.f, params.knew_ptr);
         int const kBlockM = params.arch >= 90 ? std::get<0>(kBlockMN_kernel_args_sm90) : std::get<0>(kBlockMN_kernel_args_sm8x);
         int const kBlockN = params.arch >= 90 ? std::get<1>(kBlockMN_kernel_args_sm90) : std::get<1>(kBlockMN_kernel_args_sm8x);
-        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+        auto stream = at::cuda::getCurrentCUDAStream().stream();
         prepare_varlen_num_blocks(params, stream, params.pack_gqa, kBlockM, kBlockN, false /*enable_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
     }
@@ -1285,7 +1289,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                     && !rotary_cos_.has_value() && !rotary_sin_.has_value()
                     && !leftpad_k_.has_value() && !kv_batch_idx_.has_value(),
                     "D512 SWA requires prefilled K/V without rotary or cache remapping");
+        TORCH_CHECK(batch_size > 0, "D512 SWA requires a nonempty batch");
         if (paged_KV) {
+            TORCH_CHECK(max_num_pages_per_seq > 0, "D512 paged SWA requires at least one page-table column");
             TORCH_CHECK((page_size == 64 || page_size == 128) && seqused_k_.has_value(),
                         "D512 paged SWA requires page size 64 or 128 and cache lengths");
         } else {
@@ -1426,30 +1432,6 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     int const seqlen_q_rounded = round_multiple(seqlen_q, 128);
     int const seqlen_k_rounded = round_multiple(seqlen_k, 128);
 
-#ifdef FLASHATTENTION_PPU_D512_SWA
-    if (d512_swa) {
-        // AIU operands need 16-byte aligned row origins. Normalize only layouts
-        // outside that contract, keeping their storage alive until launch ends.
-        auto aligned_operand = [](at::Tensor const& tensor) {
-            bool aligned = tensor.stride(-1) == 1
-                && (reinterpret_cast<uintptr_t>(tensor.data_ptr()) & 15u) == 0;
-            for (int axis = 0; axis + 1 < tensor.dim(); ++axis) {
-                aligned = aligned && tensor.stride(axis) % 8 == 0;
-            }
-            return aligned ? tensor : tensor.clone(at::MemoryFormat::Contiguous);
-        };
-        q = aligned_operand(q);
-        // Paged K/V with unaligned rows are gathered only over the active suffix.
-        if (!paged_KV) {
-            k = aligned_operand(k);
-            v = aligned_operand(v);
-        }
-        if (!out.is_contiguous() || (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15u) != 0) {
-            // Preserve rows outside seqused_q when the caller supplies output.
-            out = out.clone(at::MemoryFormat::Contiguous);
-        }
-    }
-#endif
     at::Tensor softmax_lse;
 #ifndef FA3_HLLM_BUILD
     if (!is_varlen_q) {
@@ -1471,13 +1453,34 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     }
 #endif // FA3_HLLM_BUILD
 
-    if ((deterministic_qsa || hd128_sm89) && seqused_q_.has_value()) {
+#ifdef FLASHATTENTION_PPU_D512_SWA
+    if (d512_swa) {
+        normalize_aiu_input(q);
+        if (!paged_KV) {
+            normalize_aiu_input(k);
+            normalize_aiu_input(v);
+        }
+        if (!out.is_contiguous() || reinterpret_cast<uintptr_t>(out.data_ptr()) % 16) {
+            // Preserve inactive positions in caller-provided output.
+            out = out.clone(at::MemoryFormat::Contiguous);
+        }
+    }
+#endif
+    if ((deterministic_qsa || hd128_sm89 || d512_swa) && seqused_q_.has_value()) {
         // The kernel skips padded query rows. Preserve a caller-provided output;
         // define those rows when we allocated the result ourselves.
         if (!out_.has_value()) { out.zero_(); }
         softmax_lse.fill_(-std::numeric_limits<float>::infinity());
     }
 
+#ifdef FLASHATTENTION_HAS_D256_FWD
+    if (head_size == 256 && head_size_v == 256 && q.scalar_type() == at::kBFloat16
+            && is_sm89 && !paged_KV && !k_new_ && !v_new_) {
+        normalize_aiu_input(q);
+        normalize_aiu_input(k);
+        normalize_aiu_input(v);
+    }
+#endif
     Flash_fwd_params params;
     set_params_fprop(params,
                      batch_size,
@@ -1780,6 +1783,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         : ((params.is_causal && !is_varlen) || (is_varlen && params.num_splits > 1));
 #endif
     bool qsa_without_scheduler_metadata = false;
+    bool defer_d256_batch_scheduler_zero = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     // These private QSA kernels launch each tile directly. Keep the eligibility guard
     // shared with dispatch; the optional auxiliary pointers are assigned below.
@@ -1886,14 +1890,13 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         plan_words = ((int64_t(params.b) + 5) / 4) * 4 + max_tasks * 4;
     }
     if (supports_plan && (prepare_only || (dynamic_decode && !scheduler_metadata_.has_value()))) {
-        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
         // Returned plans must not expose unwritten padding or spare task capacity.
         auto plan = prepare_only ? torch::zeros({plan_words}, opts.dtype(torch::kInt32))
                                  : torch::empty({plan_words}, opts.dtype(torch::kInt32));
         if (dynamic_decode) {
             // This also initializes a capacity-one plan. No device-to-host read
             // is required to select the NoSplit kernel or suppress its combine.
-            prepare_decode_dynamic_split(params, stream,
+            prepare_decode_dynamic_split(params, at::cuda::getCurrentCUDAStream().stream(),
                                          decode_m, upstream_nosplit, plan.data_ptr<int>());
             CHECK_CUDA_KERNEL_LAUNCH();
         } else if (use_dynamic_split && params.total_q == 0) {
@@ -1910,7 +1913,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                 params.page_size % 16 == 0 && !params.leftpad_k && !params.use_kblockm_16);
             params.tile_count_semaphore = nullptr;
             params.num_splits_dynamic_ptr = plan.data_ptr<int>();
-            prepare_varlen_num_blocks(params, stream,
+            prepare_varlen_num_blocks(params, at::cuda::getCurrentCUDAStream().stream(),
                                       params.pack_gqa, std::get<0>(tile), std::get<1>(tile), false);
             CHECK_CUDA_KERNEL_LAUNCH();
         }
@@ -1942,12 +1945,17 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #else
     TORCH_CHECK(!prepare_only && !scheduler_workspace_.has_value(), "PPU scheduler options require PPU");
 #endif
+#ifdef FLASHATTENTION_HAS_D256_FWD
+    defer_d256_batch_scheduler_zero = flash::is_d256_training_fwd_shape(params)
+        && params.b > 1 && is_varlen_q == is_varlen_k
+        && params.is_causal && params.num_splits == 1 && !use_dynamic_split && !params.is_qsa;
+#endif
     if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata && !using_prepared_plan) {
 #ifdef USE_PPU
         int metadata_size = int(scheduler_needs_semaphore) * 32 + int(use_dynamic_split) * (params.b + 1);
         params.skip_scheduler_metadata_computation = false;
         tile_count_semaphore = torch::empty({metadata_size}, opts.dtype(torch::kInt32));
-        tile_count_semaphore.zero_();
+        if (!defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
 #else
         int metadata_size = int(scheduler_needs_semaphore) + int(use_dynamic_split) * params.b;
         params.skip_scheduler_metadata_computation = scheduler_metadata_.has_value();
@@ -2142,7 +2150,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     TORCH_CHECK(params.softcap == 0.0, "This flash attention build does not support tanh softcapping.");
     #endif
     #ifdef FLASHATTENTION_DISABLE_SPLIT
-    TORCH_CHECK(d512_swa || params.num_splits == 1, "This flash attention build does not support splits.");
+    TORCH_CHECK(params.num_splits == 1, "This flash attention build does not support splits.");
     #endif
     #ifdef FLASHATTENTION_DISABLE_PACKGQA
     TORCH_CHECK(!params.pack_gqa || params.arch < 90 || (params.page_table && !params.pagedkv_tma) || params.num_splits > 1, "This flash attention build does not support pack_gqa.");
@@ -2182,22 +2190,21 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif // FA3_HLLM_BUILD
 #endif
 #ifdef FLASHATTENTION_PPU_D512_SWA
-    // Empty packed K/V still needs the D512 per-query mask and -inf LSE.
+    // Even an empty packed cache needs the per-query mask and negative-infinity LSE.
     if (d512_swa && total_q > 0) {
-        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
-        at::Tensor kv_workspace;
-        if (params.page_table && (params.seqlen_q > kD512DirectPagedMaxQueries
-                                  || !d512_paged_kv_aligned(params))) {
-            auto const tokens = d512_swa_workspace_tokens(params.total_q, params.b);
-            kv_workspace = at::empty({2, tokens, 512}, q.options());
+        auto const plan = flash::plan_d512_kv(params, paged_KV);
+        at::Tensor workspace;
+        if (plan.staged()) {
+            workspace = at::empty({2, plan.workspace_tokens, 512}, q.options());
         }
-        run_flash_fwd_d512_swa(params, kv_workspace.defined() ? kv_workspace.data_ptr() : nullptr, stream);
+        run_flash_fwd_d512_swa(params, plan, workspace.defined() ? workspace.data_ptr() : nullptr,
+                               at::cuda::getCurrentCUDAStream().stream());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
-        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
-        bool launched_union = false;
+        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        bool launched = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
         if (can_union && run_qsa_union_supported(params)) {
             int const requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
@@ -2207,14 +2214,24 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             flash::QsaUnionWorkspaceLayout layout(params, requests);
             auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
             run_qsa_union_pipeline(params, loc, requests, workspace.data_ptr(), layout, stream);
-            launched_union = true;
+            launched = true;
         }
 #endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-        bool const launched_tail = !launched_union && num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
-        if (!launched_tail)
+        launched = launched || (num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream));
 #endif
-        { if (!launched_union) { run_mha_fwd(params, stream); } }
+#ifdef FLASHATTENTION_HAS_D256_FWD
+        // The four-team single-tile grid cannot honor a reduced CU budget.
+        // Its unpacked layout takes precedence over automatic PackGQA selection.
+        if (!launched && flash::is_d256_training_fwd_shape(params)
+                && sm_margin == 0 && !pack_gqa_.value_or(false)) {
+            launched = try_d256_training_fwd(params, stream);
+        }
+#endif
+        if (!launched) {
+            if (defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
+            run_mha_fwd(params, stream);
+        }
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
@@ -2246,6 +2263,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
 #endif // FA3_HLLM_BUILD
 #endif
+    // return {out, softmax_lse};
     if (out_.has_value() && !out.is_same(*out_)) { out = out_->copy_(out); }
     return {out, softmax_lse, out_accum, softmax_lse_accum};
 }
@@ -2710,7 +2728,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     #endif
 
     if (total_q > 0 && total_k > 0 && num_heads_k > 0) {
-        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+        auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_bwd(params, stream);
     } else if (total_k > 0 && num_heads_k > 0) {
         // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
@@ -2839,7 +2857,7 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     params.deterministic = deterministic || at::globalContext().deterministicAlgorithms();
     params.arch = arch;
     params.num_sm = dprops->multiProcessorCount;
-    auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
     // The caller supplies valid sparse indices and sequence metadata.
     // Grouped MMA assumes finite operands, and deterministic 10Q requires sorted unique prefixes.
     int const planes = params.deterministic ? qsa_deterministic_kv_planes(params) : 0;
@@ -2977,7 +2995,7 @@ mha_combine(at::Tensor out_partial,         // num_splits x batch_size x seqlen 
     params.arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
 
     if (seqlen > 0 && batch_size > 0) {
-        auto stream = reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+        auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_fwd_combine(params, stream, false /*enable_pdl*/);
     }
 
@@ -3023,7 +3041,7 @@ void mha_fwd_raw_impl(hggcStream_t cudaStream, T *devPtrQ,
   // stream on that device. CUDAStreamGuard will also restore the current device
   // and stream when it's destroyed
   at::cuda::CUDAStreamGuard g(at::cuda::getStreamFromExternal(
-      reinterpret_cast<cudaStream_t>(cudaStream), device_index));
+      static_cast<hggcStream_t>(cudaStream), device_index));
 
   auto data_type = at::kHalf;
   if constexpr (std::is_same<T, cutlass::bfloat16_t>::value)

@@ -2,10 +2,7 @@
 
 #include "flash.h"
 
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_LOCAL) \
-    && !defined(FA3_HLLM_BUILD) && !defined(FLASHATTENTION_DISABLE_D512_SWA)
-#define FLASHATTENTION_PPU_D512_SWA
+#ifdef FLASHATTENTION_PPU_D512_SWA
 constexpr int kD512DirectPagedMaxQueries = 4;
 constexpr bool d512_valid_split_count(int count) {
     return count == 2 || count == 4 || count == 8;
@@ -27,5 +24,30 @@ constexpr int64_t d512_swa_workspace_tokens(int64_t total_q, int batch) {
     return (total_q + kD512GatherRows - 1) / kD512GatherRows * kD512GatherRows
         + int64_t(batch) * kD512GatherSuffix;
 }
-void run_flash_fwd_d512_swa(Flash_fwd_params const& params, void* workspace, hggcStream_t stream);
+
+namespace flash {
+
+struct D512KVPlan {
+    enum class Layout { Packed, DirectPaged, StagedPaged, UnalignedPaged };
+    Layout layout;
+    int64_t workspace_tokens;
+
+    bool staged() const { return workspace_tokens != 0; }
+};
+
+inline D512KVPlan plan_d512_kv(Flash_fwd_params const& p, bool paged) {
+    using Layout = D512KVPlan::Layout;
+    if (!paged) { return {Layout::Packed, 0}; }
+    bool const aligned = d512_paged_kv_aligned(p);
+    if (aligned && p.seqlen_q <= kD512DirectPagedMaxQueries) {
+        return {Layout::DirectPaged, 0};
+    }
+    return {aligned ? Layout::StagedPaged : Layout::UnalignedPaged,
+            d512_swa_workspace_tokens(p.total_q, p.b)};
+}
+
+}  // namespace flash
+
+void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan plan,
+                            void* workspace, hggcStream_t stream);
 #endif

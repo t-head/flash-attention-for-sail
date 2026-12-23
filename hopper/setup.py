@@ -53,6 +53,8 @@ DISABLE_CLUSTER = os.getenv("FLASH_ATTENTION_DISABLE_CLUSTER", ("TRUE" if USE_PP
 ENABLE_QSA = os.getenv("FLASH_ATTENTION_ENABLE_QSA", "TRUE") == "TRUE"
 # Set FLASH_ATTENTION_ENABLE_DECOUPLED=FALSE to disable the large-tile BF16 path.
 ENABLE_DECOUPLED = os.getenv("FLASH_ATTENTION_ENABLE_DECOUPLED", "TRUE") == "TRUE"
+# Opt in to the HD128 team speculative max-skip softmax fast path.
+ENABLE_HD128_SOFTMAX_SKIP = os.getenv("FLASH_ATTENTION_ENABLE_HD128_SOFTMAX_SKIP", "FALSE") == "TRUE"
 DISABLE_HDIM64 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM64", "FALSE") == "TRUE"
 DISABLE_HDIM96 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM96", "FALSE") == "TRUE"
 DISABLE_HDIM128 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM128", "FALSE") == "TRUE"
@@ -140,6 +142,7 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_VARLEN"] if DISABLE_VARLEN else [])
         + (["-DFLASHATTENTION_ENABLE_QSA"] if ENABLE_QSA else [])
         + (["-DFLASHATTENTION_ENABLE_DECOUPLED=1"] if ENABLE_DECOUPLED and not DISABLE_SM89 else [])
+        + (["-DFLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP"] if ENABLE_HD128_SOFTMAX_SKIP and not DISABLE_SM89 else [])
         + (["-DFLASHATTENTION_QSA_FP8"] if ENABLE_QSA_FP8 else [])
         + (["-DFLASHATTENTION_DISABLE_CLUSTER"] if DISABLE_CLUSTER else [])
         + (["-DFLASHATTENTION_DISABLE_HDIM64"] if DISABLE_HDIM64 else [])
@@ -148,6 +151,7 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_HDIM192"] if DISABLE_HDIM192 else [])
         + (["-DFLASHATTENTION_DISABLE_HDIM256"] if DISABLE_HDIM256 else [])
         + (["-DFLASHATTENTION_DISABLE_SM8x"] if DISABLE_SM8x else [])
+        + (["-DFLASHATTENTION_PPU_SM89"] if USE_PPU and not DISABLE_SM89 else [])
         + ["-DFLASHATTENTION_DISABLE_SM86"]
         + (["-DFLASHATTENTION_DISABLE_SM90"] if DISABLE_SM90 else [])
         + (["-DFLASHATTENTION_ENABLE_VCOLMAJOR"] if ENABLE_VCOLMAJOR else [])
@@ -188,18 +192,10 @@ if not SKIP_CUDA_BUILD:
         + (sources_fwd_sm80 if not DISABLE_SM8x else [])
         + (sources_bwd_sm80 if not DISABLE_SM8x else [])
     )
-    ppu_archs = set(os.environ.get("FLASH_ATTN_PPU_ARCHS", "ppu_10;ppu_15").split(";"))
-    unsupported = ppu_archs - {"ppu_10", "ppu_15", "sm_80", "sm_89"}
-    if unsupported:
-        raise ValueError(f"Unsupported PPU architectures: {sorted(unsupported)}")
-    has_sm80 = not DISABLE_SM80 and bool(ppu_archs & {"ppu_10", "sm_80"})
-    has_sm89 = not DISABLE_SM89 and bool(ppu_archs & {"ppu_15", "sm_89"})
-    if not (has_sm80 or has_sm89):
-        raise ValueError("All requested PPU architectures are disabled")
-    if has_sm89 and not DISABLE_SM8x and DISABLE_SM90 and not DISABLE_LOCAL and not FA3_HLLM_BUILD:
+    if (USE_PPU and not DISABLE_SM89 and not DISABLE_SM8x and DISABLE_SM90
+            and not DISABLE_LOCAL and not DISABLE_VARLEN and not FA3_HLLM_BUILD):
         sources += ["flash_fwd_d512_swa.cu"]
-    else:
-        feature_args.append("-DFLASHATTENTION_DISABLE_D512_SWA")
+        feature_args.append("-DFLASHATTENTION_PPU_D512_SWA")
     if not DISABLE_SPLIT:
         sources += ["flash_fwd_combine.cu"]
     sources += ["flash_prepare_scheduler.cu"]
@@ -241,23 +237,18 @@ if not SKIP_CUDA_BUILD:
         "--compress-all",
     ]
 
-    # Repeated -arch options can select only one device pass. Generate an
-    # explicit image for each target when building the mixed PPU wheel.
-    if has_sm80 and has_sm89:
-        cc_flag = ["-gencode=arch=compute_80,code=sm_80a", "-gencode=arch=compute_89,code=sm_89"]
-    else:
-        cc_flag = ["-arch=sm_89" if has_sm89 else "-arch=ppu_10"]
+    cc_flag = []
+    cc_flag.append("-arch=ppu_10")
+    cc_flag.append("-arch=ppu_15")
 
     ext_modules.append(
         CUDAExtension(
             name=f"{PACKAGE_NAME}._C",
             sources=sources,
             include_dirs=include_dirs,
-            libraries=["hggcrt1"] if USE_PPU else [],
-            library_dirs=[str(Path(os.environ["PPU_SDK"]) / "lib")] if USE_PPU else [],
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
-                "cxx": ["-O3", "-std=c++17", "-DPy_LIMITED_API=0x03090000"] + feature_args,
+                "cxx": ["-O3", "-DPy_LIMITED_API=0x03090000"] + feature_args,
             },
             py_limited_api=True,
         )
