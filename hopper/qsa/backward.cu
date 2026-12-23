@@ -22,6 +22,13 @@ constexpr int kTileCols = 64;
 constexpr int kPairTokenBits = 13;
 constexpr int kPairPool = 1 << kPairTokenBits;
 constexpr int kPairWords = kPairPool / 32;
+constexpr int kMaxGroupWindows = 8;
+
+// Block-sparse causal rows share full blocks while floor((q + 1) / block_size)
+// is constant. Align power-of-two groups on the visible length, not the row
+// index. This is a locality hint only: every row still supplies its own mask.
+template <int Queries>
+constexpr int kQueryPad = Queries == 8 || Queries == 16 ? 1 : 0;
 constexpr int kThreads = 128;
 constexpr int64_t kMaxBlocks = 65535;
 
@@ -56,13 +63,14 @@ bool query_group_enabled() {
     return setting == nullptr || std::strcmp(setting, "1") == 0;
 }
 
-bool supports_query_group(Flash_bwd_params const& p) {
+bool supports_query_group(Flash_bwd_params const& p, bool extended = false) {
     // Shorter singleton batches also amortize grouping and bitmap construction.
     bool const enough_work = (p.total_q >= 2048 && p.seqlen_k > 15 * kTileCols)
         || (p.b == p.total_q && p.seqlen_q == 1 && p.total_q >= 512 && p.seqlen_k >= 128);
-    return p.is_bf16 && p.arch >= 89 && p.h_k > 0 && p.h == 12LL * p.h_k
+    return p.is_bf16 && p.arch >= 89 && p.h_k > 0 && (extended ? p.h <= 16LL * p.h_k : p.h == 12LL * p.h_k)
         && enough_work
-        && 2LL * p.seqlen_k <= kPairPool && int64_t(p.num_pages) * p.page_size <= kPairPool
+        && 2LL * p.seqlen_k <= kPairPool && p.num_pages > 0
+        && int64_t(p.num_pages) * p.page_size <= (extended ? kMaxGroupWindows : 1) * kPairPool
         && int64_t(p.num_pages) * p.page_size <= INT_MAX / (int64_t(p.h_k) * kHeadDim)
         && p.k_head_stride == kHeadDim && p.v_head_stride == kHeadDim
         && p.k_row_stride == int64_t(p.h_k) * kHeadDim && p.v_row_stride == p.k_row_stride
@@ -114,7 +122,11 @@ struct BackwardMma {
     struct SharedStorage {
         alignas(128) T q[cosize_v<LayoutQ>];
         alignas(128) T dout[cosize_v<LayoutQ>];
-        alignas(128) T k[cosize_v<LayoutKV>];
+        // The group bitmap is dead before the first K prefetch.
+        union {
+            alignas(128) T k[cosize_v<LayoutKV>];
+            uint32_t selected[Queries][kPairWords];
+        };
         alignas(128) T v_ps_ds[cosize_v<LayoutV<PrefetchKV ? kVPanel : kHeadDim>> + 2 * cosize_v<LayoutPS>];
         float lse[M], delta[M];
         // Packed fast path stores K/V element offsets; other layouts store token IDs.
@@ -128,11 +140,7 @@ struct BackwardMma {
             float lse, delta;
             uint32_t eligible, differentiable;
         };
-        // Once compacted, the query bitmaps can hold invariant softmax metadata.
-        union {
-            uint32_t selected[Queries][kPairWords];
-            SoftmaxRow softmax_rows[M];
-        };
+        SoftmaxRow softmax_rows[M];
         Entry entries[kPairPool];
         int counts[Queries], warp_prefix[kPairWords / 32], duplicates;
         int members[N], previous_row[N];
@@ -183,17 +191,17 @@ __device__ __forceinline__ void shared_gemm(Mma mma, Acc& acc,
 // Compact the query group into (token, membership) entries. Duplicate rows
 // keep each occurrence to preserve its separate softmax contribution.
 template <int Queries, class Storage>
-__device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t query) {
+__device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t query, int first_token) {
     int const tid = threadIdx.x;
     for (int w = tid; w < kPairWords; w += blockDim.x) {
         for (int q = 0; q < Queries; ++q) { s.selected[q][w] = 0; }
     }
     if (tid == 0) { s.duplicates = 0; }
     __syncthreads();
-    if constexpr (Queries == 10) {
-        // Read five independent page-table rows before consuming any token ID.
+    if constexpr (Queries > 2) {
+        // Read a batch of independent page-table rows before consuming any token ID.
         // Lanes within a warp still read adjacent entries in each row.
-        constexpr int Batch = 5;
+        constexpr int Batch = Queries == 10 ? 5 : 4;
 #pragma unroll
         for (int first = 0; first < Queries; first += Batch) {
             int counts[Batch];
@@ -212,8 +220,8 @@ __device__ void build_query_group(Storage& s, Flash_bwd_params const& p, int64_t
                 }
 #pragma unroll
                 for (int q = 0; q < Batch; ++q) {
-                    int const token = tokens[q];
-                    if (token >= 0) {
+                    int const token = tokens[q] - first_token;
+                    if (unsigned(token) < kPairPool) {
                         unsigned const bit = 1u << (token % 32);
                         if (atomicOr(&s.selected[first + q][token / 32], bit) & bit) {
                             atomicExch(&s.duplicates, 1);
@@ -313,14 +321,16 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
     using Storage = std::conditional_t<GroupQueries, typename Config::GroupStorage,
                                        typename Config::template SharedStorage<PrefetchKV>>;
     auto& shared = *reinterpret_cast<Storage*>(shared_bytes);
-    // Pack twelve GQA heads per query in the larger group. Map padding to
+    // Pack 16, 12 or 8 head slots per query in a 128-row tile. Map padding to
     // an inactive head and a valid count index, including incomplete groups.
     auto row_query = [](int row) {
-        if constexpr (Queries > 2) { return row < 12 * Queries ? row / 12 : 0; }
+        if constexpr (Queries == 10) { return row < 12 * Queries ? row / 12 : 0; }
+        if constexpr (Queries == 16) { return row / 8; }
         return GroupQueries ? row / 16 : 0;
     };
     auto row_head = [](int row) {
-        if constexpr (Queries > 2) { return row < 12 * Queries ? row % 12 : row; }
+        if constexpr (Queries == 10) { return row < 12 * Queries ? row % 12 : row; }
+        if constexpr (Queries == 16) { return row % 8; }
         return GroupQueries ? row % 16 : row;
     };
     auto row_count = [&](int row) {
@@ -331,7 +341,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
     auto sdo = make_tensor(make_smem_ptr(shared.dout), typename Config::LayoutQ{});
     auto sk = make_tensor(make_smem_ptr(shared.k), typename Config::LayoutKV{});
     constexpr int VWidth = PrefetchKV ? Config::kVPanel : kHeadDim;
-    constexpr bool StageFullV = Queries == 10;
+    constexpr bool StageFullV = Queries > 2;
     constexpr int VSize = cosize_v<typename Config::template LayoutV<VWidth>>;
     constexpr int PSSize = cosize_v<typename Config::LayoutPS>;
     // V occupies the first panel and the inactive dS buffer. The P buffer
@@ -370,7 +380,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
 
     auto valid_for_query = [&](int64_t query) {
-        if constexpr (Queries == 10) {
+        if constexpr (Queries > 2) {
             if (!p.is_causal || !p.seqused_k) { return p.seqlen_k; }
             // Validation bounds every length by one. With as many queries as
             // sequences, every sequence therefore contains exactly one query.
@@ -401,6 +411,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
 
     constexpr int RowsPerWarp = N / Config::kWarps;
     int const token_col = warp * RowsPerWarp + lane % RowsPerWarp;
+    int first_token = 0;
     auto load_offset = [&](int64_t query, int head, int begin, int count) {
         if (token_col >= count - begin) { return 0; }
         if constexpr (GroupQueries) {
@@ -413,7 +424,8 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                     for (int q = 0; q < Queries; ++q) {
                         if (idx < shared.counts[q]) {
                             int const token = p.page_table[(query + q) * p.page_table_batch_stride + idx];
-                            return token | (1 << (kPairTokenBits + q));
+                            int const local = token - first_token;
+                            return unsigned(local) < kPairPool ? local | (1 << (kPairTokenBits + q)) : 0;
                         }
                         idx -= shared.counts[q];
                     }
@@ -432,9 +444,12 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
         // Later queries in a causal sequence generally have more sparse tiles.
         int64_t const work = Deterministic ? batch.first + ordinal : (PrefetchKV ? work_count - 1 - ordinal : ordinal);
         int64_t const query_kv = work / tile_groups;
-        int64_t const query = Queries * (query_kv / p.h_k);
+        int64_t const query = Queries * (query_kv / p.h_k) - kQueryPad<Queries>;
         int64_t const kv_head = query_kv % p.h_k;
-        int64_t const group_begin = (work % tile_groups) * N * tile_group;
+        // Each grouped CTA owns the KV rows in one bitmap-sized window.
+        // The row softmax still uses the LSE and delta over the full query.
+        if constexpr (GroupQueries) { first_token = int(work % tile_groups) * kPairPool; }
+        int64_t const group_begin = GroupQueries ? 0 : (work % tile_groups) * N * tile_group;
         int64_t const head_begin = kv_head * group;
         if (threadIdx.x == 0) {
             if constexpr (PrefetchKV) {
@@ -448,13 +463,16 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                 }
             } else if constexpr (!GroupQueries) { shared.valid_count = valid_for_query(query); }
         }
-        if constexpr (Queries == 10) {
+        if constexpr (Queries > 2) {
             int const q = threadIdx.x;
-            if (q < Queries) { shared.counts[q] = query + q < p.total_q ? valid_for_query(query + q) : 0; }
+            if (q < Queries) {
+                int64_t const row = query + q;
+                shared.counts[q] = row >= 0 && row < p.total_q ? valid_for_query(row) : 0;
+            }
         }
         __syncthreads();
         next_ordinal = PrefetchKV && p.tile_count_semaphore ? shared.next_job : ordinal + int64_t(gridDim.x);
-        if constexpr (GroupQueries) { build_query_group<Queries>(shared, p, query); }
+        if constexpr (GroupQueries) { build_query_group<Queries>(shared, p, query, first_token); }
         if constexpr (Deterministic) {
             if (threadIdx.x < N) {
                 int64_t const col = group_begin + threadIdx.x;
@@ -503,7 +521,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
             if (active) {
                 doval = load_chunk(dout + (query + row_query(row)) * p.do_row_stride + head * p.do_head_stride + dim);
             }
-            if constexpr (Queries == 10) {
+            if constexpr (Queries > 2) {
                 // One warp stages the entire row. Consume its eight contiguous
                 // dO values per lane while O is loaded in the same format.
                 float delta = 0.f;
@@ -529,7 +547,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
             *reinterpret_cast<uint4*>(&sq(row, dim)) = qval;
             *reinterpret_cast<uint4*>(&sdo(row, dim)) = doval;
         }
-        if constexpr (Queries != 10) {
+        if constexpr (Queries <= 2) {
             __syncthreads();
             for (int row = warp; row < M; row += Config::kWarps) {
                 float delta = 0.f;
@@ -562,7 +580,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                                 float scale, int step, int steps) {
             auto coords = grad_mma.get_thread_slice(threadIdx.x).partition_C(make_identity_tensor(GradShape{}));
             auto write = [&](auto full) {
-                if constexpr (Queries == 10) {
+                if constexpr (Queries > 2) {
                     auto rc = make_tensor(coords.data(), flash::convert_layout_acc_rowcol(coords.layout()));
                     auto grad = make_tensor(values.data(), flash::convert_layout_acc_rowcol(values.layout()));
                     constexpr int Rows = decltype(size<0>(rc))::value;
@@ -633,7 +651,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                 T const *k_src, *v_src;
                 if constexpr (CacheOffsets) {
                     uint32_t const entry = __shfl_sync(0xffffffffu, cached_offset, step);
-                    uint32_t const offset = GroupQueries ? ((entry % kPairPool) * p.h_k + kv_head) * kHeadDim : entry;
+                    uint32_t const offset = GroupQueries ? ((first_token + entry % kPairPool) * p.h_k + kv_head) * kHeadDim : entry;
                     k_src = k + (offset + dim);
                     v_src = v + (offset + dim);
                 } else {
@@ -660,7 +678,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                 // Share this tile's rows for V and the dK/dV scatter before looking ahead.
                 if (lane < RowsPerWarp) {
                     if constexpr (GroupQueries) {
-                        shared.kv_row[token_col] = ((cached_offset % kPairPool) * p.h_k + kv_head) * kHeadDim;
+                        shared.kv_row[token_col] = ((first_token + cached_offset % kPairPool) * p.h_k + kv_head) * kHeadDim;
                         shared.members[token_col] = cached_offset >> kPairTokenBits;
                     } else { shared.kv_row[token_col] = cached_offset; }
                 }
@@ -716,7 +734,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                 clear(scores);
                 clear(dp);
                 auto compute_scores = [&](auto hook) {
-                    shared_gemm<typename Config::Normal, typename Config::Normal, Queries == 10>(mma, scores, sq, sk, hook);
+                    shared_gemm<typename Config::Normal, typename Config::Normal, (Queries > 2)>(mma, scores, sq, sk, hook);
                 };
                 if constexpr (GroupQueries) {
                     if (tile > 0) {
@@ -729,7 +747,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                     } else { compute_scores(nullptr); }
                 } else { compute_scores(nullptr); }
                 if constexpr (StageFullV) {
-                    shared_gemm<typename Config::Normal, typename Config::Normal, Queries == 10>(mma, dp, sdo, sv);
+                    shared_gemm<typename Config::Normal, typename Config::Normal, (Queries > 2)>(mma, dp, sdo, sv);
                 } else if constexpr (PrefetchKV) {
                     for (int panel = 0; panel < kHeadDim / VWidth; ++panel) {
                         auto do_panel = local_tile(sdo, Shape<Int<M>, Int<VWidth>>{}, make_coord(_0{}, panel));
@@ -756,7 +774,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                 }
                 auto coords = mma.get_thread_slice(threadIdx.x).partition_C(
                     make_identity_tensor(Shape<Int<M>, Int<N>>{}));
-                if constexpr (Queries == 10) {
+                if constexpr (Queries > 2) {
                     // Each lane owns a rectangle of scores. Reuse a token mask
                     // across its rows, and a query's normalization across its columns.
                     auto rc = make_tensor(coords.data(), flash::convert_layout_acc_rowcol(coords.layout()));
@@ -992,7 +1010,10 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                 for (int i = 0; i < size(dq_stripes[stripe]); ++i) {
                     int const row = get<0>(coords(i)), dim = stripe * kStripeDim + get<1>(coords(i));
                     if ((dq_row_masks[row / 32] >> (row % 32)) & 1u) {
-                        dq_accum[((query + row_query(row)) * p.h + head_begin + row_head(row)) * kHeadDim + dim] = dq_stripes[stripe](i);
+                        auto* dst = dq_accum + ((query + row_query(row)) * p.h + head_begin + row_head(row)) * kHeadDim + dim;
+                        // Split windows contribute partial dQ, once per window rather than per tile.
+                        if (GroupQueries && tile_groups > 1) { atomicAdd(dst, dq_stripes[stripe](i)); }
+                        else { *dst = dq_stripes[stripe](i); }
                     }
                 }
             }
@@ -1105,10 +1126,13 @@ void launch_mma(Flash_bwd_params& p, hggcStream_t stream) {
         CHECK_CUDA_KERNEL_LAUNCH();
     };
     if constexpr (Arch == 89 && M == 16 && std::is_same_v<T, cutlass::bfloat16_t>) {
-        if (p.tile_count_semaphore && supports_query_group(p) && query_group_enabled()) {
+        bool const extended = p.seqlen_q == 1 && p.b == p.total_q && p.total_q >= 2048 && tiles >= 16;
+        if (p.tile_count_semaphore && supports_query_group(p, extended) && query_group_enabled()) {
             int device, max_smem;
             CHECK_CUDA(hggcGetDevice(&device));
             CHECK_CUDA(hggcDeviceGetAttribute(&max_smem, hggcDevAttrMaxSharedMemoryPerBlockOptin, device));
+            int64_t const pool = int64_t(p.num_pages) * p.page_size;
+            int const windows = (pool + kPairPool - 1) / kPairPool;
             auto launch_group = [&](auto group_size, auto tile_cols) {
                 constexpr int Queries = decltype(group_size)::value, Cols = decltype(tile_cols)::value;
                 constexpr int Rows = Queries == 2 ? 32 : 128;
@@ -1117,22 +1141,31 @@ void launch_mma(Flash_bwd_params& p, hggcStream_t stream) {
                 if (bytes > max_smem) { return false; }
                 auto kernel = qsa_backward_mma<T, Arch, Rows, Cols, true, true, Queries>;
                 CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-                int64_t const jobs = ((int64_t(p.total_q) + Queries - 1) / Queries) * p.h_k;
+                int64_t const groups = (int64_t(p.total_q) + kQueryPad<Queries> + Queries - 1) / Queries;
+                int64_t const jobs = groups * p.h_k * windows;
                 int blocks = launch_blocks(jobs, 1);
                 if (p.num_sm > 0 && blocks > p.num_sm) { blocks = p.num_sm; }
                 // The last claim advances past the job count. Use a static stride
                 // when those final tickets would overflow the int32 semaphore.
                 if (jobs > INT_MAX - blocks) { p.tile_count_semaphore = nullptr; }
                 int const tile_group = (Queries * p.seqlen_k + Cols - 1) / Cols;
-                kernel<<<blocks, GroupConfig::kMmaThreads, bytes, stream>>>(p, 1, tile_group, jobs, {});
+                kernel<<<blocks, GroupConfig::kMmaThreads, bytes, stream>>>(p, windows, tile_group, jobs, {});
                 CHECK_CUDA_KERNEL_LAUNCH();
                 return true;
             };
-            // Prefer 10Q when it fits. An explicit group size of 2 selects the smaller tile.
+            // For large pools, prefer aligned groups even for GQA12. Fewer
+            // distinct KV rows compensate for the unused head slots.
             char const* group_size = std::getenv("FA3_QSA_BWD_QUERY_GROUP");
-            if ((group_size == nullptr || std::strcmp(group_size, "10") == 0)
-                && launch_group(Int<10>{}, Int<64>{})) { return; }
-            if (launch_group(Int<2>{}, Int<128>{})) { return; }
+            int const ratio = p.h / p.h_k;
+            if (!group_size && (ratio != 12 || windows > 2)) {
+                if (ratio <= 8 && launch_group(Int<16>{}, Int<64>{})) { return; }
+                if (launch_group(Int<8>{}, Int<64>{})) { return; }
+            }
+            if (ratio == 12) {
+                if ((!group_size || std::strcmp(group_size, "10") == 0)
+                    && launch_group(Int<10>{}, Int<64>{})) { return; }
+                if (windows == 1 && launch_group(Int<2>{}, Int<128>{})) { return; }
+            }
         }
         auto const strides = p.k_row_stride | p.v_row_stride | p.k_head_stride | p.v_head_stride;
         auto const addresses = reinterpret_cast<uintptr_t>(p.k_ptr) | reinterpret_cast<uintptr_t>(p.v_ptr);
