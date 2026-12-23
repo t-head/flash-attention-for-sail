@@ -30,6 +30,7 @@ public:
 #ifdef USE_PPU
     struct RescaleMainloop : CollectiveMainloop {
         static constexpr bool FA4SkipRescaleO = false;
+        static constexpr bool CompensatePV = CollectiveMainloop::CanCompensatePV;
     };
     using WithRescale = FlashAttnFwdSm80<RescaleMainloop, CollectiveEpilogue_, TileScheduler_, TeamPingPong>;
 #endif
@@ -108,6 +109,7 @@ public:
 #ifdef USE_PPU
         // Carry the selected policy into mma without allocating shared memory.
         static constexpr bool FA4SkipRescaleO = CollectiveMainloop::FA4SkipRescaleO;
+        static constexpr bool CompensatePV = CollectiveMainloop::CompensatePV;
 #endif
         union {
             TensorStorage tensors;

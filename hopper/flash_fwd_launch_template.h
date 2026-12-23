@@ -223,6 +223,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using ElementS = cutlass::bfloat16_t;
 
 #ifdef USE_PPU
+#if defined(FLASHATTENTION_DISABLE_SM90)
+    // Choose the policy before tiling so only compensated kernels change their Q storage.
+    auto launch = [&](auto rescale) {
+    static constexpr bool ForceRescale = decltype(rescale)::value;
+#endif
     // Using PackGQA=true routine (using cp.aync) has impact on tiling (concerning vreg amount).
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
 #ifdef FLASHATTENTION_D256_FWD_IMPL
@@ -250,6 +255,14 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             return tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV);
 #endif
         } else {
+#if defined(FLASHATTENTION_DISABLE_SM90)
+            // Match the short-Q reduction width. Leave Q in shared memory to make
+            // room for the low probability fragment in the register file.
+            if constexpr (ForceRescale && kHeadDim == 128 && kHeadDimV == 128
+                          && !Is_QSA && !Split && !kBlockM16 && !kBlockM128) {
+                return std::tuple<int, int, int, int, bool>{64, 64, 4, 1, false};
+            }
+#endif
             return tile_size_fwd_ppu(Arch, kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element),
                 PagedKVNonTMA, Varlen, Split, Has_softcap, AppendKV, PackGQA,
                 kBlockM128, kBlockM16, kBlockN16, PagedKVAiu, Is_QSA);
@@ -380,9 +393,9 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using D256Kernel = std::conditional_t<PackGQA,
         flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, PackedScheduler>,
         flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256SingleKV>>;
-    using AttnKernel = std::conditional_t<D256Training, flash::enable_sm89<D256Kernel>, RegularAttnKernel>;
+    using DefaultKernel = std::conditional_t<D256Training, flash::enable_sm89<D256Kernel>, RegularAttnKernel>;
 #else
-    using AttnKernel = RegularAttnKernel;
+    using DefaultKernel = RegularAttnKernel;
 #endif
 
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -522,12 +535,15 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
     // Preserve the HD256 launcher's success/fallback result through the host dispatch.
-    static constexpr bool CanSkip = cute::is_same_v<Element, cutlass::bfloat16_t> && CollectiveMainloop::FA4SkipRescaleO;
-    using DefaultKernel = AttnKernel;
+    // Decode and prefill need the same probability precision even when decode already rescales.
+    static constexpr bool HasDeterministicKernel = cute::is_same_v<Element, cutlass::bfloat16_t>
+        && (CollectiveMainloop::FA4SkipRescaleO || CollectiveMainloop::CanCompensatePV)
+        && !(CollectiveMainloop::CanCompensatePV && !Split && kBlockM128);
     using RescaleKernel = std::conditional_t<Arch >= 89, flash::enable_sm89<typename DefaultKernel::WithRescale>,
                                                         flash::enable_sm80<typename DefaultKernel::WithRescale>>;
-    return BOOL_SWITCH(CanSkip && flash::bf16_skip_rescale_disabled(), ForceRescale, [&] {
-    using AttnKernel = std::conditional_t<CanSkip && ForceRescale, RescaleKernel, DefaultKernel>;
+    using AttnKernel = std::conditional_t<HasDeterministicKernel && ForceRescale, RescaleKernel, DefaultKernel>;
+#else
+    using AttnKernel = DefaultKernel;
 #endif
     typename AttnKernel::Params kernel_params = [&] {
 #ifdef USE_PPU
@@ -619,7 +635,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     }
     CHECK_CUDA_KERNEL_LAUNCH();
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
-    });
+    };
+    if constexpr (cute::is_same_v<Element, cutlass::bfloat16_t>) {
+        if (flash::bf16_skip_rescale_disabled()) { return launch(std::true_type{}); }
+    }
+    return launch(std::false_type{});
 #endif
 }
 
@@ -628,6 +648,14 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static_assert(sizeof(T) == 2 || sizeof(T) == 1, "Only 16bit and 8bit are supported");
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    // The second PV product spills on 128-row tiles. Use the ordinary 64-row
+    // prefill kernel for compensated, single-split HD128. Leave decode alone.
+    bool const compact_pv = kHeadDim == 128 && kHeadDimV == 128 && !Split && !Is_QSA
+        && cute::is_same_v<T, cutlass::bfloat16_t> && flash::bf16_skip_rescale_disabled();
+#else
+    constexpr bool compact_pv = false;
+#endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
     if constexpr (Arch == 89 && cute::is_same_v<T, cutlass::bfloat16_t>
                   && !Is_QSA && !Split && !Has_softcap
@@ -674,7 +702,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
         if constexpr (PagedKVNonTMA) {
 #if !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
     && !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
-            if (should_use_hd128_paged_team(params)) {
+            if (!compact_pv && should_use_hd128_paged_team(params)) {
                 run_flash_fwd<89, 128, 128, 1, T, T, true /*Is_causal*/, false /*Is_local*/, false, true /*Varlen*/,
                     true /*PagedKV*/, true /*PagedKVAiu*/, 16 /*kBlockNPagedPerAiuLoad*/,
                     false, false, false /*PackGQA*/, false /*Split*/, false, true /*kBlockM128*/,
@@ -683,7 +711,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
             }
 #endif
         } else {
-            if (should_use_hd128_team(params)) {
+            if (!compact_pv && should_use_hd128_team(params)) {
                 CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
                     run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, true /*Varlen*/,
                         false, false, 1, false, false, false, false, false, true /*kBlockM128*/,
@@ -730,7 +758,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                         CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
 #ifdef USE_PPU
-                            KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
+                            KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128 && !compact_pv, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
 #if USE_AIU
                                 if constexpr (PagedKVNonTMA) {
                                     // The AIU bulk load reads one table entry per 16-column group and
