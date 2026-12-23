@@ -129,31 +129,42 @@ public:
     using typename Base::WorkTileInfo;
     static dim3 get_grid_shape(Params const& p, int num_sm) {
         int64_t const total = int64_t(p.num_batch) * p.num_head;
-        int64_t const cap = total > 16384 ? int64_t(num_sm) * 16 : int64_t(num_sm) * 4;
-        return {uint32_t(total < cap ? total : cap), 1, 1};
+        return {uint32_t(total < num_sm ? total : num_sm), 1, 1};
     }
+
+    // Stripe complete waves across four slots per CU. Keep the last partial wave contiguous.
+    CUTLASS_DEVICE WorkTileInfo tile_at(Params const& p, int count, int wave) const {
+        int const total = count * p.num_head;
+        int const width = int(gridDim.x);
+        int const wave_start = wave * width;
+        int slot = int(blockIdx.x);
+        if (width % 4 == 0 && total - wave_start >= width) {
+            int const units = width / 4;
+            slot = (slot % units) * 4 + slot / units;
+        } else if (width % 2 == 0 && total - wave_start >= width) {
+            int const units = width / 2;
+            slot = (slot % units) * 2 + slot / units;
+        }
+        int const linear = wave_start + slot;
+        if (count <= 0 || linear >= total) { return {0, p.num_head, -1, 0}; }
+        int const mapped = p.qhead_per_khead >= 12 && (wave & 1)
+            ? wave_start + min(width, total - wave_start) - 1 - slot : linear;
+        return {0, mapped / count, count - 1 - mapped % count, 0};
+    }
+
     template<bool IsProducerWarp=false>
     CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
-        int const count = __ldg(p.num_splits_dynamic_ptr);
-        int const linear = int(blockIdx.x);
-        if (count <= 0 || linear >= count * p.num_head) { return {0, 0, -1, 0}; }
-        int const head = linear / count;
-        int const group = linear - head * count;
-        return {0, head, group, 0};
+        return tile_at(p, __ldg(p.num_splits_dynamic_ptr), 0);
     }
     template<bool IsProducerWarp=false>
     CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& previous) const {
         __syncthreads();
         int const count = __ldg(p.num_splits_dynamic_ptr);
-        if (count <= 0) { return {0, p.num_head, -1, 0}; }
-        int const linear = previous.bidh * count + previous.bidb + int(gridDim.x);
-        if (linear >= count * p.num_head) { return {0, p.num_head, -1, 0}; }
-        int const head = linear / count;
-        int const group = linear - head * count;
-        return {0, head, group, 0};
+        int const linear = previous.bidh * count + count - 1 - previous.bidb;
+        return tile_at(p, count, linear / int(gridDim.x) + 1);
     }
 };
-template<int BlockM, bool Reverse=false>
+template<int BlockM, bool Reverse=false, bool NextTileSyncs=false>
 class QsaRunTileScheduler : public SingleTileScheduler<true, false, true, BlockM> {
     using Base = SingleTileScheduler<true, false, true, BlockM>;
     int* smem_sched;
@@ -170,7 +181,7 @@ public:
     static dim3 get_grid_shape(Params const& p, int num_sm) {
         if (p.tile_count_semaphore) {
             int64_t const total = int64_t(p.num_blocks + p.num_batch) * p.num_head;
-            int64_t const cap = int64_t(num_sm);
+            int64_t const cap = int64_t(num_sm) * (BlockM == 64 ? 4 : 1);
             return {uint32_t(total < cap ? total : cap), 1, 1};
         }
         return {uint32_t(p.num_blocks + p.num_batch), uint32_t(p.num_head), 1};
@@ -220,7 +231,8 @@ public:
         }
         __syncthreads();
         int const linear = *smem_sched;
-        __syncthreads();
+        // Opted-in mainloops synchronize before reusing the overlapping storage.
+        if constexpr (!NextTileSyncs) { __syncthreads(); }
         return decode_linear(p, linear);
     }
 };
