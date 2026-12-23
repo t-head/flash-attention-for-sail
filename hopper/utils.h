@@ -438,7 +438,7 @@ template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
          int PrefetchB=1,
 #endif
 #ifdef USE_PPU
-         bool PrefetchSerpentine=false,
+         bool PrefetchAB=false, bool Serpentine=PrefetchAB,
 #endif
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
@@ -470,14 +470,14 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
         }
 #endif
-        if constexpr (PrefetchSerpentine) {
+        if constexpr (PrefetchAB) {
             static_assert(!A_in_regs && !B_in_regs && !SwapAB);
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
             cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
         }
         #pragma unroll
         for (int i = 0; i < size<2>(tCrA); ++i) {
-            if constexpr (PrefetchSerpentine) {
+            if constexpr (PrefetchAB) {
                 if (i + 1 < size<2>(tCrA)) {
                     cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1));
                     cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
@@ -504,12 +504,12 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             if constexpr (PrefetchB == 2) { __ppu_sched_bound(); }
 #endif
-            if constexpr (PrefetchSerpentine) {
+            if constexpr (PrefetchAB) {
                 __ppu_sched_bound();
                 for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
                     for_each(make_int_sequence<decltype(size<2>(acc))::value>{}, [&](auto n) {
                         // Alternate direction across rows to reuse the last B fragment.
-                        constexpr int col = (decltype(m)::value % 2)
+                        constexpr int col = Serpentine && (decltype(m)::value % 2)
                             ? decltype(size<2>(acc))::value - 1 - decltype(n)::value : decltype(n)::value;
                         cute::gemm(tiled_mma, tCrA(_, m, i), tCrB(_, Int<col>{}, i), acc(_, m, Int<col>{}));
                     });
@@ -596,7 +596,11 @@ CUTLASS_DEVICE void gemm_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tensor2 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+template<
+#ifdef USE_PPU
+         bool ColumnStripe=false, bool PrefetchB=false,
+#endif
+         typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
          typename TiledMma, typename TiledCopy, typename ThrCopy>
 CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsB,
                                  TiledMma tiled_mma, TiledCopy smem_tiled_copy_B,
@@ -607,12 +611,40 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
     Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
     CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // N
 #ifdef USE_PPU
+    if constexpr (PrefetchB) {
+        static_assert(!ColumnStripe);
+        cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
+        #pragma unroll
+        for (int i = 0; i < size<2>(tCrA); ++i) {
+            if (i + 1 < size<2>(tCrA)) {
+                cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
+            }
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    } else {
     #pragma hggc mmatiestrictly
     {
     #pragma unroll
     for (int i = 0; i < size<2>(tCrA); ++i) {
-        cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
-        cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        if constexpr (ColumnStripe) {
+            // Consume the V columns covered by each shared-memory copy together.
+            constexpr int copies = decltype(size<1>(tCrB_copy_view))::value;
+            constexpr int columns = decltype(size<2>(acc))::value;
+            static_assert(columns % copies == 0);
+            for_each(make_int_sequence<copies>{}, [&](auto group) {
+                cute::copy(smem_tiled_copy_B, tCsB(_, group, i), tCrB_copy_view(_, group, i));
+                for_each(make_int_sequence<columns / copies>{}, [&](auto part) {
+                    constexpr int col = decltype(group)::value * (columns / copies) + decltype(part)::value;
+                    for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
+                        cute::gemm(tiled_mma, tCrA(_, m, i), tCrB(_, Int<col>{}, i), acc(_, m, Int<col>{}));
+                    });
+                });
+            });
+        } else {
+            cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    }
     }
     }
 #else
