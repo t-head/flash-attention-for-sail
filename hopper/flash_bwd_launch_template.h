@@ -168,15 +168,23 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         CHECK_CUDA_KERNEL_LAUNCH();
     };
     auto launch_preprocess = [&](auto clear_dq) {
+        if constexpr (MainloopSm80::DirectRowStats) {
+            // Bounded HD256 calls guarantee aligned O/dO and an exact V dimension.
+            // A dense grid of complete Q tiles needs no row or column predicates.
+            if (!is_varlen_q && params.seqlen_q % kBlockM == 0) {
+                prepare_with(clear_dq, std::true_type{});
+                return;
+            }
+        }
         prepare_with(clear_dq, std::false_type{});
     };
-    if constexpr (D256Batched) {
+    if constexpr (D256Batched || (MainloopSm80::DirectRowStats && !OrderedD256)) {
         // The first K tile initializes every Q tile when the full query
         // sequence has visible keys. Clear scratch if this cannot be proven.
         bool const first_tile_covers_rows = is_varlen_q
             ? params.cu_seqlens_q == params.cu_seqlens_k
             : params.seqlen_q <= params.seqlen_k;
-        if (first_tile_covers_rows) { launch_preprocess(std::false_type{}); }
+        if (first_tile_covers_rows && (D256Batched || params.seqlen_k <= kBlockN)) { launch_preprocess(std::false_type{}); }
         else { launch_preprocess(std::true_type{}); }
     } else if constexpr (StripedD256) {
         // The first stripe computes dot(O, dO) and base-2 LSE for every row in this head group.
@@ -227,7 +235,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV, UseSwizzledDkvAccum>,
         CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads,
              Varlen, Deterministic && !OrderedD256, UseSwizzledDkvAccum,
-             OrderedD256, !ParallelD256>
+             OrderedD256, !ParallelD256, PackedD256>
     >;
     using KernelEpilogue = CollectiveEpilogue;
     // The pipelined atomic path has no K-order dependency. Interleave

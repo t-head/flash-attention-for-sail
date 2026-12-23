@@ -2565,16 +2565,18 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && int64_t(std::max(total_q_padded_rounded, total_k_padded_rounded)) * head_size_rounded <= INT_MAX
         && int64_t(batch_size) * num_heads <= INT_MAX / std::max(1, seqlen_k_rounded / kBlockN)
         && aligned(dq) && aligned(dk) && aligned(dv);
-    // A single KV tile with no padding has no overlap to exploit. With
-    // full attention, independent KV groups can also cover the machine
-    // without turning the fixed grid into a guarded, interleaved launch.
+    int const k_tiles = seqlen_k / kBlockN;
+    // Single-contributor dQ can skip the initial clear and atomic updates.
+    // With multiple Q tiles and enough independent KV groups, an aligned
+    // full-attention grid can cover the machine without interleaving.
     int const workers = std::clamp<int64_t>(int64_t(dprops->multiProcessorCount) - sm_margin,
                                             1, D256PackedBwdPlan::MaxCtas);
     int64_t const independent = int64_t(batch_size) * num_heads_k;
     bool const aligned_grid = !is_varlen && seqlen_q % kBlockM == 0 && seqlen_k % kBlockN == 0;
     bool const native_grid = aligned_grid && independent * 2 >= workers
+        && k_tiles > 1
         && (seqlen_q / kBlockM <= 2 || (deterministic && !is_causal
-            && int64_t(seqlen_k / kBlockN) * (seqlen_k / kBlockN) < 16LL * workers));
+            && int64_t(k_tiles) * k_tiles < 16LL * workers));
     bool const d256_training = eligible_d256 && !native_grid;
     if (d256_training) {
         for (auto* t : {&q, &k, &v, &dout, &out}) {
@@ -2707,8 +2709,12 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
             int64_t const chains = std::min<int64_t>(independent, workers);
             bool const amortized = !is_varlen_q
                 && score_tiles >= workers * (replay_cost * passes + chain_cost * chains);
+            // In a dense causal wave, advancing one K tile on each active
+            // chain is already independent work. Count those tiles once
+            // before charging the replay cost of splitting the remaining K.
+            int64_t const split_tiles = live_n * heads - (!is_varlen_q && is_causal ? chains : 0);
             if (depth * depth < 16LL * workers
-                || (!amortized && live_n * heads < std::max<int64_t>(3, passes * 2) * workers)
+                || (!amortized && split_tiles < std::max<int64_t>(3, passes * 2) * workers)
                 || live_n < int64_t(sequences) * heads * 2
                 || (independent >= workers && depth * heads < 3LL * workers)
                 || (heads == 1 && live_n < 4LL * workers)
@@ -2734,8 +2740,15 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     }
     if (num_heads_k != num_heads && regular_scratch) {  // MQA / GQA
         if (!is_varlen) {
-            dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
-            dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
+            // For dense self-attention every K tile has a visible query.
+            // In the ordered pipeline the first Q head initializes both planes.
+            if (d256_training && deterministic && seqlen_q == seqlen_k) {
+                dk_accum = torch::empty({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
+                dv_accum = torch::empty_like(dk_accum);
+            } else {
+                dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
+                dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
+            }
         } else {
             dk_accum = torch::zeros({num_heads_k, total_k_padded_rounded, head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({num_heads_k, total_k_padded_rounded, head_size_v_rounded}, opts.dtype(at::kFloat));

@@ -2055,7 +2055,8 @@ struct CollectiveMainloopBwdSm80 {
         constexpr int DqTileElements = kBlockM * kHeadDim;
         constexpr int owned_row_stride = DqTileElements;
         int64_t current_dq_offset = 0;
-        bool first_dq_in_partition = false;
+        // A single K tile owns all of its dQ contributions even without a semaphore.
+        bool first_dq_in_partition = seqlen_info.seqlen_k <= kBlockN;
         if constexpr (ParallelD256) {
             int const part = get<3>(block_coord);
             auto const* group = &params.pack_plan->groups[bidb * get<2>(params.shape_Q) + bidh];

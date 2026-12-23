@@ -431,7 +431,7 @@ namespace d256_bwd {
 template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
 #ifdef FLASHATTENTION_D256_BWD
           int NumEpilogueThreads_, bool Varlen_, bool Deterministic, bool D256Cvt=false,
-          bool UniqueKVOwner=false, bool LocalKVAccum=true>
+          bool UniqueKVOwner=false, bool LocalKVAccum=true, bool FirstHeadStore=false>
 #else
           int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
 #endif
@@ -604,10 +604,16 @@ struct CollectiveEpilogueBwdGQA {
                     int const dst = !Use_CVT_SWZL_LD ? i
                         : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                                            : cvt_swzl_acc_permute_index(i);
-                    if constexpr (UniqueKVOwner && !decltype(add)::value) { output(dst) = values(i); }
+                    if constexpr ((UniqueKVOwner || FirstHeadStore) && !decltype(add)::value) { output(dst) = values(i); }
                     else { atomicAdd(&output(dst), values(i)); }
                 }
             };
+            if constexpr (FirstHeadStore) {
+                // Only the first ordered head owns the entire K/V tile.
+                // Successors wait for its CTA release before adding to it.
+                static_assert(Deterministic && !UniqueKVOwner);
+                if (bidh_idx_in_group != 0) { return publish(cute::true_type{}); }
+            }
             if constexpr (UniqueKVOwner && !LocalKVAccum) {
                 if (bidh == 0 && params.accumulate_kv) {
                     publish(cute::true_type{});

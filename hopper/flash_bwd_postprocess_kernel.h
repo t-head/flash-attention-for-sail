@@ -121,8 +121,16 @@ public:
     static_assert(!Defer_CVT_HeaddimSwap || (kGmemElemsPerLoad == 8 && kGmemThreadsPerRow == 32),
                   "Defer_CVT_HeaddimSwap assumes 8 elements per thread and 32 threads per row");
 
+#ifdef FLASHATTENTION_D256_BWD
+    // Unsplit SM89 accumulators already use fragment-major order. Each warp
+    // can read a contiguous stripe straight into its MMA registers.
+    static constexpr bool DirectFragment = ArchTag::kMinComputeCapability == 89
+        && kHeadDim == 256 && kNThreads == 512 && !OrderedDq;
+#else
+    static constexpr bool DirectFragment = false;
+#endif
     struct CUTE_ALIGNAS(128) SharedStorage {
-        cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+        cute::array_aligned<ElementAccum, (DirectFragment ? 1 : cute::cosize_v<SmemLayoutdQaccum>)> smem_dqacc;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
 #ifndef FLASHATTENTION_DISABLE_SM90
         alignas(16) cutlass::arch::ClusterTransactionBarrier barrier_dQaccum;
@@ -248,7 +256,7 @@ public:
                 destination[thread_idx + i * kNThreads] = sum[i];
             }
             __syncthreads();
-        } else {
+        } else if constexpr (!DirectFragment) {
             Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                           params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
             int const accum_offset = seqlen_info.offset_padded;
@@ -329,7 +337,16 @@ public:
         // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(taccdQrdQaccum); }
         CUTE_STATIC_ASSERT_V(size(taccdQrdQaccum) == size(tdQsdQaccum));
         Tensor tdQrdQaccum = s2r_thr_copy_dQaccum.retile_D(taccdQrdQaccum);
-        cute::copy(s2r_tiled_copy_dQaccum, tdQsdQaccum, tdQrdQaccum);
+#ifdef FLASHATTENTION_D256_BWD
+        if constexpr (DirectFragment) {
+            auto const* src = params.ptr_dQaccum + int64_t(bidh) * get<1>(params.stride_dQaccum)
+                + int64_t(is_varlen ? 0 : bidb) * get<2>(params.stride_dQaccum)
+                + (int64_t(seqlen_info.offset_padded) + m_block * kBlockM) * kHeadDim;
+            #pragma unroll
+            for (int i = 0; i < size(tdQrdQaccum); ++i) { tdQrdQaccum(i) = src[thread_idx + i * kNThreads]; }
+        } else
+#endif
+        { cute::copy(s2r_tiled_copy_dQaccum, tdQsdQaccum, tdQrdQaccum); }
         #pragma unroll
         for (int i = 0; i < size(taccdQrdQaccum); ++i) { taccdQrdQaccum(i) *= params.softmax_scale; }
         // Convert tdQrdQ from fp32 to fp16
