@@ -261,62 +261,6 @@ struct CollectiveMainloopFwdSm80 {
         && kHeadDim == 128 && kHeadDimV == 128 && !Is_QSA;
     static constexpr bool CompensatePV = false;
 
-    // Consume one V column fragment for both products before advancing.
-    // Accumulate both products into the same FP32 output fragment.
-    template <typename Output, typename Scores, typename P, typename V, typename SmemV,
-              typename Mma, typename CopyV, typename ThrCopyV>
-    CUTLASS_DEVICE static void compensated_pv(Output& output, Scores const& scores,
-            P const& p, V& v, SmemV const& smem_v, Mma mma, CopyV copy_v, ThrCopyV thread_copy_v) {
-        auto residual = make_fragment_like(p);
-        constexpr int count = decltype(size(scores))::value;
-        CUTE_STATIC_ASSERT_V(size(scores) == size(p));
-        if constexpr (ArchTag::kMinComputeCapability >= 89) {
-            #pragma unroll
-            for (int i = 0; i < count; ++i) {
-                residual.data()[i] = Element(scores.data()[i] - float(p.data()[i]));
-            }
-        } else {
-            // SM80 rearranges values across lanes during convert_acc.
-            // Subtract in score order, then convert the low part identically.
-            cutlass::Array<float, count> low;
-            #pragma unroll
-            for (int i = 0; i < count; ++i) {
-                float const x = scores.data()[i];
-                low[i] = x - float(Element(x));
-            }
-            auto packed = NumericArrayConverterPPU<Element, float, count>{}(low);
-            #pragma unroll
-            for (int i = 0; i < count; ++i) { residual.data()[i] = packed[i]; }
-        }
-        auto v_copy = thread_copy_v.retile_D(v);
-        CUTE_STATIC_ASSERT_V(size<1>(v_copy) == size<2>(output));
-        #pragma unroll
-        for (int n = 0; n < size<2>(output); ++n) {
-            auto dst = output(_, _, n);
-            #pragma hggc mmatiestrictly
-            {
-                #pragma unroll
-                for (int k = 0; k < size<2>(p); ++k) {
-                    if constexpr (PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad) {
-                        // AIU pages are stored as groups of 16-key fragments inside each V cube.
-                        constexpr int cols = decltype(size<1>(v))::value / (kHeadDimV / kBlockKGmem);
-                        constexpr int rows = kBlockNPagedPerAiuLoad / 16;
-                        auto page = make_tensor(smem_v.data() + (n / cols) * kBlockN * kBlockKGmem
-                            + (k / rows) * kBlockNPagedPerAiuLoad * kBlockKGmem, smem_v.layout());
-                        cute::copy(copy_v, page(_, n % cols, k % rows), v_copy(_, n, k));
-                    } else {
-                        cute::copy(copy_v, smem_v(_, n, k), v_copy(_, n, k));
-                    }
-                    #pragma unroll
-                    for (int m = 0; m < size<1>(output); ++m) {
-                        cute::gemm(mma, p(_, m, k), v(_, n, k), dst(_, m));
-                        cute::gemm(mma, residual(_, m, k), v(_, n, k), dst(_, m));
-                    }
-                }
-            }
-        }
-    }
-
     // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
     // with FA4SkipRescaleO it is 1-4% slower on windowed training shapes.
     static constexpr bool FA4SkipRescaleO = !Is_FP8 && !(Is_QSA && ArchTag::kMinComputeCapability == 80) && (
@@ -2108,8 +2052,46 @@ struct CollectiveMainloopFwdSm80 {
             } else
 #endif
             if constexpr (SharedStorage::CompensatePV) {
-                compensated_pv(tOrO, tSrS, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0),
-                               tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                // The high and low parts must have identical register layouts.
+                // SM80 permutes lanes during conversion, so subtract before packing.
+                auto low = make_fragment_like(tOrP);
+                constexpr int count = decltype(size(tSrS))::value;
+                CUTE_STATIC_ASSERT_V(size(tSrS) == size(tOrP));
+                cutlass::Array<float, count> diff;
+                #pragma unroll
+                for (int i = 0; i < count; ++i) {
+                    float const x = tSrS.data()[i];
+                    if constexpr (ArchTag::kMinComputeCapability >= 89) {
+                        low.data()[i] = Element(x - float(tOrP.data()[i]));
+                    } else {
+                        diff[i] = x - float(Element(x));
+                    }
+                }
+                if constexpr (ArchTag::kMinComputeCapability < 89) {
+                    auto packed = NumericArrayConverterPPU<Element, float, count>{}(diff);
+                    #pragma unroll
+                    for (int i = 0; i < count; ++i) { low.data()[i] = packed[i]; }
+                }
+                auto smem_v = tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0);
+                auto view = smem_thr_copy_V.retile_D(tOrV);
+                // Reuse each V slice for both products. Other output columns are independent.
+                #pragma unroll
+                for (int k = 0; k < size<2>(tOrP); ++k) {
+                    if constexpr (PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad) {
+                        constexpr int cols = decltype(size<1>(tOrV))::value / (kHeadDimV / kBlockKGmem);
+                        constexpr int rows = kBlockNPagedPerAiuLoad / 16;
+                        #pragma unroll
+                        for (int n = 0; n < size<1>(tOrV); ++n) {
+                            auto page = make_tensor(smem_v.data() + (n / cols) * kBlockN * kBlockKGmem
+                                + (k / rows) * kBlockNPagedPerAiuLoad * kBlockKGmem, smem_v.layout());
+                            cute::copy(smem_tiled_copy_V, page(_, n % cols, k % rows), view(_, n, k));
+                        }
+                    } else {
+                        cute::copy(smem_tiled_copy_V, smem_v(_, _, k), view(_, _, k));
+                    }
+                    cute::gemm(tiled_mma, tOrP(_, _, k), tOrV(_, _, k), tOrO);
+                    cute::gemm(tiled_mma, low(_, _, k), tOrV(_, _, k), tOrO);
+                }
             } else if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
                 // FIXME: Prefetching four V fragments reduced BF16 D192/V128 page16 latency by about 1%.
                 flash::gemm_rs_sm80_kv_paged_aiu<kBlockN, kBlockNPagedPerAiuLoad, kHeadDimV, kBlockKGmem>(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
