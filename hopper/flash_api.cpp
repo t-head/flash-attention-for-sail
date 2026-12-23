@@ -140,6 +140,19 @@ int adjust_num_splits(int num_splits_in, Flash_fwd_params const& params) {
 namespace hllm_fa3 {
 #endif // FA3_HLLM_BUILD
 
+#ifdef FLASHATTENTION_HAS_D256_FWD
+// AIU stores a signed 32-bit row stride and converts it to bytes before widening.
+// Both the team and regular kernels use this descriptor. Only copy unsafe views.
+static void normalize_d256_input(at::Tensor& t) {
+    constexpr int64_t max_stride = std::numeric_limits<int>::max() / sizeof(at::BFloat16);
+    if (t.stride(-3) > max_stride || reinterpret_cast<uintptr_t>(t.data_ptr()) % 16
+            || t.stride(-3) % 8 || t.stride(-2) % 8 || (t.dim() == 4 && t.stride(0) % 8)) {
+        t = t.clone(at::MemoryFormat::Contiguous);
+        TORCH_CHECK(t.stride(-3) <= max_stride, "HD256 row stride exceeds the AIU byte stride limit");
+    }
+}
+#endif
+
 void set_params_fprop(Flash_fwd_params &params,
                       // sizes
                       const size_t b,
@@ -1416,6 +1429,14 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         softmax_lse.fill_(-std::numeric_limits<float>::infinity());
     }
 
+#ifdef FLASHATTENTION_HAS_D256_FWD
+    if (head_size == 256 && head_size_v == 256 && q.scalar_type() == at::kBFloat16
+            && is_sm89 && !paged_KV && !k_new_ && !v_new_) {
+        normalize_d256_input(q);
+        normalize_d256_input(k);
+        normalize_d256_input(v);
+    }
+#endif
     Flash_fwd_params params;
     set_params_fprop(params,
                      batch_size,
@@ -1718,6 +1739,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         : ((params.is_causal && !is_varlen) || (is_varlen && params.num_splits > 1));
 #endif
     bool qsa_without_scheduler_metadata = false;
+    bool defer_d256_batch_scheduler_zero = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     // These private QSA kernels launch each tile directly. Keep the eligibility guard
     // shared with dispatch; the optional auxiliary pointers are assigned below.
@@ -1879,12 +1901,17 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #else
     TORCH_CHECK(!prepare_only && !scheduler_workspace_.has_value(), "PPU scheduler options require PPU");
 #endif
+#ifdef FLASHATTENTION_HAS_D256_FWD
+    defer_d256_batch_scheduler_zero = flash::is_d256_training_fwd_shape(params)
+        && params.b > 1 && is_varlen_q == is_varlen_k
+        && params.is_causal && params.num_splits == 1 && !use_dynamic_split && !params.is_qsa;
+#endif
     if ((scheduler_needs_semaphore || use_dynamic_split) && !qsa_without_scheduler_metadata && !using_prepared_plan) {
 #ifdef USE_PPU
         int metadata_size = int(scheduler_needs_semaphore) * 32 + int(use_dynamic_split) * (params.b + 1);
         params.skip_scheduler_metadata_computation = false;
         tile_count_semaphore = torch::empty({metadata_size}, opts.dtype(torch::kInt32));
-        tile_count_semaphore.zero_();
+        if (!defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
 #else
         int metadata_size = int(scheduler_needs_semaphore) + int(use_dynamic_split) * params.b;
         params.skip_scheduler_metadata_computation = scheduler_metadata_.has_value();
@@ -2120,7 +2147,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
-        bool launched_union = false;
+        bool launched = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
         if (can_union && run_qsa_union_supported(params)) {
             int const requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
@@ -2130,14 +2157,24 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             flash::QsaUnionWorkspaceLayout layout(params, requests);
             auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
             run_qsa_union_pipeline(params, loc, requests, workspace.data_ptr(), layout, stream);
-            launched_union = true;
+            launched = true;
         }
 #endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
-        bool const launched_tail = !launched_union && num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream);
-        if (!launched_tail)
+        launched = launched || (num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream));
 #endif
-        { if (!launched_union) { run_mha_fwd(params, stream); } }
+#ifdef FLASHATTENTION_HAS_D256_FWD
+        // The four-team single-tile grid cannot honor a reduced CU budget.
+        // Its unpacked layout takes precedence over automatic PackGQA selection.
+        if (!launched && flash::is_d256_training_fwd_shape(params)
+                && sm_margin == 0 && !pack_gqa_.value_or(false)) {
+            launched = try_d256_training_fwd(params, stream);
+        }
+#endif
+        if (!launched) {
+            if (defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
+            run_mha_fwd(params, stream);
+        }
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16

@@ -53,6 +53,8 @@ DISABLE_CLUSTER = os.getenv("FLASH_ATTENTION_DISABLE_CLUSTER", ("TRUE" if USE_PP
 ENABLE_QSA = os.getenv("FLASH_ATTENTION_ENABLE_QSA", "TRUE") == "TRUE"
 # Set FLASH_ATTENTION_ENABLE_DECOUPLED=FALSE to disable the large-tile BF16 path.
 ENABLE_DECOUPLED = os.getenv("FLASH_ATTENTION_ENABLE_DECOUPLED", "TRUE") == "TRUE"
+# Opt in to the HD128 team speculative max-skip softmax fast path.
+ENABLE_HD128_SOFTMAX_SKIP = os.getenv("FLASH_ATTENTION_ENABLE_HD128_SOFTMAX_SKIP", "FALSE") == "TRUE"
 DISABLE_HDIM64 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM64", "FALSE") == "TRUE"
 DISABLE_HDIM96 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM96", "FALSE") == "TRUE"
 DISABLE_HDIM128 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM128", "FALSE") == "TRUE"
@@ -145,6 +147,7 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_VARLEN"] if DISABLE_VARLEN else [])
         + (["-DFLASHATTENTION_ENABLE_QSA"] if ENABLE_QSA else [])
         + (["-DFLASHATTENTION_ENABLE_DECOUPLED=1"] if ENABLE_DECOUPLED and not DISABLE_SM89 else [])
+        + (["-DFLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP"] if ENABLE_HD128_SOFTMAX_SKIP and not DISABLE_SM89 else [])
         + (["-DFLASHATTENTION_ENABLE_D256_TRAINING_BWD"] if ENABLE_D256_TRAINING_BWD else [])
         + (["-DFLASHATTENTION_QSA_FP8"] if ENABLE_QSA_FP8 else [])
         + (["-DFLASHATTENTION_DISABLE_CLUSTER"] if DISABLE_CLUSTER else [])
@@ -154,6 +157,7 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_HDIM192"] if DISABLE_HDIM192 else [])
         + (["-DFLASHATTENTION_DISABLE_HDIM256"] if DISABLE_HDIM256 else [])
         + (["-DFLASHATTENTION_DISABLE_SM8x"] if DISABLE_SM8x else [])
+        + (["-DFLASHATTENTION_PPU_SM89"] if USE_PPU and not DISABLE_SM89 else [])
         + ["-DFLASHATTENTION_DISABLE_SM86"]
         + (["-DFLASHATTENTION_DISABLE_SM90"] if DISABLE_SM90 else [])
         + (["-DFLASHATTENTION_ENABLE_VCOLMAJOR"] if ENABLE_VCOLMAJOR else [])
@@ -246,7 +250,7 @@ if not SKIP_CUDA_BUILD:
             include_dirs=include_dirs,
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
-                "cxx": ["-O3", "-std=c++17", "-DPy_LIMITED_API=0x03090000"] + feature_args,
+                "cxx": ["-O3", "-DPy_LIMITED_API=0x03090000"] + feature_args,
             },
             py_limited_api=True,
         )
