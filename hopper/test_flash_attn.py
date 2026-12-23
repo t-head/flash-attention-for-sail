@@ -1235,7 +1235,7 @@ def test_flash_attn_hd96_backward_padded_head_dim(d, dv, causal, varlen, kv_head
     klens = [151, 95] if varlen else [151]
 
     def make_input(shape):
-        if shape[-1] == 72:
+        if shape[-1] in (72, 80):
             # Poison the extra stride so a read past the logical head dimension is visible.
             storage = torch.full((*shape[:-1], shape[-1] + 16), float("nan"), device="cuda", dtype=dtype)
             value = storage[..., :shape[-1]]

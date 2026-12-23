@@ -195,6 +195,8 @@ CUTLASS_DEVICE void copy_cvt_piece(Element* smem, Element const* gmem, Descripto
 // View a prefix of a flat fragment mode without changing its backing storage.
 template <int N, int Mode, class T>
 CUTLASS_DEVICE decltype(auto) bwd_take_first(T&& t) {
+    static_assert(std::is_lvalue_reference_v<T>,
+                  "bwd_take_first only supports lvalue references to prevent dangling views");
     using TT = std::remove_cv_t<std::remove_reference_t<T>>;
     constexpr int S = decltype(size<Mode>(t.layout()))::value;
     static_assert(N >= 1 && N <= S);
