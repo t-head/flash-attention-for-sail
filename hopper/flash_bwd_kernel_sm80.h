@@ -229,9 +229,22 @@ public:
         scheduler.init_consumer();
 
         int warp_idx = cutlass::canonical_warp_idx_sync();
+#ifdef FLASHATTENTION_D256_BWD
+        auto first_tile = [&]() {
+            if constexpr (CollectiveMainloop::PlainOrdered && CollectiveMainloop::GroupDq) {
+                return scheduler.get_unshifted_work(params.scheduler);
+            } else {
+                return warp_idx == 0 ? scheduler.template get_initial_work</*IsProducerWarp=*/true>(params.scheduler) : scheduler.template get_initial_work</*IsProducerWarp=*/false>(params.scheduler);
+            }
+        };
+        CUTLASS_PRAGMA_NO_UNROLL
+        #pragma clang loop licm(disable)
+        for (auto work_tile_info = first_tile();
+#else
         CUTLASS_PRAGMA_NO_UNROLL
         #pragma clang loop licm(disable)
         for (auto work_tile_info = warp_idx == 0 ? scheduler.template get_initial_work</*IsProducerWarp=*/true>(params.scheduler) : scheduler.template get_initial_work</*IsProducerWarp=*/false>(params.scheduler);
+#endif
              work_tile_info.is_valid(params.scheduler);
              work_tile_info = warp_idx == 0 ? scheduler.template get_next_work</*IsProducerWarp=*/true>(params.scheduler, work_tile_info) : scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
 

@@ -56,12 +56,31 @@ struct D256OrderedPartitionScheduler : flash::SingleTileBwdGroupScheduler<true, 
         return p.num_blocks <= 65535 ? dim3(p.num_batch, p.num_head, p.num_blocks)
                                     : dim3(p.num_blocks, p.num_head, p.num_batch);
     }
-    template<bool IsProducerWarp=false>
-    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+    // Single-segment calls need no two-stream offset arithmetic.
+    CUTLASS_DEVICE WorkTileInfo get_unshifted_work(Params const& p) const {
         bool const wide = p.num_blocks > 65535;
         int const n = wide ? blockIdx.x : blockIdx.z;
         int const b = wide ? blockIdx.z : blockIdx.x;
         int const h = blockIdx.y;
+        int const length = p.seqused ? __ld_smem(p.seqused + b)
+            : p.cu_seqlens ? __ld_smem(p.cu_seqlens + b + 1) - __ld_smem(p.cu_seqlens + b) : p.seqlen;
+        return {n, h, n * BlockN < length ? b : -1};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        bool const wide = p.num_blocks > 65535;
+        int n = wide ? blockIdx.x : blockIdx.z;
+        int b = wide ? blockIdx.z : blockIdx.x;
+        int h = blockIdx.y;
+        if (!wide && p.num_batch == 2 && p.num_blocks >= 2) {
+            int const i = 2 * n + b;
+            int const end = 2 * p.num_blocks - 2;
+            bool const other = i >= end || (i >= 2 && (i & 1));
+            int const lane = int(other) ^ 0;
+            n = i < 2 ? i : i >= end ? i - p.num_blocks
+                : (i >> 1) + (other ? -1 : 1);
+            b = lane;
+        }
         int const length = p.seqused ? __ld_smem(p.seqused + b)
             : p.cu_seqlens ? __ld_smem(p.cu_seqlens + b + 1) - __ld_smem(p.cu_seqlens + b) : p.seqlen;
         return {n, h, n * BlockN < length ? b : -1};
@@ -243,6 +262,14 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             params.seqused_q
         };
         typename PreprocessKernel::Params preprocess_params = PreprocessKernel::to_underlying_arguments(preprocess_args);
+        if constexpr (decltype(clear_dq)::value && PackedD256 && Is_causal && !Is_local
+                      && MainloopSm80::GroupDq && MainloopSm80::PackedOrderedWrites) {
+            // Device-side length checks also work with graph replay and
+            // distinct Q/K prefix arrays. Always initialize the semaphores.
+            if (params.cu_seqlens_q && params.cu_seqlens_k && !params.seqused_q && !params.seqused_k) {
+                preprocess_params.ordered_cu_k = params.cu_seqlens_k;
+            }
+        }
         dim3 grid_m(num_m_block, params.h, params.b);
         if constexpr (FusedLocalKv) {
             using Paired = FlashAttnBwdPreprocessKvGroup<PreprocessKernel, decltype(full_tile)::value>;
@@ -1393,7 +1420,14 @@ void run_d256_pipelined_bwd(Flash_bwd_params& params, hggcStream_t stream) {
     if (params.deterministic) {
         // MHA writes dK/dV directly. Only grouped heads own FP32 KV buffers and flags.
         auto launch = [&](auto gqa) {
-            if (packed || short_batch) {
+            if (packed && params.b == 1 && params.cu_seqlens_q != params.cu_seqlens_k) {
+                // Retain the 2 x 8 score grid and plain reduction order.
+                // Each input descriptor uses its own live sequence length.
+                flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
+                              true, false, false, true, true, decltype(gqa)::value,
+                              1, 2, false, false, false, 4, 2, 2, 2, false,
+                              false /*OrderedD256*/, false /*D256Batched*/, false /*CompactPack*/, true /*PackedD256*/>(params, stream);
+            } else if (packed || short_batch) {
                 flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, cutlass::bfloat16_t,
                               true, false, false, true, true, decltype(gqa)::value,
                               1, 2, false, false, false, 4, 4, 2, 2, false,

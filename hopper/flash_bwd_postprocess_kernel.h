@@ -63,6 +63,11 @@ public:
 
     static constexpr int kBlockM = get<0>(TileShape_MK{});
     static constexpr int kHeadDim = get<1>(TileShape_MK{});
+#ifdef FLASHATTENTION_D256_BWD
+    static constexpr bool PlainTile = !IsSm90 && kNThreads == 512 && kHeadDim == 256 &&
+        !OrderedDq && !FoldLocalDq && !FoldStripedKV && !LocalAccum && !ParallelDq && !dQ_swapAB;
+    static constexpr bool DirectRead = PlainTile && (kBlockM == 64 || kBlockM == 128);
+#endif
     static_assert(!IsSm90 || kNThreads % cutlass::NumThreadsPerWarpGroup == 0, "kNThreads must be a multiple of NumThreadsPerWarpGroup");
     static constexpr int NumdQWarpGgroups = kNThreads / cutlass::NumThreadsPerWarpGroup;
     using R2SLayoutAtomdQaccum = std::conditional_t<
@@ -134,7 +139,7 @@ public:
 
     struct CUTE_ALIGNAS(128) SharedStorage {
 #ifdef FLASHATTENTION_D256_BWD
-        cute::array_aligned<ElementAccum, (FoldLocalDq || DirectPackedDq) ? 0 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+        cute::array_aligned<ElementAccum, (FoldLocalDq || DirectPackedDq || DirectRead) ? 0 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
 #else
         cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
 #endif
@@ -493,6 +498,18 @@ public:
             if constexpr (!DirectPackedDq) { __syncthreads(); }
         } else if constexpr (FoldLocalDq) {
             load_local_dq();
+        } else if constexpr (DirectRead) {
+            // The producer uses one scalar per lane for each fragment index.
+            // Read that layout directly. Neighboring lanes read adjacent words.
+            constexpr int elems = kBlockM * kHeadDim;
+            static_assert(elems == kNThreads * decltype(size(tdQrdQaccum))::value);
+            auto const* tile = params.ptr_dQaccum + (!is_varlen ? bidb : 0) * get<2>(params.stride_dQaccum)
+                + int64_t(bidh) * get<1>(params.stride_dQaccum)
+                + int64_t(seqlen_info.offset_padded + m_block * kBlockM) * kHeadDim;
+            #pragma unroll
+            for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                tdQrdQaccum(i) = tile[thread_idx + i * kNThreads];
+            }
         } else {
             Tensor mdQaccum = make_tensor(make_gmem_ptr(reinterpret_cast<ElementAccum const*>(params.ptr_dQaccum)),
                                           params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
@@ -565,7 +582,7 @@ public:
 
         // Step 2: convert the FP32 fragment to fp16/bf16.
 #ifdef FLASHATTENTION_D256_BWD
-        if constexpr (!FoldLocalDq && !DirectPackedDq)
+        if constexpr (!FoldLocalDq && !DirectPackedDq && !DirectRead)
 #endif
         {
             Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(sdQaccum);

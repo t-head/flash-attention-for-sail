@@ -2582,6 +2582,10 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && (is_varlen_q
             ? is_varlen_k && (!deterministic || cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr())
             : sm_margin == 0);
+    // A single THD pair with separate offsets used the padded, plain-load
+    // mainloop. Pipeline that same reduction without assuming equal lengths.
+    bool const d256_ordered_single = deterministic && batch_size == 1 && is_varlen_q && is_varlen_k
+        && cu_seqlens_q.data_ptr() != cu_seqlens_k.data_ptr();
     bool const d256_batch = batch_size > 1 && (is_varlen_q || sm_margin == 0)
         && (!deterministic || int64_t(batch_size) * num_heads * (seqlen_k_rounded / kBlockN) <= INT_MAX);
     // Check the two-stage tile budget before choosing its workspace layout.
@@ -2589,7 +2593,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024
         && head_size == 256 && head_size_v == 256
         && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
-        && (d256_single_sequence || d256_batch)
+        && (d256_single_sequence || d256_batch || d256_ordered_single)
         && total_q > 0 && total_k > 0 && (is_causal || d256_full_pack) && softcap == 0.0;
     const auto aligned_contiguous = [](at::Tensor const& tensor) {
         // Contiguous views can have a storage offset that breaks vector-load alignment.
@@ -2599,8 +2603,12 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && aligned_contiguous(v) && aligned_contiguous(dout) && aligned_contiguous(out);
     bool const d256_training = d256_training_shape && ((is_varlen_q && d256_single_sequence) ||
         (d256_aligned_inputs && aligned_contiguous(dq) && aligned_contiguous(dk) && aligned_contiguous(dv)));
+    // The ordered single-sequence kernel also bounds each AIU descriptor
+    // by its own live Q or KV length. It needs neither a padded tail nor
+    // copies of the five input tensors. Keep its independent dQ ordering.
     bool const unpadded_d256 = d256_training && d256_aligned_inputs;
 #else
+    constexpr bool d256_ordered_single = false;
     constexpr bool d256_training = false;
     constexpr bool d256_shared_pack = false;
     constexpr bool d256_aligned_inputs = false;
@@ -2701,7 +2709,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     int64_t const ordered_rows = int64_t(d256_partitions * d256_phase_heads)
         * (chunked_d256 ? chunk_capacity : seqlen_q_rounded)
         + 2LL * (d256_phase_heads + 1) * seqlen_k_rounded;
-    bool const phased_d256 = phased_packed_d256 || (d256_training && deterministic
+    bool const phased_d256 = phased_packed_d256 || (d256_training && deterministic && !d256_ordered_single
         && (legacy_partition_budget || ordered_rows <= batched_rows + (unpadded_d256 ? saved_rows : 0))
         && (batch_size == 1 ? seqlen_q > d256_fixed_short_max_seqlen
             : (!is_varlen_q && seqlen_q == seqlen_k && seqlen_q >= d256_fixed_batched_phased_min_seqlen)));
