@@ -960,18 +960,20 @@ public:
     static dim3 get_grid_shape(Params const& p, int) { return {uint32_t(p.ctas)}; }
 
     struct WorkTileInfo {
-        int job, last_job, block, end, head, batch, part;
+        int job, last_job, block, end, head, batch, begin, dq_offset;
         CUTLASS_DEVICE bool is_valid(Params const&) const { return job < last_job; }
         CUTLASS_DEVICE auto get_block_coord(Params const&) const {
-            return cute::make_tuple(block, head, batch, part);
+            return cute::make_tuple(block, head, batch, cute::make_tuple(begin, dq_offset));
         }
     };
 
     CUTLASS_DEVICE static WorkTileInfo get_job(Params const& p, int job, int end) {
-        if (job >= end) { return {job, end, 0, 0, 0, 0, 0}; }
+        if (job >= end) { return {job, end, 0, 0, 0, 0, 0, 0}; }
         auto const* item = &p.plan->jobs[job];
-        return {job, end, __ld_smem(&item->begin_n), __ld_smem(&item->end_n),
-                __ld_smem(&item->head), __ld_smem(&item->batch), __ld_smem(&item->part)};
+        int const begin = __ld_smem(&item->begin_n);
+        return {job, end, begin, __ld_smem(&item->end_n),
+                __ld_smem(&item->head), __ld_smem(&item->batch),
+                begin, __ld_smem(&item->dq_tile_offset)};
     }
     CUTLASS_DEVICE void init_consumer() const {}
     CUTLASS_DEVICE void prefetch_next_work(Params const&, WorkTileInfo&) const {}

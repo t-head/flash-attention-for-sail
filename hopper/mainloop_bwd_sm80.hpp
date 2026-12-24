@@ -2058,11 +2058,10 @@ struct CollectiveMainloopBwdSm80 {
         // A single K tile owns all of its dQ contributions even without a semaphore.
         bool first_dq_in_partition = seqlen_info.seqlen_k <= kBlockN;
         if constexpr (ParallelD256) {
-            int const part = get<3>(block_coord);
-            auto const* group = &params.pack_plan->groups[bidb * get<2>(params.shape_Q) + bidh];
-            auto const* job = &params.pack_plan->jobs[__ld_smem(&group->first_job) + part];
-            int const begin_n = __ld_smem(&job->begin_n);
-            current_dq_offset = (int64_t(__ld_smem(&job->dq_tile_offset)) + m_block_min) * DqTileElements;
+            // The scheduler already knows this range. Reuse it across K tiles
+            // instead of following the group and job pointers on every iteration.
+            auto const [begin_n, dq_offset] = get<3>(block_coord);
+            current_dq_offset = (int64_t(dq_offset) + m_block_min) * DqTileElements;
             first_dq_in_partition = n_block == begin_n;
         }
         // The Q loops advance by one tile at a time. Derive current and deferred

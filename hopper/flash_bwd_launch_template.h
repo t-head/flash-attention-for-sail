@@ -936,17 +936,38 @@ int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int h
     return tiles * block_m;
 }
 
-static __global__ void prepare_d256_packed_bwd_plan(
-        D256PackedBwdPlan* plan, int const* cu_q, int const* cu_k, int batches, int heads, int ctas, bool causal,
-        int first_m, int end_m, int full_m, int spare_tiles) {
+// Dense lengths are host metadata. Reuse the same cuts and scratch checks
+// without running the serial planner on the device for each stripe.
+struct D256DensePlan {
+    // The resource planner requires heads^2 <= workers <= MaxCtas.
+    static constexpr int MaxHeads = [] {
+        int h = 1;
+        while ((h + 1) * (h + 1) <= D256PackedBwdPlan::MaxCtas) { ++h; }
+        return h;
+    }();
+    int cta_jobs[D256PackedBwdPlan::MaxCtas + 1];
+    D256PackedBwdPlan::Group groups[MaxHeads];
+    D256PackedBwdPlan::Job jobs[MaxHeads + D256PackedBwdPlan::MaxCtas];
+};
+
+static __global__ void install_d256_dense_plan(D256PackedBwdPlan* plan, D256DensePlan input, int heads, int ctas) {
+    auto* groups = reinterpret_cast<D256PackedBwdPlan::Group*>(plan + 1);
+    auto* jobs = reinterpret_cast<D256PackedBwdPlan::Job*>(groups + heads);
+    int const i = threadIdx.x;
+    if (i == 0) {
+        plan->groups = groups;
+        plan->jobs = jobs;
+    }
+    if (i <= ctas) { plan->cta_jobs[i] = input.cta_jobs[i]; }
+    if (i < heads) { groups[i] = input.groups[i]; }
+    if (i < input.cta_jobs[ctas]) { jobs[i] = input.jobs[i]; }
+}
+
+template <class Plan, class Length>
+static __host__ __device__ void build_d256_plan(
+        Plan* plan, Length length, int const* cu_q, int const* cu_k, int batches, int heads,
+        int ctas, bool causal, int first_m, int end_m, int spare_tiles) {
     int const groups = batches * heads;
-    plan->groups = reinterpret_cast<D256PackedBwdPlan::Group*>(plan + 1);
-    plan->jobs = reinterpret_cast<D256PackedBwdPlan::Job*>(plan->groups + groups);
-    // Read live lengths on the current stream. Independent cu_seqlens tensors
-    // can agree on one replay and have different segment boundaries on the next.
-    auto length = [&](int const* cu, int b) {
-        return cu ? __ld_smem(cu + b + 1) - __ld_smem(cu + b) : 64 * full_m;
-    };
     auto span = [&](int b, int& m, int& n, int& shift) {
         int const q = length(cu_q, b);
         int const k = cu_q == cu_k ? q : length(cu_k, b);
@@ -1007,9 +1028,31 @@ static __global__ void prepare_d256_packed_bwd_plan(
     plan->cta_jobs[ctas] = jobs;
 }
 
+static __global__ void prepare_d256_packed_bwd_plan(
+        D256PackedBwdPlan* plan, int const* cu_q, int const* cu_k, int batches, int heads, int ctas, bool causal,
+        int first_m, int end_m, int full_m, int spare_tiles) {
+    plan->groups = reinterpret_cast<D256PackedBwdPlan::Group*>(plan + 1);
+    plan->jobs = reinterpret_cast<D256PackedBwdPlan::Job*>(plan->groups + batches * heads);
+    // Read live lengths on stream. Graph replay can change every boundary.
+    auto length = [&](int const* cu, int b) {
+        return cu ? __ld_smem(cu + b + 1) - __ld_smem(cu + b) : 64 * full_m;
+    };
+    build_d256_plan(plan, length, cu_q, cu_k, batches, heads, ctas, causal, first_m, end_m, spare_tiles);
+}
+
 void prepare_d256_packed_bwd(D256PackedBwdPlan* plan, int const* cu_q, int const* cu_k,
                            int batches, int heads, int ctas, bool causal, int first_m, int end_m,
                            int full_m, int workspace_tiles, hggcStream_t stream) {
+    if (!cu_q && !cu_k && batches == 1 && heads <= D256DensePlan::MaxHeads) {
+        // Fixed batches are scheduled one KV group at a time. Passing the
+        // plan by value keeps the upload on stream, including graph capture.
+        D256DensePlan input{};
+        build_d256_plan(&input, [=](int const*, int) { return 64 * full_m; }, cu_q, cu_k,
+                        batches, heads, ctas, causal, first_m, end_m, workspace_tiles);
+        install_d256_dense_plan<<<1, 128, 0, stream>>>(plan, input, heads, ctas);
+        CHECK_CUDA_KERNEL_LAUNCH();
+        return;
+    }
     prepare_d256_packed_bwd_plan<<<1, 1, 0, stream>>>(plan, cu_q, cu_k, batches, heads, ctas, causal, first_m, end_m, full_m, workspace_tiles);
     CHECK_CUDA_KERNEL_LAUNCH();
 }

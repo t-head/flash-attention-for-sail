@@ -2749,6 +2749,11 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 dk_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_rounded}, opts.dtype(at::kFloat));
                 dv_accum = torch::zeros({batch_size, num_heads_k, seqlen_k_rounded * head_size_v_rounded}, opts.dtype(at::kFloat));
             }
+        } else if (d256_training && deterministic && cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()) {
+            // Identical packed timelines give every live KV tile a first
+            // ordered Q head. Empty segments have no gradient rows to write.
+            dk_accum = torch::empty({num_heads_k, total_k_padded_rounded, head_size_rounded}, opts.dtype(at::kFloat));
+            dv_accum = torch::empty_like(dk_accum);
         } else {
             dk_accum = torch::zeros({num_heads_k, total_k_padded_rounded, head_size_rounded}, opts.dtype(at::kFloat));
             dv_accum = torch::zeros({num_heads_k, total_k_padded_rounded, head_size_v_rounded}, opts.dtype(at::kFloat));
@@ -2910,8 +2915,14 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                         int const end = std::min(start + chunk_rows, q_limit);
                         // Retain the first plane between stripes. Empty Q segments and
                         // the not-yet-visible causal suffix must contribute zero.
-                        if ((striped && (is_varlen_q || (is_causal && start == 0)))
-                            || (params.cu_seqlens_k != params.cu_seqlens_q && start == 0)) {
+                        if (striped && !is_varlen_q && is_causal && start == 0) {
+                            // The reduction only reads the visible prefix. Later stripes
+                            // add to plane zero and overwrite all other visible planes.
+                            int64_t const first = int64_t(round_multiple(end, kBlockN)) * head_size_rounded;
+                            dk_parts[0].slice(0, first).zero_();
+                            dv_parts[0].slice(0, first).zero_();
+                        } else if ((striped && is_varlen_q)
+                                   || (params.cu_seqlens_k != params.cu_seqlens_q && start == 0)) {
                             dk_parts.slice(0, start == 0 ? 0 : 1).zero_();
                             dv_parts.slice(0, start == 0 ? 0 : 1).zero_();
                         }
