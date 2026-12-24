@@ -2642,7 +2642,19 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         && k_tiles > 1
         && (seqlen_q / kBlockM <= 2 || (deterministic && !is_causal
             && int64_t(k_tiles) * k_tiles < 16LL * workers));
-    bool const d256_training = eligible_d256 && !native_grid;
+    // With staged statistics, compacting a sparse pack trades independent
+    // sequences for a binary search per CTA. A single live tile per sequence
+    // cannot amortize it. The native ordered BF16 grid already interleaves
+    // causal sequences and avoids the additional live-prefix plan.
+    bool const single_stage = eligible_d256 && d256_bwd_single_stage();
+    bool const sparse_grid = single_stage && is_varlen_q
+        && 2LL * total_k <= int64_t(batch_size) * seqlen_k
+        && (deterministic ? is_causal && q_type == torch::kBFloat16 : total_k <= int64_t(batch_size) * kBlockN);
+    // Single-tile MHA has neither a K chain nor a grouped KV reduction.
+    // A saturated unordered grid can keep the native dense addressing.
+    bool const independent_grid = single_stage && !is_varlen && !deterministic && num_heads == num_heads_k
+        && m_blocks == 1 && n_blocks == 1 && independent >= workers;
+    bool const d256_training = eligible_d256 && !native_grid && !sparse_grid && !independent_grid;
 
     // A full fixed tile may reach vectorized preprocessing with an
     // unaligned storage offset even when its last dimension is contiguous.
@@ -2707,6 +2719,11 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
                 || (independent >= workers && depth * heads < 3LL * workers)
                 || (heads == 1 && live_n < 4LL * workers)
                 || (heads == 1 && num_heads == num_heads_k && independent * 4 >= workers)) { break; }
+            // A private dQ plane has to be read back for each split. With
+            // one Q stage, keep this traffic below one plane per eight K
+            // tiles and charge each replay for the FP32 K/V reads and writes.
+            if (single_stage && (depth * heads < 8LL * workers
+                || score_tiles < workers * replay_cost * 4 * passes)) { break; }
             limit = capacity;
             query_heads = heads;
             break;

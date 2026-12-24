@@ -301,6 +301,7 @@ struct D256OrderedBwdWorkspace {
     int pack_ctas = 0;
     int first_m = 0, end_m = 0;  // Zero end_m selects the unstriped kernel.
 };
+bool d256_bwd_single_stage();
 int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
 void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int const*, int, int, int, bool, int, int, int, int, hggcStream_t);
 void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);

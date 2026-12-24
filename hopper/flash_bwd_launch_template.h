@@ -45,6 +45,13 @@ void launch_d256_ordered_sum(float* dk, float* dv, int stride, int active, int p
 
 #ifdef FLASHATTENTION_D256_BWD
 namespace flash::d256_bwd {
+
+// Both ordered and pipelined schedules request the same shared layout.
+// Expose the compiled footprint to the cost model and check every specialization.
+using D256QPipeline = CollectiveMainloopBwdSm80<2, 1, Shape<Int<64>, Int<128>, Int<256>>,
+    cutlass::bfloat16_t, float, cutlass::arch::PPU0015, false, false, false, true, false,
+    false, false, false, 4, 4, 2, 2, false, false, false, false, false, true>;
+constexpr bool kSingleStage = sizeof(D256QPipeline::TensorStorage) > 256 * 1024;
 #endif
 
 template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
@@ -112,6 +119,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using Preferred = decltype(mainloop_for(Int<Stages>{}, Int<AtomLayoutMSdP>{}));
     using MainloopSm80 = std::conditional_t<(ScheduledD256 && sizeof(typename Preferred::TensorStorage) > 256 * 1024),
         decltype(mainloop_for(_1{}, _2{})), Preferred>;
+    static_assert(!ScheduledD256 || (MainloopSm80::kStages == 1) == kSingleStage);
 #else
     using MainloopSm80 = flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
         Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
@@ -833,6 +841,8 @@ using flash::d256_bwd::run_mha_bwd_hdim256;
 
 // Emit the non-template launchers in exactly one generated translation unit.
 #ifdef FLASHATTENTION_D256_BWD_IMPL
+bool d256_bwd_single_stage() { return flash::d256_bwd::kSingleStage; }
+
 // The FP32 planes are laid out contiguously, and each thread owns one vector.
 static __global__ void reduce_d256_ordered_partials(float4* dk, float4* dv, int stride, int parts) {
     int const i = blockIdx.x * blockDim.x + threadIdx.x;

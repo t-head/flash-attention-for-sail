@@ -1768,6 +1768,9 @@ struct CollectiveMainloopBwdSm80 {
         };
 
 #ifdef FLASHATTENTION_D256_BWD
+        // The one-stage mainloop still stages LSE in shared memory. Issue
+        // its score exponentials alongside the independent dP instructions.
+        static constexpr bool StagedDP = ScheduledD256 && Stagger_dQ_dV;
         static constexpr bool EarlyDout = ScheduledD256 && OverlapExpInDP && !dKV_swapAB;
         // A semaphore must stay held until this tile's dQ updates are issued.
         static constexpr bool DeferDq = EarlyDout && !Deterministic;
@@ -1916,7 +1919,11 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 }
             };
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr (!OverlapExpInDP && !StagedDP) {
+#else
             if constexpr (!OverlapExpInDP) {
+#endif
                 #pragma unroll
                 for (int mi = 0; mi < size<0>(scores); ++mi) {
                     float const lse_scaled = [&] {
@@ -1985,10 +1992,10 @@ struct CollectiveMainloopBwdSm80 {
             Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
             Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
 #ifdef FLASHATTENTION_D256_BWD
-            if constexpr (EarlyDout) {
+            if constexpr (EarlyDout || StagedDP) {
                 constexpr int Steps = decltype(size<2>(tdPrdO))::value;
                 auto compute_p = [&](auto step) {
-                    if constexpr (decltype(step)::value == 0) { load_Q_next(); }
+                    if constexpr (EarlyDout && decltype(step)::value == 0) { load_Q_next(); }
                     if constexpr (OwnsDqPartition && decltype(step)::value == 2) {
                         if (!first_dq_in_partition) {
                             constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
@@ -2009,7 +2016,7 @@ struct CollectiveMainloopBwdSm80 {
                     }
                     exp_scores(decltype(step)::value, Steps);
                 };
-                d256_dp_prefetch<3>(
+                d256_dp_prefetch<StagedDP ? 2 : 3>(
                     tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
                     tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV,
                     smem_thr_copy_QdO, smem_thr_copy_KV, compute_p);
@@ -2435,7 +2442,12 @@ struct CollectiveMainloopBwdSm80 {
                     if (k_end >= last_key_end) { return; }
                 }
 #endif
+#ifdef FLASHATTENTION_D256_BWD
+                // The staggered dQ/dV pair has already synchronized the CTA.
+                if constexpr (!Stagger_dQ_dV) { __syncthreads(); }
+#else
                 __syncthreads();
+#endif
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()
                 // and only its lane 0 elects to bump the counter.
