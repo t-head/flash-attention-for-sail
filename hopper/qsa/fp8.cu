@@ -52,16 +52,12 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
     if (!qsa_fp8_config_supported(p) || !p.pack_gqa) {
         return false;
     }
-    if (qsa_fp8_uses_tuned_layout(p)) {
-        if (p.num_splits == 1) {
-            if (p.h_k == 2) { launch_fp8<false, Fp8TwoVPart>(p, stream); }
-            else { launch_fp8<false, Fp8SixHead>(p, stream); }
-        } else {
-            if (p.h_k == 2) { launch_fp8<true, Fp8TwoVPart>(p, stream); }
-            else { launch_fp8<true, Fp8SixHead>(p, stream); }
-        }
-    } else if (qsa_fp8_uses_low_rows(p)) {
+    if (qsa_fp8_uses_low_rows(p)) {
         launch_fp8<false, Fp8LowRows>(p, stream);
+    } else if (qsa_fp8_uses_tuned_layout(p)) {
+        if (p.num_splits == 1) { launch_fp8<false, Fp8TwoVPart>(p, stream); }
+        else if (p.h_k == 2) { launch_fp8<true, Fp8TwoVPart>(p, stream); }
+        else { launch_fp8<true, Fp8SixHead>(p, stream); }
     } else if (p.h / p.h_k <= 16) {
         if (p.num_splits == 1) { launch_fp8<false, Fp8Generic>(p, stream); }
         else { launch_fp8<true, Fp8Generic>(p, stream); }

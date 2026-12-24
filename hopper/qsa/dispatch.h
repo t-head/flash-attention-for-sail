@@ -59,19 +59,20 @@ inline bool qsa_fp8_config_supported(Flash_fwd_params const& p) {
 #endif
 }
 
-// Physical-slot fast paths require one query per batch element and contiguous 64-token pages.
+// Physical-slot fast paths require one query per batch element and contiguous physical KV pages.
 inline bool qsa_fp8_has_contiguous_layout(Flash_fwd_params const& p) {
     return qsa_fp8_config_supported(p)
         && p.seqlen_q == 1 && p.total_q == p.b && p.b > 0 && p.b <= 65535
-        && p.seqlen_k > 0 && p.seqlen_k <= 65536 && p.page_size == 64
+        && p.seqlen_k > 0
         && p.k_head_stride == 256 && p.v_head_stride == 256
-        && p.k_batch_stride == 64 * p.k_row_stride
-        && p.v_batch_stride == 64 * p.v_row_stride
+        && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
+        && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride
         && p.k_row_stride == p.h_k * 256 && p.v_row_stride == p.k_row_stride;
 }
 
 inline bool qsa_fp8_uses_tuned_layout(Flash_fwd_params const& p) {
     return ((p.h == 6 && p.h_k == 1) || (p.h == 24 && p.h_k == 2))
+        && p.page_size == 64 && p.seqlen_k <= 65536
         && qsa_fp8_has_contiguous_layout(p);
 }
 
