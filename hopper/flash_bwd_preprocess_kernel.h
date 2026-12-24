@@ -36,7 +36,13 @@ public:
                   std::is_same_v<Element, cutlass::bfloat16_t> && ArchTag::kMinComputeCapability >= 80 ||
                   std::is_same_v<Element, cutlass::float_e4m3_t> && ArchTag::kMinComputeCapability >= 89);
 
+#ifdef FLASHATTENTION_D256_BWD
+    static constexpr bool PackedRows = Varlen && HeadMajorDqFlags && !LocalStats && !FullTile &&
+        ArchTag::kMinComputeCapability == 89 && get<0>(TileShape_MK{}) == 64 && get<1>(TileShape_MK{}) == 256;
+    static constexpr uint32_t MaxThreadsPerBlock = PackedRows ? 512 : 256;
+#else
     static constexpr uint32_t MaxThreadsPerBlock = 256;
+#endif
     static constexpr uint32_t MinBlocksPerMultiprocessor = 2;
     static constexpr int SharedStorageSize = 0;
 
@@ -115,6 +121,10 @@ public:
         int* dq_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+#ifdef FLASHATTENTION_D256_BWD
+        // Present only when the first causal KV tile writes dQ directly.
+        int const* ordered_cu_k = nullptr;
+#endif
     };
 
     // Convert to underlying arguments. In this case, a simple copy for the aliased type.
@@ -198,12 +208,22 @@ public:
         // (8, kBlockM / 32, kHeadDim / 64) or (8, kBlockM / 16, kHeadDim / 128)
         Tensor tOrO = make_fragment_like(tOgO);
         Tensor tOrdO = make_fragment_like(tOgdO);
-        flash::copy</*Is_even_MN=*/FullTile, /*Is_even_K=*/FullTile, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
-            gmem_tiled_copy_O, tOgO, tOrO, tOcO, tOpO, seqlen_o - m_block * kBlockM
-        );
-        flash::copy</*Is_even_MN=*/FullTile, /*Is_even_K=*/FullTile, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
-            gmem_tiled_copy_O, tOgdO, tOrdO, tOcO, tOpO, seqlen_o - m_block * kBlockM
-        );
+#ifdef FLASHATTENTION_D256_BWD
+        // Complete rows have no out-of-bounds elements. Retain the original
+        // masked reads for the last partial tile and narrow heads.
+        if (PackedRows && seqlen_o - m_block * kBlockM >= kBlockM && get<1>(params.shape_O) == kHeadDim) {
+            cute::copy(gmem_tiled_copy_O, tOgO, tOrO);
+            cute::copy(gmem_tiled_copy_O, tOgdO, tOrdO);
+        } else
+#endif
+        {
+            flash::copy</*Is_even_MN=*/FullTile, /*Is_even_K=*/FullTile, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
+                gmem_tiled_copy_O, tOgO, tOrO, tOcO, tOpO, seqlen_o - m_block * kBlockM
+            );
+            flash::copy</*Is_even_MN=*/FullTile, /*Is_even_K=*/FullTile, /*Clear_OOB_MN=*/true, /*Clearn_OOB_K=*/true>(
+                gmem_tiled_copy_O, tOgdO, tOrdO, tOcO, tOpO, seqlen_o - m_block * kBlockM
+            );
+        }
         // if (threadIdx.x == 222) { printf("bidx = %d, bidy = %d, bidz = %d, seqlen_o = %d, m_block = %d, seqlen_o - m_block * kBlockM = %d, tOgO addr = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, seqlen_o, m_block, seqlen_o - m_block * kBlockM, &tOgO(0));}
 
         // Reshape from e.g. (8, kBlockM / 32, kHeadDim / 64) to (kBlockM / 32, (8, kHeadDim / 64))
@@ -246,14 +266,30 @@ public:
         }
 
         if constexpr (Clear_dQaccum) {
-            Tensor mdQaccum = make_tensor(make_gmem_ptr(params.ptr_dQaccum), params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
-            Tensor gdQaccum = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));
-            GmemTiledCopyAccum gmem_tiled_copy_dQaccum;
-            auto gmem_thr_copy_dQaccum = gmem_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccum = gmem_thr_copy_dQaccum.partition_D(gdQaccum);
-            Tensor zero = make_fragment_like(tdQgdQaccum);
-            clear(zero);
-            cute::copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementAccum>{}, zero, tdQgdQaccum);
+#ifdef FLASHATTENTION_D256_BWD
+            // The bottom-right causal mask can leave leading Q rows without
+            // any keys. Clear those tiles, including a partially covered one.
+            // Every fully covered tile is initialized by the n_block == 0 CTA.
+            bool clear_tile = true;
+            if constexpr (Varlen && HeadMajorDqFlags) {
+                if (params.ordered_cu_k) {
+                    int const keys = __ld_smem(params.ordered_cu_k + bidb + 1)
+                                   - __ld_smem(params.ordered_cu_k + bidb);
+                    clear_tile = m_block * kBlockM < seqlen_o - keys;
+                }
+            }
+            if (clear_tile)
+#endif
+            {
+                Tensor mdQaccum = make_tensor(make_gmem_ptr(params.ptr_dQaccum), params.shape_dQaccum, params.stride_dQaccum)(_, bidh, !is_varlen ? bidb : 0);
+                Tensor gdQaccum = local_tile(cute::domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(m_block));
+                GmemTiledCopyAccum gmem_tiled_copy_dQaccum;
+                auto gmem_thr_copy_dQaccum = gmem_tiled_copy_dQaccum.get_thread_slice(thread_idx);
+                Tensor tdQgdQaccum = gmem_thr_copy_dQaccum.partition_D(gdQaccum);
+                Tensor zero = make_fragment_like(tdQgdQaccum);
+                clear(zero);
+                cute::copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementAccum>{}, zero, tdQgdQaccum);
+            }
         }
 
         if (params.dq_semaphore != nullptr && thread_idx == 0) {
