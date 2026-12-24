@@ -712,7 +712,10 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                         CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
 #ifdef USE_PPU
-                            KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
+                            KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128, params.use_kblockn_16, kBlockM16, kBlockM128_, kBlockN16_, [&] {
+                                static constexpr bool kBlockM128 = kBlockM128_ && (kHeadDim != 192 || Is_causal);
+                                static constexpr bool kBlockN16 = kBlockM16 &&
+                                    ((kHeadDim == 64 && kHeadDimV == 512) || kHeadDim == 256 || (kBlockN16_ && Split));
 #if USE_AIU
                                 if constexpr (PagedKVNonTMA) {
                                     // The AIU bulk load reads one table entry per 16-column group and
