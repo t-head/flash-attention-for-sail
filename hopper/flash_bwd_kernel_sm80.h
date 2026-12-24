@@ -94,11 +94,19 @@ public:
         };
     };
     struct SharedStorageWithScheduler {
+        static constexpr bool AccumulateKv = false;
         TensorStorage tensors;
         alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
 
     };
     struct SharedStorageWithoutScheduler {
+        // The grouped path accumulates dK/dV in FP32. Direct BF16 stores keep
+        // the default warp order so neither epilogue needs additional registers.
+        static constexpr bool AccumulateKv = [] {
+            if constexpr (CollectiveMainloop::PackedD256) {
+                return std::is_same_v<typename CollectiveEpilogue::Element, float>;
+            } else { return false; }
+        }();
         TensorStorage tensors;
     };
     using SharedStorage = std::conditional_t<CollectiveMainloop::DirectRowStats,

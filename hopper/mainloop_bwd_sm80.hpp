@@ -212,7 +212,8 @@ using namespace cute;
 #ifdef FLASHATTENTION_D256_BWD
 // PPU1.5 shared operand lookahead. DepthA may exceed the B window when
 // the two operands have different register footprints.
-template<int Depth, int Started = 0, int DepthA = Depth, typename Acc, typename A, typename B, typename SA, typename SB,
+template<int Depth, int Started = 0, int DepthA = Depth, bool PrimeBFirst = false,
+         typename Acc, typename A, typename B, typename SA, typename SB,
          typename Mma, typename CopyA, typename CopyB, typename SliceA, typename SliceB, typename Hook>
 CUTLASS_DEVICE void d256_dp_prefetch(Acc& acc, A& a, B& b, SA const& sa, SB const& sb,
                                     Mma mma, CopyA copy_a, CopyB copy_b,
@@ -233,8 +234,11 @@ CUTLASS_DEVICE void d256_dp_prefetch(Acc& acc, A& a, B& b, SA const& sa, SB cons
         static_assert(0 <= Started && Started <= Depth);
         cute::for_each(cute::make_int_sequence<DepthA>{}, [&](auto i) {
             if constexpr (decltype(i)::value >= Started) {
+                // Get the first Q or K load in flight before issuing the dS reads.
+                // The steady-state refill and each FP32 reduction stay in K order.
+                if constexpr (PrimeBFirst && decltype(i)::value < Depth) { load_b(i); }
                 load_a(i);
-                if constexpr (decltype(i)::value < Depth) { load_b(i); }
+                if constexpr (!PrimeBFirst && decltype(i)::value < Depth) { load_b(i); }
             }
         });
         cute::for_each(cute::make_int_sequence<Steps>{}, [&](auto i) {
@@ -1373,7 +1377,18 @@ struct CollectiveMainloopBwdSm80 {
         Tensor tdQgdQaccum = r2s_thr_copy_dQaccum.partition_D(gdQaccum);
         // if (blockIdx.x == 0 && threadIdx.x == 128) { print(mdQaccum); printf("\n"); print(gdQaccum_); printf("\n"); print(gdQaccum); printf("\n"); print(tdQgdQaccum); printf("\n"); }
 
+#if defined(FLASHATTENTION_D256_BWD) && defined(USE_PPU) && USE_AIU
+        // Adjacent warps share Q rows and fetch different columns of K/V.
+        // Only score and dP ownership changes. Keep the original gradient MMAs.
+        constexpr bool AcrossColumns = PackedD256 && !PlainOrdered && SharedStorage::AccumulateKv
+            && !SdP_swapAB && NumMmaWarps == 16 && AtomLayoutMSdP == 4;
+        using ColumnMma = TiledMMA<MMA_Atom_Arch,
+            Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>,
+            Tile<_64, _64, _16>>;
+        std::conditional_t<AcrossColumns, ColumnMma, TiledMmaSdP> tiled_mma_SdP;
+#else
         TiledMmaSdP tiled_mma_SdP;
+#endif
         TiledMmadKV tiled_mma_dKV;
         TiledMmadQ tiled_mma_dQ;
 
@@ -1649,7 +1664,7 @@ struct CollectiveMainloopBwdSm80 {
         };
 #endif
 
-        flash::Mask<kBlockM, kBlockN, false /*PackGQA*/, TiledMmaSdP, SdP_swapAB> mask(
+        flash::Mask<kBlockM, kBlockN, false /*PackGQA*/, decltype(tiled_mma_SdP), SdP_swapAB> mask(
             thread_idx, seqlen_q, seqlen_k, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/,
             params.attention_chunk_divmod, params.qhead_per_khead_divmod
         );
@@ -3110,7 +3125,7 @@ struct CollectiveMainloopBwdSm80 {
                 if constexpr (EarlyDout && !dQ_swapAB
                               && cute::is_same_v<decltype(hook), decltype(nullptr)>) {
                     // Read two shared fragments ahead while keeping the dQ MMA order.
-                    flash::d256_dp_prefetch<2>(
+                    flash::d256_dp_prefetch<2, 0, 2, PlainOrdered>(
                         tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                         smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt,
                         [](auto) {});
