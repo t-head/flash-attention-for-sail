@@ -8,7 +8,6 @@
 #endif // FA3_HLLM_BUILD
 
 #include <cmath>
-#include <cstring>
 #include <ATen/EmptyTensor.h>
 
 #include <torch/nn/functional/padding.h>
@@ -253,12 +252,13 @@ void set_params_fprop(Flash_fwd_params &params,
     params.window_size_right = window_size_right;
     params.attention_chunk = attention_chunk;
 
-    const auto* props = at::cuda::getDeviceProperties(q.get_device());
-    params.arch = props->major * 10 + props->minor;
+    params.arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
 #ifdef USE_PPU
-    params.num_sm = (std::strstr(props->name, "810E") ? 20 : props->multiProcessorCount) - sm_margin;
+    params.num_sm = (std::string(at::cuda::getCurrentDeviceProperties()->name).find("810E") != std::string::npos) ?
+        (20 - sm_margin) :
+        (at::cuda::getCurrentDeviceProperties()->multiProcessorCount - sm_margin);
 #else
-    params.num_sm = props->multiProcessorCount - sm_margin;
+    params.num_sm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount - sm_margin;
 #endif
 
     #ifdef FLASHATTENTION_DISABLE_LOCAL

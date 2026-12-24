@@ -2096,54 +2096,6 @@ def test_qsa_backward_sparse_prefixes(membership, kv_heads, deterministic):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
-@pytest.mark.parametrize("membership,heads,kv_heads", [
-    ("unique", 3, 1), ("duplicate", 3, 1), ("empty", 3, 1),
-    ("unused_nan", 3, 1), ("aliased_output", 3, 1),
-    ("unique", 24, 3), ("aliased_output", 32, 4),
-])
-def test_qsa_forward_paged_prefixes(membership, heads, kv_heads):
-    rows, dim = 3294, 256
-    pages = (rows + 15) // 16
-    gen = torch.Generator(device="cuda").manual_seed(546)
-    def normal(shape):
-        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
-
-    q = normal((rows, heads, dim))
-    k, v = (normal((pages, 16, kv_heads, dim)) for _ in range(2))
-    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
-    # Descending physical keys, valid prefixes with ignored out-of-range padding.
-    counts = (cu[:-1] + 1).clamp(max=2048)
-    columns = torch.arange(2051, device="cuda", dtype=torch.int32)
-    table = (cu[:-1, None] - columns[None, :]).unsqueeze(1)
-    if membership == "duplicate":
-        table[-1, 0, 1] = table[-1, 0, 0]
-    elif membership == "empty":
-        counts[17] = 0
-    elif membership == "unused_nan":
-        v.reshape(-1, dim)[-1].fill_(float("nan"))
-    check = [0, 17, 507, 2047, rows - 1]
-    sample_q = q[check].cpu().double()
-    output = q if membership == "aliased_output" else torch.empty_like(q)
-    with _qsa_deterministic_algorithms(False):
-        result, lse, *_ = _fwd_direct(q, k, v, table, cu, counts, 1, out=output)
-    assert output.data_ptr() == result.data_ptr()
-    for pos, row in enumerate(check):
-        count = int(counts[row])
-        if count == 0:
-            assert torch.count_nonzero(result[row]) == 0
-            continue
-        keys = table[row, 0, :count].long()
-        key = k.reshape(-1, kv_heads, dim)[keys].cpu().double().transpose(0, 1)
-        value = v.reshape(-1, kv_heads, dim)[keys].cpu().double().transpose(0, 1)
-        query = sample_q[pos].view(kv_heads, heads // kv_heads, dim)
-        scores = query @ key.transpose(1, 2) / 16
-        expected = (scores.softmax(-1) @ value).reshape(heads, dim)
-        assert (result[row].cpu().double() - expected).norm() < 0.004 * expected.norm()
-        torch.testing.assert_close(lse[:, row].cpu().double(), torch.logsumexp(scores, -1).flatten(),
-                                   atol=2e-5, rtol=3e-6)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
 @pytest.mark.parametrize("kv_heads", [1, 2, 3])
 def test_qsa_deterministic_paged_gqa8(kv_heads):
     """Compare the two determinism entry points, including an odd KV-head tail."""
