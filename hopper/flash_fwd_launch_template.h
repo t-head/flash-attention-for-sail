@@ -637,6 +637,13 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
     };
     if constexpr (cute::is_same_v<Element, cutlass::bfloat16_t>) {
+#ifdef FLASHATTENTION_D256_FWD_IMPL
+        // D256Team uses its own softmax and PV implementation. Fall back to
+        // the same mainloop used by paged KV, even when both tiles have N=48.
+        if constexpr (D256Training) {
+            if (flash::bf16_skip_rescale_disabled()) { return false; }
+        } else
+#endif
         if (flash::bf16_skip_rescale_disabled()) { return launch(std::true_type{}); }
     }
     return launch(std::false_type{});
@@ -649,18 +656,24 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
-    // The second PV product spills on 128-row tiles. Use the ordinary 64-row
-    // prefill kernel for compensated, single-split HD128. Leave decode alone.
+    // Use the prefill KV width for deterministic BF16 HD256. A different
+    // tile boundary changes when the unnormalized probabilities round to BF16.
+    // A prepared worklist already encodes its tile size.
+    bool const fixed_n = kHeadDim == 256 && kHeadDimV == 256 && !Split && !Is_QSA
+        && cute::is_same_v<T, cutlass::bfloat16_t> && !params.prepared_decode_tiles
+        && !params.num_splits_dynamic_ptr && flash::bf16_skip_rescale_disabled();
+    // Keep the compensated HD128 prefill tile at 64 rows to avoid register spills.
     bool const compact_pv = kHeadDim == 128 && kHeadDimV == 128 && !Split && !Is_QSA
         && cute::is_same_v<T, cutlass::bfloat16_t> && flash::bf16_skip_rescale_disabled();
 #else
+    constexpr bool fixed_n = false;
     constexpr bool compact_pv = false;
 #endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
     if constexpr (Arch == 89 && cute::is_same_v<T, cutlass::bfloat16_t>
                   && !Is_QSA && !Split && !Has_softcap
                   && std::get<0>(tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV)) != 0) {
-        if (flash::should_use_decoupled_pipeline(params)) {
+        if (!fixed_n && flash::should_use_decoupled_pipeline(params)) {
             if constexpr (PagedKVNonTMA) {
                 auto run_paged = [&](auto load_tokens) {
                     run_flash_fwd<Arch, kHeadDim, kHeadDimV, 1, T, T_out,
@@ -758,7 +771,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                         CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
 #ifdef USE_PPU
-                            KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128 && !compact_pv, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
+                            KBLOCKMN_SWITCH(params.use_kblockm_16 && !fixed_n, params.use_kblockm_128 && !compact_pv, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
 #if USE_AIU
                                 if constexpr (PagedKVNonTMA) {
                                     // The AIU bulk load reads one table entry per 16-column group and

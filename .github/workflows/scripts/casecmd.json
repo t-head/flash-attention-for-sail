@@ -17,6 +17,7 @@
   ],
   "fa3": [
     "hopper/test_bf16_skip_rescale.py",
+    "hopper/test_hd256_block_n.py",
     "# hopper/test_flash_attn.py::test_flash_attn_output # expect 2 failures",
     "# hopper/test_flash_attn.py::test_flash_attn_varlen_output # expect 10 failures",
     "hopper/test_flash_attn.py::test_flash_attn_kvcache",

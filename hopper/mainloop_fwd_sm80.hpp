@@ -258,7 +258,9 @@ struct CollectiveMainloopFwdSm80 {
 
 #ifdef USE_PPU
     static constexpr bool CanCompensatePV = cute::is_same_v<Element, cutlass::bfloat16_t>
-        && kHeadDim == 128 && kHeadDimV == 128 && !Is_QSA;
+        && ((kHeadDim == 128 && kHeadDimV == 128)
+            || (kHeadDim == 256 && kHeadDimV == 256 && kBlockM == 64 && !Split && !UseDecoupled))
+        && !Is_QSA;
     static constexpr bool CompensatePV = false;
 
     // Keep SM80 QSA on the standard online-softmax rescale path. SM80 hdim64 local keeps it too:
