@@ -2102,6 +2102,15 @@ struct CollectiveMainloopBwdSm80 {
 #else
         constexpr bool EarlyDout = false;
 #endif
+        // Q/dO and P/dS are exchanged only through shared memory. Keep
+        // global ordering at the dQ handoff and at K-tile boundaries.
+        auto sync_shared_tile = [] {
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (EarlyDout) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
+            else
+#endif
+            { __syncthreads(); }
+        };
 #else
         // With MdQ=2 the CVT column permutation stays within each thread.
         auto dq_accum_index = [](int i) {
@@ -2126,7 +2135,7 @@ struct CollectiveMainloopBwdSm80 {
             // S-gemm hook (Load_dO_in_S), not prefetched at the tail, so it is never outstanding at
             // the loop top. Multi-stage head dims keep one Q group in flight, hence wait<1>.
             flash::cp_async_wait<(kStages > 1 && !DirectRowStats) ? 1 : 0>();
-            __syncthreads();
+            sync_shared_tile();
 #else
             // Single-buffered head dims (hdim256) drain everything here: dO is loaded from the
             // S-gemm hook (Load_dO_in_S), not prefetched at the tail, so it is never outstanding at
@@ -2167,6 +2176,13 @@ struct CollectiveMainloopBwdSm80 {
                     flash::d256_dp_prefetch<2>(
                         tSrS, tSrQ, tSrK, tSsQ(_, _, _, smem_pipe_read), tSsK, tiled_mma_SdP,
                         smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, drain);
+                } else if constexpr (OwnsDqPartition) {
+                    // Start a private plane with the same load distance as
+                    // subsequent contributors, even before dQ can be drained.
+                    flash::d256_dp_prefetch<2>(
+                        tSrS, tSrQ, tSrK, tSsQ(_, _, _, smem_pipe_read), tSsK, tiled_mma_SdP,
+                        smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV,
+                        [](auto) {});
                 } else {
                     flash::gemm_sm80<false, false, false>(
                         tSrS, tSrQ, tSrK, tSsQ(_, _, _, smem_pipe_read), tSsK,
@@ -2279,7 +2295,7 @@ struct CollectiveMainloopBwdSm80 {
                         }
                     }
                     if constexpr (PackedOrderedWrites && decltype(step)::value == 2) {
-                        if (n_block > 0 && seqlen_info.seqlen_k >= 32 * kBlockN) {
+                        if (n_block > 0) {
                             constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
                             auto tile = gdQaccum(_, m_block);
                             float* base = raw_pointer_cast(tile.data()) + thread_idx * stride;
@@ -2410,7 +2426,7 @@ struct CollectiveMainloopBwdSm80 {
             // sP and sdS live in separate smem arrays, so one barrier can cover both. We need it here
             // rather than after the dV gemm because dK now runs first and reads sdS.
             if constexpr (Stagger_dQ_dV || DirectRowStats) {
-                __syncthreads();  // Both independent P and dS tiles are ready
+                sync_shared_tile();
             }
 #else
             if constexpr (!OverlapExpInDP) {
@@ -2476,7 +2492,7 @@ struct CollectiveMainloopBwdSm80 {
                                     asm volatile("" : "+r"(fragment(i)));
                                 }
                                 __ppu_sched_bound();
-                                __syncthreads();
+                                sync_shared_tile();
                                 load_dO_next();
                             }
                         };
