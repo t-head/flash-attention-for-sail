@@ -86,24 +86,6 @@ public:
     static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
 
     // Kernel level shared memory storage
-#ifdef FLASHATTENTION_D256_BWD
-    struct CUTE_ALIGNAS(128) TensorStorage {
-        union {
-            typename CollectiveMainloop::TensorStorage mainloop;
-            typename CollectiveEpilogue::TensorStorage epilogue;
-        };
-    };
-    struct SharedStorageWithScheduler {
-        TensorStorage tensors;
-        alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
-
-    };
-    struct SharedStorageWithoutScheduler {
-        TensorStorage tensors;
-    };
-    using SharedStorage = std::conditional_t<CollectiveMainloop::DirectRowStats,
-        SharedStorageWithoutScheduler, SharedStorageWithScheduler>;
-#else
     struct SharedStorageNoScheduler {
         struct CUTE_ALIGNAS(128) TensorStorage {
             union {
@@ -120,7 +102,6 @@ public:
     using SharedStorage = std::conditional_t<CollectiveMainloop::AliasPdS,
         SharedStorageNoScheduler, SharedStorageWithScheduler>;
     static_assert(!CollectiveMainloop::AliasPdS || sizeof(SharedStorage) == 128 * 1024);
-#endif
 
     // Pad the per-block dynamic smem request up to the arch's budget; never shrink below
     // what SharedStorage actually occupies.
@@ -135,8 +116,8 @@ public:
 
     // The GQA epilogue barrier must cover the CTA before the next K tile reuses shared Q/K.
     static_assert(!CollectiveMainloop::OwnsDqPartition || CollectiveEpilogue::NumEpilogueThreads == NumThreads);
-    static_assert(!CollectiveMainloop::DirectRowStats || SharedStorageSize <= 256 * 1024,
-                  "D256 two-stage backward must fit in one PPU shared-memory allocation");
+    static_assert(!CollectiveMainloop::ScheduledD256 || SharedStorageSize <= 256 * 1024,
+                  "The selected HD256 schedule must fit in one PPU shared-memory allocation");
 #endif
 
     // Device side arguments
@@ -207,16 +188,6 @@ public:
         CollectiveMainloop mainloop;
         CollectiveEpilogue epilogue;
 
-#ifdef FLASHATTENTION_D256_BWD
-        auto* scheduler_storage = [&] {
-            if constexpr (CollectiveMainloop::DirectRowStats) {
-                return static_cast<typename TileScheduler::SharedStorage*>(nullptr);
-            } else {
-                return &shared_storage.smem_scheduler;
-            }
-        }();
-        TileScheduler scheduler(scheduler_storage);
-#else
         TileScheduler scheduler([&] {
             if constexpr (CollectiveMainloop::AliasPdS) {
                 return static_cast<typename TileScheduler::SharedStorage*>(nullptr);
@@ -224,7 +195,6 @@ public:
                 return &shared_storage.smem_scheduler;
             }
         }());
-#endif
         // Initialize matmul objects.
         TiledMmadKV tiled_mma_dKV;
 

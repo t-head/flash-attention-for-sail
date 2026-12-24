@@ -53,7 +53,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
-          bool V_in_regs=false, bool OrderedD256=false, bool D256Batched=false, bool CompactPack=false,
+          bool V_in_regs=false, bool OrderedD256=false, bool ScheduledD256=false, bool CompactPack=false,
           bool PackedD256=false, bool ParallelD256=false, bool StripedD256=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
@@ -101,10 +101,17 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static constexpr int Stages = Arch >= 90 ? 2 : Stages_dS_or_QSm80;
     static constexpr int Stages_dS = Arch >= 90 ? Stages_dS_or_QSm80 : 1;
 #ifdef FLASHATTENTION_D256_BWD
-    using MainloopSm80 = CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-        Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ,
-        V_in_regs, OrderedD256, PackedD256, ParallelD256, StripedD256>;
+    // Use the resident mainloop layout. Staged statistics can leave too
+    // little shared memory for the requested Q pipeline on SM89.
+    auto mainloop_for = [](auto stages, auto layout) {
+        return CollectiveMainloopBwdSm80<decltype(stages)::value, Stages_dO, TileShape_MNK, Element, ElementAccum,
+            ArchTag, Is_causal, Is_local, Has_softcap, Varlen, Deterministic && !OrderedD256,
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, decltype(layout)::value, AtomLayoutNdKV,
+            AtomLayoutMdQ, V_in_regs, OrderedD256, PackedD256, ParallelD256, StripedD256, ScheduledD256>{};
+    };
+    using Preferred = decltype(mainloop_for(Int<Stages>{}, Int<AtomLayoutMSdP>{}));
+    using MainloopSm80 = std::conditional_t<(ScheduledD256 && sizeof(typename Preferred::TensorStorage) > 256 * 1024),
+        decltype(mainloop_for(_1{}, _2{})), Preferred>;
 #else
     using MainloopSm80 = flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
         Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
@@ -168,8 +175,8 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         CHECK_CUDA_KERNEL_LAUNCH();
     };
     auto launch_preprocess = [&](auto clear_dq) {
-        if constexpr (MainloopSm80::DirectRowStats) {
-            // Bounded HD256 calls guarantee aligned O/dO and an exact V dimension.
+        if constexpr (ScheduledD256) {
+            // Scheduled HD256 calls guarantee aligned O/dO and an exact V dimension.
             // A dense grid of complete Q tiles needs no row or column predicates.
             if (!is_varlen_q && params.seqlen_q % kBlockM == 0) {
                 prepare_with(clear_dq, std::true_type{});
@@ -178,13 +185,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         }
         prepare_with(clear_dq, std::false_type{});
     };
-    if constexpr (D256Batched || (MainloopSm80::DirectRowStats && !OrderedD256)) {
+    if constexpr (ScheduledD256 && !OrderedD256) {
         // The first K tile initializes every Q tile when the full query
         // sequence has visible keys. Clear scratch if this cannot be proven.
         bool const first_tile_covers_rows = is_varlen_q
             ? params.cu_seqlens_q == params.cu_seqlens_k
             : params.seqlen_q <= params.seqlen_k;
-        if (first_tile_covers_rows && (D256Batched || params.seqlen_k <= kBlockN)) { launch_preprocess(std::false_type{}); }
+        if (first_tile_covers_rows && (PackedD256 || params.seqlen_k <= kBlockN)) { launch_preprocess(std::false_type{}); }
         else { launch_preprocess(std::true_type{}); }
     } else if constexpr (StripedD256) {
         // The first stripe computes dot(O, dO) and base-2 LSE for every row in this head group.
@@ -233,15 +240,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV, UseSwizzledDkvAccum>,
-        CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads,
-             Varlen, Deterministic && !OrderedD256, UseSwizzledDkvAccum,
-             OrderedD256, !ParallelD256, PackedD256>
+        CollectiveEpilogueBwdGQA<MainloopSm80, Deterministic && !OrderedD256>
     >;
     using KernelEpilogue = CollectiveEpilogue;
     // The pipelined atomic path has no K-order dependency. Interleave
     // independent heads within the L2 working set to shorten the causal tail.
     using DefaultScheduler = std::conditional_t<
-        Is_causal && (!Varlen || D256Batched || (!Deterministic && MainloopSm80::DirectRowStats)),
+        Is_causal && (!Varlen || PackedD256 || (!Deterministic && ScheduledD256)),
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN>
     >;
@@ -271,13 +276,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
         && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>
 #ifdef FLASHATTENTION_D256_BWD
-        && (!MainloopSm80::DirectRowStats || PackedD256)
+        && (!ScheduledD256 || PackedD256)
 #endif
         , flash::SingleTileBwdGroupScheduler<Varlen, kBlockN>, DefaultScheduler>;
     static constexpr bool PackedOrder = Deterministic && !Is_local && !Has_softcap && Varlen
         && Arch == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
 #ifdef FLASHATTENTION_D256_BWD
-        && !OrderedD256 && !D256Batched && !MainloopSm80::DirectRowStats
+        && !ScheduledD256
 #endif
         && std::is_same_v<Element, cutlass::bfloat16_t>;
     using RegularScheduler = std::conditional_t<PackedOrder, flash::PackedBwdScheduler<kBlockN, Is_causal>,
@@ -1064,7 +1069,7 @@ static void run_d256_ordered_typed(Flash_bwd_params& params, D256OrderedBwdWorks
         flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, T,
                       decltype(causal)::value, false, false, true, true, true,
                       1, 2, false, false, false, 4, 4, 2, 2, false, true,
-                      false, false, false, true /*ParallelD256*/, decltype(striped)::value>(params, stream, &workspace);
+                      true /*ScheduledD256*/, false, false, true /*ParallelD256*/, decltype(striped)::value>(params, stream, &workspace);
     };
     if (!params.is_causal) { launch(std::false_type{}, std::true_type{}); }
     else if (workspace.end_m > 0) { launch(std::true_type{}, std::true_type{}); }
@@ -1086,7 +1091,7 @@ static void run_d256_pipelined_typed(Flash_bwd_params& params, hggcStream_t stre
         flash::d256_bwd::run_flash_bwd<89, 256, 64, 128, T,
                       decltype(causal)::value, false, false, true, ordered, decltype(gqa)::value,
                       1, 2, false, false, false, 4, 4, 2, 2, false,
-                      false /*OrderedD256*/, ordered, decltype(compact)::value, ordered>(params, stream, nullptr, cache_bytes);
+                      false /*OrderedD256*/, true /*ScheduledD256*/, decltype(compact)::value, ordered>(params, stream, nullptr, cache_bytes);
     };
     auto select = [&](auto causal, auto gqa) {
         if (params.deterministic) {

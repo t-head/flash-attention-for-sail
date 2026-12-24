@@ -18,11 +18,6 @@
 #include "mask.h"
 #include "softmax.h"
 #include "utils.h"
-#ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
-#include "paired_kv_fwd_sm80.hpp"
-#endif
-#endif
 
 // ============================================================================
 // Local override of PPU0015_TSM_LD_SWZL_CVT for rapid iteration without
@@ -174,12 +169,31 @@ struct Copy_Traits<PPU0015_TSM_LD_SWZL_CVT_BWD<Element, CUBE_H, CUBE_W, BlockH, 
 
 namespace flash {
 
-#ifndef FLASHATTENTION_D256_BWD
 using namespace cute;
 
-#endif
 #if defined(USE_PPU) && USE_AIU
+template<bool Bounded, class Copy, class Element, class Descriptor>
+CUTLASS_DEVICE void copy_cvt_piece(Element* smem, Element const* gmem, Descriptor desc, int rows) {
+    if constexpr (!Bounded) {
+        Copy::copy(smem, gmem, desc, 0, 0);
+    } else {
+        if (rows > 0) {
+            desc.dim_h = cute::min(rows, 8);
+            Copy::copy(smem, gmem, desc, 0, 0);
+        } else {
+            // Each warp owns one 8 x 64 piece of 16-bit elements, including fully inactive pieces.
+            auto* dst = reinterpret_cast<cute::uint128_t*>(smem);
+            int const lane = threadIdx.x % 32;
+            dst[lane] = cute::uint128_t{};
+            dst[lane + 32] = cute::uint128_t{};
+        }
+    }
+}
+#endif
+
 #ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+
 // PPU1.5 dP uses a lookahead for its two shared operands. Its hook issues
 // the next Q copy and exponentiates the current probability fragments.
 template<int Depth, typename Acc, typename A, typename B, typename SA, typename SB,
@@ -204,40 +218,17 @@ CUTLASS_DEVICE void d256_dp_prefetch(Acc& acc, A& a, B& b, SA const& sa, SB cons
             cute::gemm(mma, a(cute::_, cute::_, i), b(cute::_, cute::_, i), acc);
             if constexpr (next < Steps) { load(cute::Int<next>{}); }
         });
-#else
-template<bool Bounded, class Copy, class Element, class Descriptor>
-CUTLASS_DEVICE void copy_cvt_piece(Element* smem, Element const* gmem, Descriptor desc, int rows) {
-    if constexpr (!Bounded) {
-        Copy::copy(smem, gmem, desc, 0, 0);
-    } else {
-        if (rows > 0) {
-            desc.dim_h = cute::min(rows, 8);
-            Copy::copy(smem, gmem, desc, 0, 0);
-        } else {
-            // Each warp owns one 8 x 64 piece of 16-bit elements, including fully inactive pieces.
-            auto* dst = reinterpret_cast<cute::uint128_t*>(smem);
-            int const lane = threadIdx.x % 32;
-            dst[lane] = cute::uint128_t{};
-            dst[lane + 32] = cute::uint128_t{};
-        }
-#endif
     }
 }
+
 #endif
-#ifdef FLASHATTENTION_D256_BWD
-
-using namespace cute;
-
-namespace d256_bwd {
-#endif
-
 template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
 #ifdef FLASHATTENTION_D256_BWD
         bool V_in_regs=false, bool OwnsDqPartition_=false, bool PackedD256_=false, bool ParallelD256_=false,
-        bool StripedD256=false>
+        bool StripedD256=false, bool ScheduledD256_=false>
 #else
         bool V_in_regs=false>
 #endif
@@ -266,12 +257,13 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
 #ifdef FLASHATTENTION_D256_BWD
-
-#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD)
-    static constexpr bool D256Training = ArchTag::kMinComputeCapability == 89 && kHeadDim == 256;
-#else
-    static constexpr bool D256Training = false;
-#endif
+    static constexpr bool OwnsDqPartition = OwnsDqPartition_;
+    static constexpr bool PackedD256 = PackedD256_;
+    static constexpr bool ParallelD256 = ParallelD256_;
+    static constexpr bool ScheduledD256 = ScheduledD256_;
+    static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
+        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+        && (std::is_same_v<Element, cutlass::bfloat16_t> || PackedD256);
 #else
     static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
         && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
@@ -291,17 +283,9 @@ struct CollectiveMainloopBwdSm80 {
     // The CVT + swizzled path requires kBlockN >= 128 because:
     //  1. PdS copy atoms (Trans=false) need BlockW >= 2*CUBE_W = 128
     //  2. Epilogue register permutation assumes 64 accumulator elements/thread (= kBlockN*kHeadDim/NumThreads with kBlockN=128)
-#ifdef FLASHATTENTION_D256_BWD
-    // The two-stage HD256 paths undo the CVT column permutation in
-    // the dQ and dK/dV writes.
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && kBlockN >= 128
-        && (kHeadDim == 128 || (D256Training && Varlen && !Is_local && !Has_softcap
-                               && kStages == 2 && sizeof(Element) == 2));
-#else
     // kHeadDim == 256 is excluded: the permuted accumulator layout is not undone correctly on the dQ
     // path there (dQ comes out wrong by O(1) while dK/dV stay correct).
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
-#endif
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
@@ -368,12 +352,6 @@ struct CollectiveMainloopBwdSm80 {
     static_assert(NumMmaWarps % AtomLayoutNdKV == 0);
     static_assert(NumMmaWarps % AtomLayoutMdQ == 0);
     static constexpr bool Mma_dKV_is_RS = AtomLayoutMSdP == 1 && AtomLayoutNdKV == NumMmaWarps && SdP_swapAB && !dKV_swapAB;
-#ifdef FLASHATTENTION_D256_BWD
-    static constexpr bool OwnsDqPartition = OwnsDqPartition_;
-    static constexpr bool UseDqSemaphore = Deterministic && !OwnsDqPartition;
-    static constexpr bool PackedD256 = PackedD256_;
-    static constexpr bool ParallelD256 = ParallelD256_;
-#endif
     static constexpr bool Mma_dQ_is_RS = AtomLayoutMSdP == NumMmaWarps && AtomLayoutMdQ == NumMmaWarps && !SdP_swapAB && !dQ_swapAB;  // If dQ_swapAB we can't use RS
 
     // Reorder the gemms to [dK][dQ][dV] and run dQ against dV on the two halves of the MMA warps in
@@ -392,15 +370,8 @@ struct CollectiveMainloopBwdSm80 {
     // (PPU0010, Arch 80/86), and only there the schedule was never a win. On PPU1.0 this falls
     // back to the original [dV][dK][dQ] order (Load_dO_in_S stays on, so the tail dO load is still
     // covered and the static_assert below is satisfied).
-#ifdef FLASHATTENTION_D256_BWD
     static constexpr bool Stagger_dQ_dV =
         ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS;
-    static constexpr bool UseCtaDqWait = UseDqSemaphore && Stagger_dQ_dV && !Is_local
-        && std::is_same_v<Element, cutlass::bfloat16_t>;
-#else
-    static constexpr bool Stagger_dQ_dV =
-        ArchTag::kMinComputeCapability >= 89 && kHeadDim == 256 && kStages == 1 && NumMmaWarps == 16 && !Mma_dKV_is_RS;
-#endif
 
     // Load the dO that this iteration's dP gemm will consume from this iteration's S-gemm hook,
     // instead of prefetching the next iteration's dO from the tail. With single-buffered sdO
@@ -427,10 +398,7 @@ struct CollectiveMainloopBwdSm80 {
     // trailing the iteration. Local masking needs the registers back (it spills otherwise).
     static constexpr bool KV_in_regs =
         kHeadDim == 64 && kBlockM == 64 && kBlockN == 128 && kStages > 1 && !SdP_swapAB && !V_in_regs && !Is_local;
-#ifdef FLASHATTENTION_D256_BWD
-#else
     static constexpr bool InterleaveDQAtomics = KV_in_regs || (CombineQdOCopy && !Deterministic);
-#endif
 
     using AtomLayoutSdP = std::conditional_t<
         !SdP_swapAB,
@@ -797,16 +765,6 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool ShuffleLSE = SdP_swapAB && false;
     static constexpr bool ShuffledPsum = SdP_swapAB && false;
 
-#ifdef FLASHATTENTION_D256_BWD
-    static constexpr bool DirectRowStats = D256Training && kBlockN == 128 && kStages == 2
-        && Varlen && !Is_local && !Has_softcap && !SdP_swapAB && sizeof(Element) == 2;
-    static constexpr bool PackedOrderedWrites = DirectRowStats && UseDqSemaphore && Varlen;
-    static constexpr bool HeadMajorDqFlags = Varlen && UseDqSemaphore && !Is_local
-        && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-        && (std::is_same_v<Element, cutlass::bfloat16_t> || PackedD256)
-        && (!DirectRowStats || PackedD256)
-        ;
-#endif
     static constexpr bool Share_QV_Smem = V_in_regs;
     using SmemP_t = std::conditional_t<Mma_dKV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>>>;
 
@@ -834,20 +792,6 @@ struct CollectiveMainloopBwdSm80 {
         cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutLSE>> smem_dpsum;
     };
 
-#ifdef FLASHATTENTION_D256_BWD
-    // The second Q stage fits with separate P/dS when the four row
-    // statistics used by a lane are loaded directly into registers.
-    struct CUTE_ALIGNAS(128) TensorStorageDirectStats {
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>> smem_k;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutV>> smem_v;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>> smem_q;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutdO>> smem_do;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>> smem_ds;
-        SmemP_t smem_p;
-    };
-    using TensorStorage = std::conditional_t<DirectRowStats, TensorStorageDirectStats,
-        std::conditional_t<Share_QV_Smem, TensorStorageSharedQV, TensorStorageSeparateQV>>;
-#else
     struct CUTE_ALIGNAS(128) TensorStorageAliasPdS {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>> smem_k;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutV>> smem_v;
@@ -858,7 +802,6 @@ struct CollectiveMainloopBwdSm80 {
 
     using TensorStorage = std::conditional_t<Share_QV_Smem, TensorStorageSharedQV,
         std::conditional_t<AliasPdS, TensorStorageAliasPdS, TensorStorageSeparateQV>>;
-#endif
 
     // Host side kernel arguments
     struct Arguments {
@@ -938,11 +881,7 @@ struct CollectiveMainloopBwdSm80 {
 
     static Params
     to_underlying_arguments(Arguments const& args) {
-#ifdef FLASHATTENTION_D256_BWD
-        if constexpr (UseDqSemaphore) { assert(args.dq_semaphore != nullptr); }
-#else
         if constexpr (Deterministic) { assert(args.dq_semaphore != nullptr); }
-#endif
         // Avoid dividing by zero
         cutlass::FastDivmod attention_chunk_divmod(args.attention_chunk >= 1 ? args.attention_chunk : 1);
         attention_chunk_divmod.divisor = args.attention_chunk;
@@ -997,7 +936,7 @@ struct CollectiveMainloopBwdSm80 {
             params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k
         };
 #ifdef FLASHATTENTION_D256_BWD
-        if constexpr (DirectRowStats && Varlen && !PackedD256 && !OwnsDqPartition) {
+        if constexpr (ScheduledD256 && Varlen && !PackedD256 && !OwnsDqPartition) {
             // LPT schedules the maximum number of K tiles for each sequence.
             if (n_block * kBlockN >= seqlen_info.seqlen_k) { return false; }
         }
@@ -1025,9 +964,6 @@ struct CollectiveMainloopBwdSm80 {
         // backward preprocess kernel and indexed exactly the same way there.
         //
         // With a full window every valid KV block contributes to every Q tile.
-#ifdef FLASHATTENTION_D256_BWD
-        static constexpr bool SkipDqSemaphoreEnds = DirectRowStats && UseDqSemaphore;
-#endif
         // For causal attention m_block_min is monotonic in n_block, so every predecessor of a
         // participating CTA also participates in that m_block and the counter can reach n_block.
         int const dq_num_batch = params.num_batch;
@@ -1035,19 +971,11 @@ struct CollectiveMainloopBwdSm80 {
         using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
         int const dq_m_stride = HeadMajorDqFlags ? 1 : dq_num_batch * dq_num_head;
         auto const dq_bh = static_cast<int64_t>(bidb) * dq_num_head + bidh;
-#ifdef FLASHATTENTION_D256_BWD
-        int* const dq_lock_ptr = !UseDqSemaphore ? nullptr
-#else
         int *dq_lock_ptr = !Deterministic ? nullptr
-#endif
             : params.dq_semaphore + dq_bh * (HeadMajorDqFlags ? params.dq_flag_m_blocks : 1);
 
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-#ifdef FLASHATTENTION_D256_BWD
-        static constexpr bool UseCursor = !Varlen && UseCtaDqWait
-#else
         static constexpr bool UseCursor = !Varlen && Stagger_dQ_dV && Deterministic && !Is_local
-#endif
             && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
             && std::is_same_v<Element, cutlass::bfloat16_t>;
 #else
@@ -1072,17 +1000,12 @@ struct CollectiveMainloopBwdSm80 {
         Tensor sQt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQt{});
         Tensor sdOt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_do.data()), SmemLayoutdOt{});
         Tensor sKt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutKt{});
-#ifdef FLASHATTENTION_D256_BWD
-        Tensor sP = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutPdS{});
-        Tensor sPt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutPdSt{});
-#else
         auto* smem_p = [&] {
             if constexpr (AliasPdS) { return shared_storage.tensors.mainloop.smem_ds.data(); }
             else { return shared_storage.tensors.mainloop.smem_p.data(); }
         }();
         Tensor sP = make_tensor(make_smem_ptr(smem_p), SmemLayoutPdS{});
         Tensor sPt = make_tensor(make_smem_ptr(smem_p), SmemLayoutPdSt{});
-#endif
         Tensor sdS = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdS{});
 
 #if defined(USE_PPU) && USE_AIU
@@ -1091,29 +1014,10 @@ struct CollectiveMainloopBwdSm80 {
         // They are consumed only when kUse_R2S_SliceLayout is true.
         Tensor sdS_slice = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdS_R2Slice{});
         Tensor sdSt_slice = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdSt_R2Slice{});
-#ifdef FLASHATTENTION_D256_BWD
-        Tensor sP_slice = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutPdS_R2Slice{});
-        Tensor sPt_slice = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_p.data()), SmemLayoutPdSt_R2Slice{});
-#else
         Tensor sP_slice = make_tensor(make_smem_ptr(smem_p), SmemLayoutPdS_R2Slice{});
         Tensor sPt_slice = make_tensor(make_smem_ptr(smem_p), SmemLayoutPdSt_R2Slice{});
 #endif
-#endif
         Tensor sdSt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdSt{});
-#ifdef FLASHATTENTION_D256_BWD
-        auto lse_smem = [&] {
-            if constexpr (DirectRowStats) { return static_cast<ElementAccum*>(nullptr); }
-            else { return shared_storage.tensors.mainloop.smem_lse.data(); }
-        }();
-        auto dpsum_smem = [&] {
-            if constexpr (DirectRowStats) { return static_cast<ElementAccum*>(nullptr); }
-            else { return shared_storage.tensors.mainloop.smem_dpsum.data(); }
-        }();
-        Tensor sLSE = make_tensor(make_smem_ptr(lse_smem), SmemLayoutLSE{});
-        Tensor sdPsum = make_tensor(make_smem_ptr(dpsum_smem), SmemLayoutLSE{});
-        Tensor sLSEMma = make_tensor(make_smem_ptr(lse_smem), SmemLayoutLSEMma{});
-        Tensor sdPsumMma = make_tensor(make_smem_ptr(dpsum_smem), SmemLayoutLSEMma{});
-#else
         auto smem_stats = [&](auto is_lse, auto layout) {
             if constexpr (AliasPdS) { return nullptr; }
             else {
@@ -1126,7 +1030,6 @@ struct CollectiveMainloopBwdSm80 {
         auto sdPsum = smem_stats(cute::false_type{}, SmemLayoutLSE{});
         auto sLSEMmaStaged = smem_stats(cute::true_type{}, SmemLayoutLSEMma{});
         auto sdPsumMmaStaged = smem_stats(cute::false_type{}, SmemLayoutLSEMma{});
-#endif
 
         bool const is_varlen_q = Varlen && params.cu_seqlens_q;
         bool const is_varlen_k = Varlen && params.cu_seqlens_k;
@@ -1144,11 +1047,6 @@ struct CollectiveMainloopBwdSm80 {
         Tensor gdO = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO)), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
         Tensor gK = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mK)), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
         Tensor gV = local_tile(make_mix_tensor_like(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mV)), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
-#ifdef FLASHATTENTION_D256_BWD
-        int const stats_offset = seqlen_info.offset_q_padded;
-        Tensor gLSE = local_tile(domain_offset(make_coord(stats_offset), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
-        Tensor gdPsum = local_tile(domain_offset(make_coord(stats_offset), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
-#else
         Tensor gLSE = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
         Tensor gdPsum = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
         auto stats_mma = [&](auto const& global, auto const& staged) {
@@ -1160,7 +1058,6 @@ struct CollectiveMainloopBwdSm80 {
         };
         Tensor sLSEMma = stats_mma(gLSE, sLSEMmaStaged);
         Tensor sdPsumMma = stats_mma(gdPsum, sdPsumMmaStaged);
-#endif
         Tensor gdQaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_q_padded * kHeadDim), mdQaccum), Shape<Int<kBlockM * kHeadDim>>{}, make_coord(_));  // (M * K, _)
 
         GmemTiledCopyQ gmem_tiled_copy_Q;
@@ -1182,12 +1079,6 @@ struct CollectiveMainloopBwdSm80 {
         Tensor tQsQ = gmem_thr_copy_Q.partition_D(sQ);
         Tensor tdOgdO = gmem_thr_copy_dO.partition_S(gdO);
         Tensor tdOsdO = gmem_thr_copy_dO.partition_D(sdO);
-#ifdef FLASHATTENTION_D256_BWD
-        Tensor tLSEgLSE = gmem_thr_copy_lse.partition_S(gLSE);
-        Tensor tLSEsLSE = gmem_thr_copy_lse.partition_D(sLSE);
-        Tensor tLSEgdPsum = gmem_thr_copy_lse.partition_S(gdPsum);
-        Tensor tLSEsdPsum = gmem_thr_copy_lse.partition_D(sdPsum);
-#else
         auto partition_stats = [&](auto const& stats) {
             if constexpr (AliasPdS) { return nullptr; }
             else { return gmem_thr_copy_lse.partition_D(stats); }
@@ -1196,7 +1087,6 @@ struct CollectiveMainloopBwdSm80 {
         auto tLSEsLSE = partition_stats(sLSE);
         Tensor tLSEgdPsum = gmem_thr_copy_lse.partition_S(gdPsum);
         auto tLSEsdPsum = partition_stats(sdPsum);
-#endif
         // We can reuse r2s_thr_copy_dQaccum for this partitioning
         Tensor tdQgdQaccum = r2s_thr_copy_dQaccum.partition_D(gdQaccum);
         // if (blockIdx.x == 0 && threadIdx.x == 128) { print(mdQaccum); printf("\n"); print(gdQaccum_); printf("\n"); print(gdQaccum); printf("\n"); print(tdQgdQaccum); printf("\n"); }
@@ -1418,27 +1308,7 @@ struct CollectiveMainloopBwdSm80 {
             tSsdPsumMma(make_coord(_, _0{}), _0{}, _, _)));  // (2, MMA_N, PIPE)
         // if (blockIdx.x == 0 && threadIdx.x == 128) { print(sLSEMma); printf("\n"); print(tLSEsLSE); printf("\n"); }
         // If we want to split the stats among the 8 threads that share the same rows.
-#ifdef FLASHATTENTION_D256_BWD
-        static constexpr int kStatsPerThread = cute::ceil_div(decltype(size(tSsLSE))::value, 8);
-
-        auto row_stats = [&](auto const& global) {
-            if constexpr (DirectRowStats) {
-                auto layout = make_layout(
-                    make_shape(Int<kBlockM>{}, Int<kBlockN>{}, size<1>(global)),
-                    make_stride(_1{}, _0{}, Int<kBlockM>{}));
-                auto view = make_tensor(global.data(), layout);
-                auto mma = group_modes<0, 2>(logical_divide(thr_mma_SdP.partition_C(view), Shape<_2>{})(
-                    make_coord(_, make_coord(_, _0{})), _, _, _));
-                return group_modes<0, 2>(mma(make_coord(_0{}, _), _, _0{}, _));
-            } else {
-                return cute::tuple<>();
-            }
-        };
-        auto tSgLSE = row_stats(gLSE);
-        auto tSgdPsum = row_stats(gdPsum);
-#else
         static constexpr int kStatsPerThread = cute::ceil_div(decltype(size<0>(tSsLSE))::value * kStages, 8);
-#endif
 
         // Predicates
         Tensor cQ = cute::make_identity_tensor(select<0, 2>(TileShape_MNK{}));
@@ -1502,15 +1372,6 @@ struct CollectiveMainloopBwdSm80 {
                 // offset(n,k) = (k/2)*kHalfSize + n*kTile8x128 + (k%2)*kAtomSize
                 const Element* block_v_ptr = mV.data().get()
                     + (seqlen_info.offset_k + n_block * kBlockN) * get<0>(params.stride_V);
-#ifdef FLASHATTENTION_D256_BWD
-                constexpr bool bounded = DirectRowStats && kBlockM == 64;
-                const int logical_row = n_block * kBlockN;
-                auto input_desc = gmem_tiled_copy_V.desc_;
-                const Element* head = mV.data().get() + seqlen_info.offset_k * get<0>(params.stride_V);
-                if (bounded) {
-                    input_desc.init(nullptr, seqlen_info.seqlen_k, kHeadDim, get<0>(params.stride_V));
-                }
-#endif
                 static constexpr int kAiuTileH = 8;
                 static constexpr int kAiuTileW = 64;                                     // AIU atom width
                 static constexpr int kNumKTilesTotal = kHeadDim / kAiuTileW;             // 4 for hdim256, 2 for hdim128
@@ -1519,23 +1380,6 @@ struct CollectiveMainloopBwdSm80 {
                 static constexpr int kAtomSize = kAiuTileH * kAiuTileW;                  // 8x64 = 512
                 static constexpr int kTile8x128 = kAiuTileH * 2 * kAiuTileW;             // 8x128 = 1024
                 static constexpr int kHalfSize = kBlockN * 2 * kAiuTileW;                // blockN x 128
-#ifdef FLASHATTENTION_D256_BWD
-                #pragma unroll
-                for (int tile_linear = warp_idx; tile_linear < kTotalTiles; tile_linear += NumMmaWarps) {
-                    int const n = tile_linear / kNumKTilesTotal;
-                    int const k = tile_linear % kNumKTilesTotal;
-                    const Element* tile_gmem = block_v_ptr
-                        + n * kAiuTileH * get<0>(params.stride_V)
-                        + k * kBlockKGmem;
-                    auto tile_smem = sV_AIU_COPY_CVT.data()
-                        + (k / 2) * kHalfSize + n * kTile8x128 + (k % 2) * kAtomSize;
-                    Gmem_copy_struct_KV::copy(
-                        cute::raw_pointer_cast(tile_smem),
-                        bounded ? head : tile_gmem,
-                        input_desc,
-                        bounded ? k * kBlockKGmem : 0, bounded ? logical_row + (tile_linear / kNumKTilesTotal) * kAiuTileH : 0);
-                }
-#else
                 int const rows_left = seqlen_k - n_block * kBlockN;
                 auto copy_pieces = [&](auto bounded) {
                     #pragma unroll
@@ -1556,7 +1400,6 @@ struct CollectiveMainloopBwdSm80 {
                     if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
-#endif
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_V, tVgV, tVsV, t0KVcKV, tVpV);
@@ -1585,15 +1428,6 @@ struct CollectiveMainloopBwdSm80 {
                 // offset(n,k) = (k/2)*kHalfSize + n*kTile8x128 + (k%2)*kAtomSize
                 const Element* block_k_ptr = mK.data().get()
                     + (seqlen_info.offset_k + n_block * kBlockN) * get<0>(params.stride_K);
-#ifdef FLASHATTENTION_D256_BWD
-                constexpr bool bounded = DirectRowStats && kBlockM == 64;
-                const int logical_row = n_block * kBlockN;
-                auto input_desc = gmem_tiled_copy_K.desc_;
-                const Element* head = mK.data().get() + seqlen_info.offset_k * get<0>(params.stride_K);
-                if (bounded) {
-                    input_desc.init(nullptr, seqlen_info.seqlen_k, kHeadDim, get<0>(params.stride_K));
-                }
-#endif
                 static constexpr int kAiuTileH = 8;
                 static constexpr int kAiuTileW = 64;                                     // AIU atom width
                 static constexpr int kNumKTilesTotal = kHeadDim / kAiuTileW;             // 4 for hdim256, 2 for hdim128
@@ -1602,23 +1436,6 @@ struct CollectiveMainloopBwdSm80 {
                 static constexpr int kAtomSize = kAiuTileH * kAiuTileW;                  // 8x64 = 512
                 static constexpr int kTile8x128 = kAiuTileH * 2 * kAiuTileW;             // 8x128 = 1024
                 static constexpr int kHalfSize = kBlockN * 2 * kAiuTileW;                // blockN x 128
-#ifdef FLASHATTENTION_D256_BWD
-                #pragma unroll
-                for (int tile_linear = warp_idx; tile_linear < kTotalTiles; tile_linear += NumMmaWarps) {
-                    int const n = tile_linear / kNumKTilesTotal;
-                    int const k = tile_linear % kNumKTilesTotal;
-                    const Element* tile_gmem = block_k_ptr
-                        + n * kAiuTileH * get<0>(params.stride_K)
-                        + k * kBlockKGmem;
-                    auto tile_smem = sK_AIU_COPY_CVT.data()
-                        + (k / 2) * kHalfSize + n * kTile8x128 + (k % 2) * kAtomSize;
-                    Gmem_copy_struct_KV::copy(
-                        cute::raw_pointer_cast(tile_smem),
-                        bounded ? head : tile_gmem,
-                        input_desc,
-                        bounded ? k * kBlockKGmem : 0, bounded ? logical_row + (tile_linear / kNumKTilesTotal) * kAiuTileH : 0);
-                }
-#else
                 int const rows_left = seqlen_k - n_block * kBlockN;
                 auto copy_pieces = [&](auto bounded) {
                     #pragma unroll
@@ -1639,7 +1456,6 @@ struct CollectiveMainloopBwdSm80 {
                     if (rows_left < kBlockN) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
-#endif
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_K, tKgK, tKsK, t0KVcKV, tKpK);
@@ -1694,26 +1510,6 @@ struct CollectiveMainloopBwdSm80 {
                 static_assert(kBlockKGmem == 64, "AIU hierarchical layout assumes 8x64 atom");
                 const Element* block_q_ptr = mQ.data().get()
                     + (seqlen_info.offset_q + m_block * kBlockM) * get<0>(params.stride_Q);
-#ifdef FLASHATTENTION_D256_BWD
-                constexpr bool bounded = DirectRowStats && kBlockM == 64;
-                const int logical_row = m_block * kBlockM;
-                auto input_desc = gmem_tiled_copy_Q.desc_;
-                const Element* head = mQ.data().get() + seqlen_info.offset_q * get<0>(params.stride_Q);
-                if (bounded) {
-                    input_desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(params.stride_Q));
-                }
-                if constexpr (bounded && NumMmaWarps == 16) {
-                    // Interleave the same 8-row subtiles in one 16x64 AIU request.
-                    using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
-                    static_assert(kBlockM == Loader::Rows && kHeadDim == Loader::Bands * Loader::BandWidth);
-                    static_assert(NumMmaWarps == Loader::Bands * (Loader::Rows / Loader::StripeRows));
-                    const int stripe = warp_idx / Loader::Bands;
-                    auto* stage = cute::raw_pointer_cast(sQ_AIU_COPY_CVT.data()) + smem_pipe_write * Loader::StageElements;
-                    Loader::copy_stripe(stage, head, input_desc, stripe, warp_idx % Loader::Bands,
-                                        logical_row + stripe * Loader::StripeRows);
-                    return;
-                }
-#endif
                 static constexpr int kAiuTileH = 8;
                 static constexpr int kAiuTileW = 64;                                     // AIU atom width
                 static constexpr int kNumKTilesTotal = kHeadDim / kAiuTileW;             // 4 for hdim256, 2 for hdim128
@@ -1751,19 +1547,6 @@ struct CollectiveMainloopBwdSm80 {
                 }
 
                 // Loop body: only 1 smem add + copy + 2 constant increments
-#ifdef FLASHATTENTION_D256_BWD
-                #pragma unroll
-                for (int tile_linear = warp_idx; tile_linear < kTotalTiles; tile_linear += NumMmaWarps) {
-                    auto tile_smem = smem_loop_base + smem_m_half_offset;
-                    Gmem_copy_struct_Q::copy(
-                        cute::raw_pointer_cast(tile_smem),
-                        bounded ? head : tile_gmem,
-                        input_desc,
-                        bounded ? (warp_idx & (kNumKTilesTotal - 1)) * kBlockKGmem : 0, bounded ? logical_row + (tile_linear / kNumKTilesTotal) * kAiuTileH : 0);
-                    tile_gmem += static_cast<int64_t>(kMStride) * gmem_m_stride_Q;
-                    smem_m_half_offset += kSmemMHalfDelta;
-                }
-#else
                 int const rows_left = seqlen_info.seqlen_q - m_block * kBlockM;
                 auto copy_pieces = [&](auto bounded) {
                     auto gmem = tile_gmem;
@@ -1782,7 +1565,6 @@ struct CollectiveMainloopBwdSm80 {
                     if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
-#endif
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_Q, tQgQ_cur, tQsQ_cur, t0QcQ, tQpQ);
@@ -1800,15 +1582,6 @@ struct CollectiveMainloopBwdSm80 {
                 }
             }
 #endif
-#ifdef FLASHATTENTION_D256_BWD
-            if constexpr (!DirectRowStats) {
-                Tensor src = tLSEgLSE(_, _, m_block);
-                Tensor dst = tLSEsLSE(_, _, smem_pipe_write);
-                #pragma unroll
-                for (int m = 0; m < size<1>(tLSEsLSE); ++m) {
-                    if (get<0>(tLSEcLSE(_0{}, m)) < kBlockM) {
-                        cute::copy(gmem_tiled_copy_lse, src(_, m), dst(_, m));
-#else
             if constexpr (!AliasPdS) {
                 Tensor tLSEgLSE_cur = tLSEgLSE(_, _, m_block);
                 Tensor tLSEsLSE_cur = tLSEsLSE(_, _, smem_pipe_write);
@@ -1816,7 +1589,6 @@ struct CollectiveMainloopBwdSm80 {
                 for (int m = 0; m < size<1>(tLSEsLSE); ++m) {
                     if (get<0>(tLSEcLSE(_0{}, m)) < kBlockM) {
                         cute::copy(gmem_tiled_copy_lse, tLSEgLSE_cur(_, m), tLSEsLSE_cur(_, m));
-#endif
                     }
                 }
             }
@@ -1840,26 +1612,6 @@ struct CollectiveMainloopBwdSm80 {
                 // offset(m,k) = (k/2)*kHalfSize + (m/2)*kTile16x128 + (k%2)*kTile16x64 + (m%2)*kAtomSize
                 const Element* block_do_ptr = mdO.data().get()
                     + (seqlen_info.offset_q + m_block * kBlockM) * get<0>(params.stride_dO);
-#ifdef FLASHATTENTION_D256_BWD
-                constexpr bool bounded = DirectRowStats && kBlockM == 64;
-                const int logical_row = m_block * kBlockM;
-                auto input_desc = gmem_tiled_copy_dO.desc_;
-                const Element* head = mdO.data().get() + seqlen_info.offset_q * get<0>(params.stride_dO);
-                if (bounded) {
-                    input_desc.init(nullptr, seqlen_info.seqlen_q, kHeadDim, get<0>(params.stride_dO));
-                }
-                if constexpr (bounded && NumMmaWarps == 16) {
-                    // Interleave the same 8-row subtiles in one 16x64 AIU request.
-                    using Loader = PPU0015_D256_PairedKVLoad<Element, false>;
-                    static_assert(kBlockM == Loader::Rows && kHeadDim == Loader::Bands * Loader::BandWidth);
-                    static_assert(NumMmaWarps == Loader::Bands * (Loader::Rows / Loader::StripeRows));
-                    const int stripe = warp_idx / Loader::Bands;
-                    auto* stage = cute::raw_pointer_cast(sdO_AIU_COPY_CVT.data()) + smem_pipe_write * Loader::StageElements;
-                    Loader::copy_stripe(stage, head, input_desc, stripe, warp_idx % Loader::Bands,
-                                        logical_row + stripe * Loader::StripeRows);
-                    return;
-                }
-#endif
                 static constexpr int kAiuTileH = 8;
                 static constexpr int kAiuTileW = 64;                                     // AIU atom width
                 static constexpr int kNumKTilesTotal = kHeadDim / kAiuTileW;             // 4 for hdim256, 2 for hdim128
@@ -1897,19 +1649,6 @@ struct CollectiveMainloopBwdSm80 {
                 }
 
                 // Loop body: only 1 smem add + copy + 2 constant increments
-#ifdef FLASHATTENTION_D256_BWD
-                #pragma unroll
-                for (int tile_linear = warp_idx; tile_linear < kTotalTiles; tile_linear += NumMmaWarps) {
-                    auto tile_smem = smem_loop_base + smem_m_half_offset;
-                    Gmem_copy_struct_Q::copy(
-                        cute::raw_pointer_cast(tile_smem),
-                        bounded ? head : tile_gmem,
-                        input_desc,
-                        bounded ? (warp_idx & (kNumKTilesTotal - 1)) * kBlockKGmem : 0, bounded ? logical_row + (tile_linear / kNumKTilesTotal) * kAiuTileH : 0);
-                    tile_gmem += static_cast<int64_t>(kMStride) * gmem_m_stride_dO;
-                    smem_m_half_offset += kSmemMHalfDelta;
-                }
-#else
                 int const rows_left = seqlen_info.seqlen_q - m_block * kBlockM;
                 auto copy_pieces = [&](auto bounded) {
                     auto gmem = tile_gmem;
@@ -1928,7 +1667,6 @@ struct CollectiveMainloopBwdSm80 {
                     if (rows_left < kBlockM) { copy_pieces(cute::true_type{}); }
                     else { copy_pieces(cute::false_type{}); }
                 } else { copy_pieces(cute::false_type{}); }
-#endif
             } else {
                 flash::copy</*Is_even_MN=*/true>(
                     gmem_tiled_copy_dO, tdOgdO_cur, tdOsdO_cur, t0QcQ, tQpQ);
@@ -1946,15 +1684,6 @@ struct CollectiveMainloopBwdSm80 {
                 }
             }
 #endif
-#ifdef FLASHATTENTION_D256_BWD
-            if constexpr (!DirectRowStats) {
-                Tensor src = tLSEgdPsum(_, _, m_block);
-                Tensor dst = tLSEsdPsum(_, _, smem_pipe_write);
-                #pragma unroll
-                for (int m = 0; m < size<1>(tLSEsdPsum); ++m) {
-                    if (get<0>(tLSEcLSE(_0{}, m)) < kBlockM) {
-                        cute::copy(gmem_tiled_copy_lse, src(_, m), dst(_, m));
-#else
             if constexpr (!AliasPdS) {
                 Tensor tLSEgdPsum_cur = tLSEgdPsum(_, _, m_block);
                 Tensor tLSEsdPsum_cur = tLSEsdPsum(_, _, smem_pipe_write);
@@ -1962,7 +1691,6 @@ struct CollectiveMainloopBwdSm80 {
                 for (int m = 0; m < size<1>(tLSEsdPsum); ++m) {
                     if (get<0>(tLSEcLSE(_0{}, m)) < kBlockM) {
                         cute::copy(gmem_tiled_copy_lse, tLSEgdPsum_cur(_, m), tLSEsdPsum_cur(_, m));
-#endif
                     }
                 }
             }
@@ -1997,11 +1725,7 @@ struct CollectiveMainloopBwdSm80 {
             if (m_block + (kStages > 1 ? kStages - 1 : 1) < m_block_max) {
                 load_Q_LSE(m_block + (kStages > 1 ? kStages - 1 : 1), kStages > 1 ? smem_pipe_write : 0);
             }
-#ifdef FLASHATTENTION_D256_BWD
-            cute::cp_async_fence();
-#else
             if constexpr (!CombineQdOCopy) { cute::cp_async_fence(); }
-#endif
         };
 
         auto load_dO_next = [&] {
@@ -2012,16 +1736,9 @@ struct CollectiveMainloopBwdSm80 {
             }
             // int smem_pipe_write_do_cur = Q_dO_same_stages ? smem_pipe_write : smem_pipe_write_do;
             if (m_block + kStages_dO < m_block_max) {
-#ifdef FLASHATTENTION_D256_BWD
-                // load_dO_dPsum(m_block + kStages_dO, kStages_dO > 1 ? smem_pipe_write_do_cur : 0);
-#endif
                 load_dO_dPsum(m_block + kStages_dO, kStages_dO > 1 ? smem_pipe_write_do : 0);
             }
-#ifdef FLASHATTENTION_D256_BWD
-            cute::cp_async_fence();
-#else
             if constexpr (!CombineQdOCopy) { cute::cp_async_fence(); }
-#endif
         };
 
         // With Load_dO_in_S, each iteration loads the dO its own dP gemm consumes (block m_block)
@@ -2044,11 +1761,16 @@ struct CollectiveMainloopBwdSm80 {
             cute::copy(smem_tiled_copy_KV, tdPsV, tdPrV_copy_view);
         }
 
+        // With MdQ=2 the CVT column permutation stays within each thread.
+        auto dq_accum_index = [](int i) {
+            if constexpr (AliasPdS && Use_CVT_SWZL_LD) { return (i & ~0x14) | ((i & 0x4) << 2) | ((i & 0x10) >> 2); }
+            else { return i; }
+        };
+
 #ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
+        static constexpr bool EarlyDout = ScheduledD256 && OverlapExpInDP && !dKV_swapAB;
         // A semaphore must stay held until this tile's dQ updates are issued.
-        static constexpr bool DeferDq = DirectRowStats && Use_CVT_SWZL_LD && !KV_in_regs && !UseDqSemaphore;
-        static_assert(!ParallelD256 || DeferDq, "Packed dQ planes require the deferred CVT writes");
+        static constexpr bool DeferDq = EarlyDout && !Deterministic;
         auto deferred_dq = cute::conditional_return<DeferDq>(
             partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{})),
             nullptr);
@@ -2074,19 +1796,18 @@ struct CollectiveMainloopBwdSm80 {
             }
         };
         auto dq_base = [&](int tile, int delta = 0) {
-            constexpr int WarpBit = 256;
-            if constexpr (OwnsDqPartition) {
-                const int lane = thread_idx + ((thread_idx & WarpBit) >> 8) * (4 * NumMmaThreads - WarpBit);
-                return owned_dq_tile(delta) + lane;
-            }
+            // The private plane uses the same register order as the active tile.
+            int const shift = Use_CVT_SWZL_LD && (thread_idx & 256) ? 4 * NumMmaThreads - 256 : 0;
+            if constexpr (OwnsDqPartition) { return owned_dq_tile(delta) + thread_idx + shift; }
             auto own = tdQgdQaccum(_, _, tile);
-            return &own(0) + ((thread_idx & WarpBit) >> 8) * (4 * NumMmaThreads - WarpBit);
+            return &own(0) + shift;
         };
         auto publish_dq = [&](auto& fragment, float* base, auto begin, auto count, auto direct) {
             auto source = r2s_thr_copy_dQaccum.retile_S(fragment);
             for_each(make_int_sequence<decltype(count)::value>{}, [&](auto i) {
                 constexpr int index = decltype(begin)::value + decltype(i)::value;
-                constexpr int offset = (index & ~4) * NumMmaThreads + ((index & 4) << 6);
+                constexpr int offset = Use_CVT_SWZL_LD
+                    ? (index & ~4) * NumMmaThreads + ((index & 4) << 6) : index * NumMmaThreads;
                 if constexpr (decltype(direct)::value) {
                     base[offset] = source(index);
                 } else {
@@ -2094,49 +1815,11 @@ struct CollectiveMainloopBwdSm80 {
                 }
             });
         };
-#else
-        static constexpr bool DeferDq = false;
-#endif
-#if defined(USE_PPU) && USE_AIU
-        constexpr bool EarlyDout = DirectRowStats && Use_CVT_SWZL_LD && !dKV_swapAB;
-#else
-        constexpr bool EarlyDout = false;
-#endif
-        // Q/dO and P/dS are exchanged only through shared memory. Keep
-        // global ordering at the dQ handoff and at K-tile boundaries.
-        auto sync_shared_tile = [] {
-#if defined(USE_PPU) && USE_AIU
-            if constexpr (EarlyDout) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
-            else
-#endif
-            { __syncthreads(); }
-        };
-#else
-        // With MdQ=2 the CVT column permutation stays within each thread.
-        auto dq_accum_index = [](int i) {
-            if constexpr (AliasPdS && Use_CVT_SWZL_LD) { return (i & ~0x14) | ((i & 0x4) << 2) | ((i & 0x10) >> 2); }
-            else { return i; }
-        };
 
 #endif
         auto bwd_step = [&](int m_block, auto mask_fn) {
             Tensor tSrS = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             clear(tSrS);
-#ifdef FLASHATTENTION_D256_BWD
-            Tensor tLSErLSE = cute::conditional_return<!ShuffleLSE>(
-                make_fragment_like(tSsLSE(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
-            Tensor tLSErdPsum = cute::conditional_return<!ShuffledPsum>(
-                make_fragment_like(tSsdPsum(_, _0{})), make_tensor<ElementAccum>(Int<kStatsPerThread>{}));
-            if constexpr (DirectRowStats) {
-                cute::copy(tSgLSE(_, m_block), tLSErLSE);
-                cute::copy(tSgdPsum(_, m_block), tLSErdPsum);
-            }
-            // Single-buffered head dims (hdim256) drain everything here: dO is loaded from the
-            // S-gemm hook (Load_dO_in_S), not prefetched at the tail, so it is never outstanding at
-            // the loop top. Multi-stage head dims keep one Q group in flight, hence wait<1>.
-            flash::cp_async_wait<(kStages > 1 && !DirectRowStats) ? 1 : 0>();
-            sync_shared_tile();
-#else
             // Single-buffered head dims (hdim256) drain everything here: dO is loaded from the
             // S-gemm hook (Load_dO_in_S), not prefetched at the tail, so it is never outstanding at
             // the loop top. Multi-stage head dims keep one Q group in flight, hence wait<1>.
@@ -2148,17 +1831,19 @@ struct CollectiveMainloopBwdSm80 {
             }
             flash::cp_async_wait<(kStages > 1 && !CombineQdOCopy && !AliasPdS) ? 1 : 0>();
 #if defined(USE_PPU) && USE_AIU
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr (EarlyDout) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
+            else
+#endif
             if constexpr (AliasPdS && Use_CVT_SWZL_LD) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
             else
 #endif
             { __syncthreads(); }
-#endif
             Tensor tSrQ = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sQ(_, _, _0{}));
             Tensor tSrK = cute::conditional_return<KV_in_regs>(tSrK_kv, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sK));
             // if (cute::thread0()) { print(tiled_mma_SdP); print(tSrS); printf("\n"); print(tSrQ); printf("\n"); print(tSrK); printf("\n"); print(tSsQ); printf("\n"); print(tSsK); printf("\n"); }
             /** recompute s=Q*K^T */
 #ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
             if constexpr (DeferDq) {
                 if (m_block > m_block_min && !first_dq_in_partition) {
                     float* old_tile = dq_base(m_block - 1, -1);
@@ -2173,13 +1858,13 @@ struct CollectiveMainloopBwdSm80 {
                             publish_dq(deferred_dq, old_tile, Int<step / Burst * PerBurst>{}, Int<PerBurst>{}, cute::false_type{});
                         }
                     };
-                    flash::d256_dp_prefetch<2>(
+                    d256_dp_prefetch<2>(
                         tSrS, tSrQ, tSrK, tSsQ(_, _, _, smem_pipe_read), tSsK, tiled_mma_SdP,
                         smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, drain);
                 } else if constexpr (OwnsDqPartition) {
                     // Start a private plane with the same load distance as
                     // subsequent contributors, even before dQ can be drained.
-                    flash::d256_dp_prefetch<2>(
+                    d256_dp_prefetch<2>(
                         tSrS, tSrQ, tSrK, tSsQ(_, _, _, smem_pipe_read), tSsK, tiled_mma_SdP,
                         smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV,
                         [](auto) {});
@@ -2191,18 +1876,6 @@ struct CollectiveMainloopBwdSm80 {
                 }
             } else
 #endif
-            {
-                flash::gemm_sm80<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB>(
-                    tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
-                    tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO,
-                    smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr));
-            }
-            if constexpr (DirectRowStats) {
-                // Loaded before the S GEMM.
-            } else if constexpr (!ShuffleLSE) {
-                cute::copy(tSsLSE(_, kStages > 1 ? smem_pipe_read : 0), tLSErLSE);
-            } else {
-#else
             flash::gemm_sm80<false /*A_in_regs*/, KV_in_regs /*B_in_regs*/, SdP_swapAB
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                 , 1 /*PrefetchB*/
@@ -2216,7 +1889,6 @@ struct CollectiveMainloopBwdSm80 {
             if constexpr (!OverlapExpInDP && !ShuffleLSE) {
                 cute::copy(tSsLSE(_, AliasPdS ? m_block : (kStages > 1 ? smem_pipe_read : 0)), tLSErLSE);
             } else if constexpr (ShuffleLSE) {
-#endif
                 #pragma unroll
                 for (int i = 0; i < kStatsPerThread; ++i) {
                     // It's ok to read OOB, since we made sure sLSE is large enough and we won't use the OOB values
@@ -2232,10 +1904,6 @@ struct CollectiveMainloopBwdSm80 {
             auto dtanh = [&] { if constexpr (Has_softcap) return flash::calculate_dtanh(scores); else return nullptr; }();
             mask_fn(tSrS, m_block);
 
-#ifdef FLASHATTENTION_D256_BWD
-            if constexpr (!DirectRowStats) {
-                /** recompute P = softmax(S)*/
-#else
             /** recompute P = softmax(S)*/
             auto exp_scores = [&](int step, int steps) {
                 constexpr int values = decltype(size(scores))::value;
@@ -2249,7 +1917,6 @@ struct CollectiveMainloopBwdSm80 {
                 }
             };
             if constexpr (!OverlapExpInDP) {
-#endif
                 #pragma unroll
                 for (int mi = 0; mi < size<0>(scores); ++mi) {
                     float const lse_scaled = [&] {
@@ -2270,64 +1937,6 @@ struct CollectiveMainloopBwdSm80 {
                 cute::copy(tSsdPsum(_, m_block), tLSErdPsum);
             }
             int smem_pipe_read_do_cur = Q_dO_same_stages ? smem_pipe_read : smem_pipe_read_do;
-#ifdef FLASHATTENTION_D256_BWD
-            if constexpr (!DirectRowStats) {
-                flash::cp_async_wait<(kStages_dO > 1) ? 1 : 0>();
-                __syncthreads();
-            }
-            auto hook = cute::conditional_return<(kStages > 1)>(load_Q_next, nullptr);
-            Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
-            Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
-#if defined(USE_PPU) && USE_AIU
-            if constexpr (DirectRowStats) {
-                constexpr int Rows = decltype(size<0>(scores))::value;
-                constexpr int Columns = decltype(size<1>(scores))::value;
-                constexpr int Steps = decltype(size<2>(tdPrdO))::value;
-                auto compute_p = [&](auto step) {
-                    if constexpr (decltype(step)::value == 0) { load_Q_next(); }
-                    if constexpr (OwnsDqPartition && decltype(step)::value == 2) {
-                        if (!first_dq_in_partition) {
-                            constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
-                            // Request the accumulator lines during dP, before the deferred atomics.
-                            float* line = owned_dq_tile(0) + thread_idx * stride;
-                            __ppu_prefetch_nonebulk_LLC(line);
-                            __ppu_prefetch_nonebulk_LLC(line + stride / 2);
-                        }
-                    }
-                    if constexpr (PackedOrderedWrites && decltype(step)::value == 2) {
-                        if (n_block > 0) {
-                            constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
-                            auto tile = gdQaccum(_, m_block);
-                            float* base = raw_pointer_cast(tile.data()) + thread_idx * stride;
-                            // Hint the dQ tile while dP runs, ahead of the semaphore and dQ GEMM.
-                            __ppu_prefetch_nonebulk_LLC(base);
-                        }
-                    }
-                    for_each(make_int_sequence<Rows * Columns>{}, [&](auto i) {
-                        constexpr int index = decltype(i)::value;
-                        if constexpr (index * Steps / (Rows * Columns) == decltype(step)::value) {
-                            constexpr int row = index / Columns, col = index % Columns;
-                            scores(row, col) = exp2f(scores(row, col) * params.softmax_scale_log2 - tLSErLSE(row));
-                        }
-                    });
-                };
-                flash::d256_dp_prefetch<3>(
-                    tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
-                    tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV,
-                    smem_thr_copy_QdO, smem_thr_copy_KV, compute_p);
-            } else
-#endif
-            {
-                flash::gemm_sm80<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB>(
-                    tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
-                    tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
-            }
-            if constexpr (DirectRowStats) {
-                // Loaded before the S GEMM.
-            } else if constexpr (!ShuffledPsum) {
-                cute::copy(tSsdPsum(_, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tLSErdPsum);
-            } else {
-#else
             if constexpr (!CombineQdOCopy && !AliasPdS) {
                 flash::cp_async_wait<(kStages_dO > 1) ? 1 : 0>();
                 __syncthreads();
@@ -2375,6 +1984,37 @@ struct CollectiveMainloopBwdSm80 {
             }();
             Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
             Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr (EarlyDout) {
+                constexpr int Steps = decltype(size<2>(tdPrdO))::value;
+                auto compute_p = [&](auto step) {
+                    if constexpr (decltype(step)::value == 0) { load_Q_next(); }
+                    if constexpr (OwnsDqPartition && decltype(step)::value == 2) {
+                        if (!first_dq_in_partition) {
+                            constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
+                            // Request the accumulator lines during dP, before the deferred atomics.
+                            float* line = owned_dq_tile(0) + thread_idx * stride;
+                            __ppu_prefetch_nonebulk_LLC(line);
+                            __ppu_prefetch_nonebulk_LLC(line + stride / 2);
+                        }
+                    }
+                    if constexpr (PackedD256 && decltype(step)::value == 2) {
+                        if (n_block > 0) {
+                            constexpr int stride = kBlockM * kHeadDim / NumMmaThreads;
+                            auto tile = gdQaccum(_, m_block);
+                            float* base = raw_pointer_cast(tile.data()) + thread_idx * stride;
+                            // Hint the dQ tile while dP runs, ahead of the semaphore and dQ GEMM.
+                            __ppu_prefetch_nonebulk_LLC(base);
+                        }
+                    }
+                    exp_scores(decltype(step)::value, Steps);
+                };
+                d256_dp_prefetch<3>(
+                    tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
+                    tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV,
+                    smem_thr_copy_QdO, smem_thr_copy_KV, compute_p);
+            } else
+#endif
             flash::gemm_sm80<false /*A_in_regs*/, V_in_regs || KV_in_regs, SdP_swapAB>(
                 tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
                 tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
@@ -2382,7 +2022,6 @@ struct CollectiveMainloopBwdSm80 {
             if constexpr (!OverlapExpInDP && !ShuffledPsum) {
                 cute::copy(tSsdPsum(_, AliasPdS ? m_block : (kStages_dO > 1 ? smem_pipe_read_do_cur : 0)), tLSErdPsum);
             } else if constexpr (ShuffledPsum) {
-#endif
                 #pragma unroll
                 for (int i = 0; i < kStatsPerThread; ++i) {
                     tLSErdPsum(i) = tSsdPsum((thread_idx % 32) / 4 + i * 8, kStages_dO > 1 ? smem_pipe_read_do_cur : 0);
@@ -2409,27 +2048,10 @@ struct CollectiveMainloopBwdSm80 {
 
             // Convert scores from fp32 to fp16/bf16
 #ifdef FLASHATTENTION_D256_BWD
-            Tensor rP = make_tensor_like<Element>(tSrS);
-            flash::convert_type_out(tSrS, rP);
-            if constexpr (!Mma_dKV_is_RS) {
-                Tensor tPaP = r2s_thr_copy_PdS.retile_S(rP);  // ((Atom,AtomNum), MMA_N, MMA_N)
-                cute::copy(r2s_tiled_copy_PdS, tPaP, tPsP);
-            }
-            Tensor rdS = make_tensor_like<Element>(tdPrdP);
-            flash::convert_type_out(tdPrdP, rdS);
-            if constexpr (!Mma_dKV_is_RS && !Stagger_dQ_dV && !DirectRowStats) {
-                __syncthreads();  // P is visible before dV starts
-            }
-            // For hdim 64, It's faster to write to smem_dS first before the dV gemm
-            Tensor tdSadS = r2s_thr_copy_PdS.retile_S(rdS);   // ((Atom,AtomNum), MMA_N, MMA_N)
-            cute::copy(r2s_tiled_copy_PdS, tdSadS, tdSsdS);
-            // sP and sdS live in separate smem arrays, so one barrier can cover both. We need it here
-            // rather than after the dV gemm because dK now runs first and reads sdS.
-            if constexpr (Stagger_dQ_dV || DirectRowStats) {
-                sync_shared_tile();
-            }
+            if constexpr (!OverlapExpInDP || EarlyDout) {
 #else
             if constexpr (!OverlapExpInDP) {
+#endif
                 flash::convert_type_out(tSrS, rP);
                 if constexpr (!Mma_dKV_is_RS) {
                     Tensor tPaP = r2s_thr_copy_PdS.retile_S(rP);  // ((Atom,AtomNum), MMA_N, MMA_N)
@@ -2444,12 +2066,18 @@ struct CollectiveMainloopBwdSm80 {
             if constexpr (AliasPdS && Use_CVT_SWZL_LD) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
             else
 #endif
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr (!Mma_dKV_is_RS && !Stagger_dQ_dV && !EarlyDout) { __syncthreads(); }
+#else
             if constexpr (!Mma_dKV_is_RS && !Stagger_dQ_dV) { __syncthreads(); }  // Make sure P is written
+#endif
             Tensor tdSadS = r2s_thr_copy_PdS.retile_S(rdS);   // ((Atom,AtomNum), MMA_N, MMA_N)
             if constexpr (!AliasPdS) { cute::copy(r2s_tiled_copy_PdS, tdSadS, tdSsdS); }
             // sP and sdS live in separate smem arrays, so one barrier can cover both. We need it here
             // rather than after the dV gemm because dK now runs first and reads sdS.
             if constexpr (Stagger_dQ_dV) { __syncthreads(); }
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr (EarlyDout) { __ppu_barrier_sync(0, NumMmaThreads, 1); }
 #endif
 
             /** dV = P^T*dO */
@@ -2479,7 +2107,6 @@ struct CollectiveMainloopBwdSm80 {
                 } else {
                     Tensor tdVrP = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(thr_mma_dKV, sPt);
 #ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
                     if constexpr (EarlyDout) {
                         constexpr int Steps = decltype(size<2>(tdVrdO))::value;
                         auto after_last_shared_load = [&](auto step) {
@@ -2492,50 +2119,16 @@ struct CollectiveMainloopBwdSm80 {
                                     asm volatile("" : "+r"(fragment(i)));
                                 }
                                 __ppu_sched_bound();
-                                sync_shared_tile();
+                                __ppu_barrier_sync(0, NumMmaThreads, 1);
                                 load_dO_next();
                             }
                         };
-                        flash::d256_dp_prefetch<2>(
+                        d256_dp_prefetch<2>(
                             tdVrdV, tdVrP, tdVrdO, tdVsPt, tdVsdO_cur, tiled_mma_dKV,
                             smem_tiled_copy_PdSt, smem_tiled_copy_QdOt,
                             smem_thr_copy_PdSt, smem_thr_copy_QdOt, after_last_shared_load);
                     } else
 #endif
-                    {
-                        flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dKV_swapAB>(
-                            tdVrdV, tdVrP, tdVrdO, tdVsPt, tdVsdO_cur,
-                            tiled_mma_dKV, smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt, hook);
-                    }
-                }
-                // if (cute::thread0()) { print_tensor(tdVrdV); }
-            };
-            auto wait_dq = [&] {
-                int const dq_rank = n_block;
-                if (!SkipDqSemaphoreEnds || dq_rank != 0) {
-                    if constexpr (PackedD256) {
-                        cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
-                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, dq_rank);
-                    } else {
-                        // SyncwarpSync requires the lane index of every warp.
-                        DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                           m_block * dq_m_stride, dq_rank);
-                    }
-                }
-            };
-            /** dQ = dS*K */
-            auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (UseDqSemaphore && !Is_local && !UseCtaDqWait && !PackedD256) { wait_dq(); }
-                auto fresh_dq = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
-#if defined(USE_PPU) && USE_AIU
-                auto& tdQrdQ = [&]() -> auto& {
-                    if constexpr (DeferDq) { return deferred_dq; }
-                    else { return fresh_dq; }
-                }();
-#else
-                auto& tdQrdQ = fresh_dq;
-#endif
-#else
                     flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dKV_swapAB>(
                         tdVrdV, tdVrP, tdVrdO, tdVsPt, tdVsdO_cur,
                         tiled_mma_dKV, smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt, hook);
@@ -2544,7 +2137,11 @@ struct CollectiveMainloopBwdSm80 {
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
+#ifdef FLASHATTENTION_D256_BWD
+                if constexpr (Deterministic && !PackedD256 && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
+#else
                 if constexpr (Deterministic && !TightDetLock && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
+#endif
                     // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
                     // wait is then propagated inside that warp, so the per-warp lane index has
                     // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
@@ -2552,56 +2149,28 @@ struct CollectiveMainloopBwdSm80 {
                     DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
                                        m_block * dq_m_stride, n_block);
                 }
+#ifdef FLASHATTENTION_D256_BWD
+                auto fresh_dq = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
+                auto& tdQrdQ = [&]() -> auto& {
+                    if constexpr (DeferDq) { return deferred_dq; }
+                    else { return fresh_dq; }
+                }();
+#else
                 Tensor tdQrdQ = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
 #endif
                 clear(tdQrdQ);
                 Tensor tdQrdS = mma_partition_fragment_AB</*A=*/!dQ_swapAB>(thr_mma_dQ, sdS);
                 Tensor tdQrK = mma_partition_fragment_AB</*A=*/dQ_swapAB>(thr_mma_dQ, sKt);
 #ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
                 if constexpr (EarlyDout && !dQ_swapAB
                               && cute::is_same_v<decltype(hook), decltype(nullptr)>) {
                     // Read two shared fragments ahead while keeping the dQ MMA order.
-                    flash::d256_dp_prefetch<2>(
+                    d256_dp_prefetch<2>(
                         tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                         smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt,
                         [](auto) {});
                 } else
 #endif
-                {
-                    flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB>(
-                        tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
-                        smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
-                }
-                if constexpr (UseDqSemaphore && PackedD256) { wait_dq(); }
-                // if (cute::thread0()) { print_tensor(tdQrdQ); }
-                // We can reuse r2s_thr_copy_dQaccum for this partitioning
-                Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
-                static_assert(CUTE_STATIC_V(size(tdQrdQ_atomic)) == CUTE_STATIC_V(size(tdQgdQaccum(_, _, 0))));
-#if defined(USE_PPU) && USE_AIU
-                if constexpr (PackedOrderedWrites && Use_CVT_SWZL_LD && !KV_in_regs) {
-                    // The first K tile initializes every element it contributes to.
-                    if (n_block == 0) {
-                        publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::true_type{});
-                        return;
-                    }
-                    if constexpr (PackedD256) {
-                        // Reuse the first tile's address calculation for the ordered atomic adds.
-                        publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::false_type{});
-                        return;
-                    }
-                }
-                if constexpr (DeferDq) {
-                    if (first_dq_in_partition) {
-                        publish_dq(deferred_dq, dq_base(m_block), _0{}, size(deferred_dq), cute::true_type{});
-                    }
-                    return;
-                } else
-#endif
-                if constexpr (KV_in_regs) {
-                    return tdQrdQ;  // the caller issues the atomics from the dK gemm
-                } else if constexpr (Use_CVT_SWZL_LD) {
-#else
                 flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                     , 1 /*PrefetchB*/
@@ -2613,6 +2182,24 @@ struct CollectiveMainloopBwdSm80 {
                     tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                     // smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, load_dO_next);
                     smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+#ifdef FLASHATTENTION_D256_BWD
+                if constexpr (ScheduledD256) {
+                    if constexpr (PackedD256 && !Stagger_dQ_dV) {
+                        if (n_block > 0) {
+                            cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                                dq_lock_ptr, thread_idx, m_block * dq_m_stride, n_block);
+                        }
+                    }
+                    // A single owner initializes the first contribution. Other
+                    // contributors either publish now or drain in the next S GEMM.
+                    if (PackedD256 ? n_block == 0 : first_dq_in_partition) {
+                        publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::true_type{});
+                    } else if constexpr (!DeferDq) {
+                        publish_dq(tdQrdQ, dq_base(m_block), _0{}, size(tdQrdQ), cute::false_type{});
+                    }
+                    return;
+                }
+#endif
                 // if (cute::thread0()) { print_tensor(tdQrdQ); }
                 // We can reuse r2s_thr_copy_dQaccum for this partitioning
                 Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
@@ -2620,7 +2207,6 @@ struct CollectiveMainloopBwdSm80 {
                 if constexpr (InterleaveDQAtomics) {
                     return tdQrdQ;  // the caller issues the atomics from the dK gemm
                 } else if constexpr (Use_CVT_SWZL_LD && !AliasPdS) {
-#endif
                     // SHUFFLING_GAIT causes bit3<->bit6 headdim swap in K's SMEM load.
                     // MMA acc[0..3] (first half after retile_S) belongs to one 48x8 tile,
                     // acc[4..7] (second half) belongs to the partner warp's 48x8 tile.
@@ -2666,11 +2252,7 @@ struct CollectiveMainloopBwdSm80 {
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
                     #pragma unroll
                     for (int i = 0; i < size(tdQrdQ_atomic); ++i) {
-#ifdef FLASHATTENTION_D256_BWD
-                        atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i));
-#else
                         atomicAdd(&tdQgdQaccum_atomic(dq_accum_index(i)), tdQrdQ_atomic(i));
-#endif
                     }
                     if constexpr (TightDetLock) {
                         __syncthreads();
@@ -2718,7 +2300,7 @@ struct CollectiveMainloopBwdSm80 {
                 do_mma_dK(nullptr);
                 __syncthreads();
 #ifdef FLASHATTENTION_D256_BWD
-                if constexpr (UseCtaDqWait) {
+                if constexpr (Deterministic && !Is_local && (PackedD256 || std::is_same_v<Element, cutlass::bfloat16_t>)) {
 #else
                 if constexpr (Deterministic && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>) {
 #endif
@@ -2752,13 +2334,13 @@ struct CollectiveMainloopBwdSm80 {
                 // Both halves are done reading sdO before the next iteration reuses the buffer. dO
                 // itself is loaded from the S-gemm hook (Load_dO_in_S), not prefetched here.
                 __syncthreads();
-            } else {
 #ifdef FLASHATTENTION_D256_BWD
+            } else if constexpr (EarlyDout) {
                 do_mma_dV(nullptr);
-                if constexpr (!EarlyDout) { __syncthreads(); }
-                // If kStages == 1, we want to do Mma_dK first so we can start loading Q for the next iteration
-                if constexpr (KV_in_regs) {
-#else
+                do_mma_dQ(nullptr);
+                do_mma_dK(nullptr);
+#endif
+            } else {
                 if constexpr (OverlapDSInDV) {
                     do_mma_dV([&](int step, int steps) {
                         constexpr int n_m = decltype(size<1>(tdPrdP))::value;
@@ -2807,52 +2389,34 @@ struct CollectiveMainloopBwdSm80 {
                 }
                 // If kStages == 1, we want to do Mma_dK first so we can start loading Q for the next iteration
                 if constexpr (InterleaveDQAtomics) {
-#endif
                     Tensor tdQrdQ = do_mma_dQ(load_dO_next);
                     Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
                     do_mma_dK([&] (int k, int num_k) {
                         #pragma unroll
                         for (int i = k * size(tdQrdQ_atomic) / num_k; i < (k + 1) * size(tdQrdQ_atomic) / num_k; ++i) {
-#ifdef FLASHATTENTION_D256_BWD
-                            atomicAdd(&tdQgdQaccum_atomic(i), tdQrdQ_atomic(i));
-#else
                             atomicAdd(&tdQgdQaccum_atomic(dq_accum_index(i)), tdQrdQ_atomic(i));
-#endif
                         }
                     });
                 } else {
-#ifdef FLASHATTENTION_D256_BWD
-                    if constexpr (EarlyDout) { do_mma_dQ(nullptr); }
-                    else if constexpr (kStages > 1) { do_mma_dQ(load_dO_next); }
-                    do_mma_dK(cute::conditional_return<(kStages > 1 || Load_dO_in_S)>(nullptr, load_dO_next));
-#else
                     if constexpr (kStages > 1) { do_mma_dQ(load_dO_next); }
                     do_mma_dK(cute::conditional_return<(kStages > 1)>(nullptr, load_dO_next));
-#endif
                 }
                 if constexpr (kStages == 1) {
                     __syncthreads();
                     do_mma_dQ(load_Q_next);
                 }
             }
-#ifdef FLASHATTENTION_D256_BWD
-            // if (cute::thread0()) { print_tensor(tdKrdK); }
-#else
             if constexpr (CombineQdOCopy) { cute::cp_async_fence(); }
-#endif
 
             smem_pipe_read = smem_pipe_read < kStages - 1 ? smem_pipe_read + 1 : 0;
             smem_pipe_read_do = smem_pipe_read_do < kStages_dO - 1 ? smem_pipe_read_do + 1 : 0;
             smem_pipe_write = smem_pipe_write < kStages - 1 ? smem_pipe_write + 1 : 0;
             smem_pipe_write_do = smem_pipe_write_do < kStages_dO - 1 ? smem_pipe_write_do + 1 : 0;
 #ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
             if constexpr (OwnsDqPartition) { current_dq_offset += owned_row_stride; }
 #endif
-#else
 
-#endif
         };
 
         // Publish this CTA's dQ contribution for `mb` so that the next n_block CTA may accumulate
@@ -2860,9 +2424,9 @@ struct CollectiveMainloopBwdSm80 {
         // atomicAdd before the electing thread releases the semaphore (same pattern as the
         // deterministic dK/dV epilogue).
         auto dq_deterministic_arrive = [&](int mb) {
+            if constexpr (Deterministic && !TightDetLock) {
 #ifdef FLASHATTENTION_D256_BWD
-            if constexpr (UseDqSemaphore) {
-                if constexpr (SkipDqSemaphoreEnds) {
+                if constexpr (PackedD256) {
                     int const q_end = std::min((mb + 1) * kBlockM, seqlen_q);
                     int const k_end = (n_block + 1) * get<1>(TileShape_MNK{});
                     int const limit = q_end + seqlen_k - seqlen_q;
@@ -2870,30 +2434,24 @@ struct CollectiveMainloopBwdSm80 {
                     // The last contributing K tile has no successor to release.
                     if (k_end >= last_key_end) { return; }
                 }
-                __syncthreads();
-#else
-            if constexpr (Deterministic && !TightDetLock) {
-                __syncthreads();
 #endif
+                __syncthreads();
                 // arrive_inc() starts with Sync::sync(), i.e. a full-mask __syncwarp(), so it has
                 // to be entered by a complete warp. The first warp takes part in that __syncwarp()
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
 #ifdef FLASHATTENTION_D256_BWD
-                    if constexpr ((UseCtaDqWait || PackedD256) && ArchTag::kMinComputeCapability == 89
-                                  && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128) {
-                        // Same full first-warp synchronization as arrive_inc().
-                        cutlass::detail::SyncwarpSync::sync();
-                        if (thread_idx == 0) {
-                            int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
-                            int const next = UseCursor ? mb + 1 : n_block + 1;
-                            // The GPU fence orders all writes preceding the full-CTA barrier.
+                    if constexpr (PackedD256 || (Stagger_dQ_dV && !Is_local
+                                  && ArchTag::kMinComputeCapability == 89
+                                  && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
+                                  && std::is_same_v<Element, cutlass::bfloat16_t>)) {
 #else
                     if constexpr (Stagger_dQ_dV && !Is_local
                                   && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
                                   && std::is_same_v<Element, cutlass::bfloat16_t>) {
+#endif
                         // Same full first-warp synchronization as arrive_inc().
                         cutlass::detail::SyncwarpSync::sync();
                         if (thread_idx == 0) {
@@ -2902,7 +2460,6 @@ struct CollectiveMainloopBwdSm80 {
                             // Dense publishes the last completed Q tile plus one. Packed
                             // publishes the next KV contributor to this Q tile. The GPU
                             // fence orders all writes preceding the full-CTA barrier.
-#endif
                             asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
                             asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
                                           :: "l"(flag), "r"(next) : "memory");
@@ -2943,38 +2500,27 @@ struct CollectiveMainloopBwdSm80 {
         int const left_num = Is_local ? (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) : 0;
         int const local_left_start = Is_local ? (left_num <= 0 ? 0 : left_num / kBlockM) : m_block_max;
         auto mask_fn = [&](auto& tSrS, int m_block) {
-#ifndef FLASHATTENTION_D256_BWD
+#ifdef FLASHATTENTION_D256_BWD
+            if constexpr (AliasPdS || (ScheduledD256 && !SeparateMaskingIterations)) {
+#else
             if constexpr (AliasPdS) {
+#endif
                 if (partial_k || ((Is_causal || Is_local) && m_block < diagonal_end)
                     || (Is_local && m_block >= local_left_start)) {
                     mask.template apply<true, Is_causal, Is_local>(tSrS, m_block, n_block);
                 }
                 return;
             }
-#endif
-#ifdef FLASHATTENTION_D256_BWD
-            if constexpr ((Deterministic && Is_causal && !Is_local && !Has_softcap
-                          && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
-                          && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
-                          && std::is_same_v<Element, cutlass::bfloat16_t>)
-                          || (DirectRowStats && !SeparateMaskingIterations)
-                          ) {
-#else
             if constexpr (Deterministic && Is_causal && !Is_local && !Has_softcap
                           && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256
                           && kBlockM == 64 && kBlockN == 128 && Stagger_dQ_dV && !SdP_swapAB
                           && std::is_same_v<Element, cutlass::bfloat16_t>) {
-#endif
                 // All columns are valid and even the first query row can see
                 // the last key. Mask::apply would leave every score unchanged.
                 // Keep the original mask for partial K tiles and unequal-length
                 // causal boundaries, and avoid duplicating the full bwd_step.
                 if ((n_block + 1) * kBlockN <= seqlen_k
-#ifdef FLASHATTENTION_D256_BWD
-                    && (!Is_causal || m_block * kBlockM >= (n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k)) {
-#else
                     && m_block * kBlockM >= (n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k) {
-#endif
                     return;
                 }
             }
@@ -2997,13 +2543,11 @@ struct CollectiveMainloopBwdSm80 {
         }
 
 #ifdef FLASHATTENTION_D256_BWD
-#if defined(USE_PPU) && USE_AIU
         if constexpr (DeferDq) {
             if (!first_dq_in_partition) {
                 publish_dq(deferred_dq, dq_base(m_block - 1, -1), _0{}, size(deferred_dq), cute::false_type{});
             }
         }
-#endif
 #endif
         // if (blockIdx.x == 0 && threadIdx.x == 128) { print_tensor(tdVrdV); }
         #pragma unroll

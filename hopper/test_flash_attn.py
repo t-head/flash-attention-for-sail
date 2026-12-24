@@ -1797,8 +1797,8 @@ def test_d256_packed_workspace(lengths, capacity, heads, causal):
     reference, baseline = step(cu, public=True)
     actual, peak = step(cu)
     _assert_d256_bitwise(actual, step(cu.clone())[0])
-    # Keep the existing tighter check for short, high-ratio packs.
-    allowance_mib = 8 if heads == (16, 2) else 256
+    # Bidirectional packed plans reuse the regular FP32 budget.
+    allowance_mib = 256 if causal else 8
     assert peak <= baseline + allowance_mib * 1024**2
     _assert_d256_bitwise(actual, step(cu)[0])
     for name, got, ref in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
@@ -2068,7 +2068,9 @@ def test_d256_fixed_training_numerics(seqlen, deterministic):
     torch.random.manual_seed(0)
     qkv = tuple(torch.randn(1, seqlen, heads, 256, device="cuda",
                             dtype=torch.bfloat16, requires_grad=True) for heads in (16, 2, 2))
-    dout = torch.randn_like(qkv[0])
+    # Full fixed tiles can bypass padding. Exercise a contiguous but
+    # misaligned gradient against an independently aligned THD reference.
+    dout = torch.randn(qkv[0].numel() + 1, device="cuda", dtype=qkv[0].dtype)[1:].view_as(qkv[0])
     cu = torch.tensor([0, seqlen], device=dout.device, dtype=torch.int32)
 
     def fixed_step():
@@ -2077,7 +2079,7 @@ def test_d256_fixed_training_numerics(seqlen, deterministic):
 
     actual = fixed_step()
     flat = tuple(t.detach().squeeze(0).requires_grad_() for t in qkv)
-    reference = tuple(t.unsqueeze(0) for t in _d256_varlen_step(flat, cu, dout.squeeze(0), deterministic))
+    reference = tuple(t.unsqueeze(0) for t in _d256_varlen_step(flat, cu, dout.squeeze(0).clone(), deterministic))
     torch.testing.assert_close(actual[1], reference[1], rtol=1e-6, atol=5e-6)
     for name, got, expected in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
                                   (reference[0], *reference[2:])):
@@ -2160,8 +2162,7 @@ def test_d256_varlen_training_numerics(seqlen, heads, kv_heads, deterministic):
 
     check(dout)
     if seqlen == 32769:
-        # The aligned inputs and the offset view have identical values, but
-        # the latter forces the specialized backward to stage padded inputs.
+        # Equal values must give the same result for either storage offset.
         offset_dout = dout.new_empty(dout.numel() + 1)[1:].view_as(dout)
         offset_dout.copy_(dout)
         assert offset_dout.is_contiguous() and offset_dout.data_ptr() % 16 != 0

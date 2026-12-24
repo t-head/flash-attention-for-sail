@@ -80,9 +80,6 @@ struct CollectiveEpilogueBwd {
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
 #if defined(USE_PPU) && USE_AIU
-#ifndef FLASHATTENTION_D256_BWD
-    // The mainloop selects the matching CVT layout for HD256.
-#endif
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || D256Cvt) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
@@ -426,15 +423,22 @@ struct CollectiveEpilogueBwd {
 
 #ifdef FLASHATTENTION_D256_BWD
 namespace d256_bwd {
-#endif
 
-template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
-#ifdef FLASHATTENTION_D256_BWD
-          int NumEpilogueThreads_, bool Varlen_, bool Deterministic, bool D256Cvt=false,
-          bool UniqueKVOwner=false, bool LocalKVAccum=true, bool FirstHeadStore=false>
+// The partition policy and output layout follow the instantiated mainloop.
+template <class Mainloop, bool Deterministic>
+struct CollectiveEpilogueBwdGQA {
+    using TileShape_MNK = typename Mainloop::TileShape_MNK;
+    using ElementAccum = typename Mainloop::ElementAccum;
+    using Element = ElementAccum;
+    using ArchTag = typename Mainloop::ArchTag;
+    static constexpr int NumEpilogueThreads = Mainloop::NumMmaThreads;
+    static constexpr bool Varlen = Mainloop::Varlen;
+    static constexpr bool UniqueKVOwner = Mainloop::OwnsDqPartition;
+    static constexpr bool LocalKVAccum = !Mainloop::ParallelD256;
+    static constexpr bool FirstHeadStore = Mainloop::PackedD256;
 #else
+template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
           int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
-#endif
 struct CollectiveEpilogueBwdGQA {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -442,6 +446,7 @@ struct CollectiveEpilogueBwdGQA {
     using ArchTag = ArchTag_;
     static constexpr int NumEpilogueThreads = NumEpilogueThreads_;
     static constexpr bool Varlen = Varlen_;
+#endif
     static constexpr bool Use_TMA = ArchTag::kMinComputeCapability >= 90;
 
     static_assert(ArchTag::kMinComputeCapability >= 80);
@@ -449,20 +454,19 @@ struct CollectiveEpilogueBwdGQA {
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
 
+#ifdef FLASHATTENTION_D256_BWD
+    static constexpr bool Use_CVT_SWZL_LD = Mainloop::Use_CVT_SWZL_LD;
+#else
     // Same CVT fast path condition as the mainloop / non-GQA epilogue: the dK/dV accumulators
     // come back in the permuted CVT register layout and have to be un-permuted before the
     // (baseline layout) r2g partitioning is used to write dKaccum / dVaccum.
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
 #if defined(USE_PPU) && USE_AIU
-#ifdef FLASHATTENTION_D256_BWD
-    // The launch selects D256Cvt from the mainloop to use the matching dKV layout.
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || D256Cvt) && (kBlockN >= 128);
-#else
     // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
-#endif
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
+#endif
 #endif
     static_assert(NumEpilogueThreads % cutlass::NumThreadsPerWarp == 0, "NumEpilogueThreads must be a multiple of NumThreadsPerWarp");
     static constexpr int NumWarpGroups = NumEpilogueThreads / cutlass::NumThreadsPerWarpGroup;

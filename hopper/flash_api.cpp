@@ -141,7 +141,7 @@ int adjust_num_splits(int num_splits_in, Flash_fwd_params const& params) {
 namespace hllm_fa3 {
 #endif // FA3_HLLM_BUILD
 
-#ifdef FLASHATTENTION_HAS_D256_FWD
+#if defined(FLASHATTENTION_HAS_D256_FWD) || defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD)
 // AIU stores a signed 32-bit row stride and converts it to bytes before widening.
 // Both the team and regular kernels use this descriptor. Only copy unsafe views.
 static void normalize_d256_input(at::Tensor& t) {
@@ -2543,53 +2543,8 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     // Only enable on sm89 with hdim128/256 and when the CVT tiles are actually used (see
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
-#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
-    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
-    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
-    // Bounded 64x128 loads accept aligned strided views. Only materialize
-    // misaligned inputs, without changing the layout of the gradient buffers.
-    auto aligned = [](at::Tensor const& t) {
-        if (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16) { return false; }
-        for (int i = 0; i + 1 < t.dim(); ++i) {
-            if (t.size(i) > 1 && t.stride(i) % 8) { return false; }
-        }
-        return true;
-    };
-    bool const eligible_d256 = Autograd && arch == 89
-        && std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024
-        && head_size == 256 && head_size_v == 256
-        && num_heads_k > 0 && num_heads >= num_heads_k && num_heads % num_heads_k == 0
-        && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
-        && total_q > 0 && total_k > 0 && seqlen_q > 0 && seqlen_k > 0 && softcap == 0.0
-        && (is_causal || (window_size_left < 0 && window_size_right < 0))
-        && int64_t(std::max(total_q_padded_rounded, total_k_padded_rounded)) * head_size_rounded <= INT_MAX
-        && int64_t(batch_size) * num_heads <= INT_MAX / std::max(1, seqlen_k_rounded / kBlockN)
-        && aligned(dq) && aligned(dk) && aligned(dv);
-    int const k_tiles = seqlen_k / kBlockN;
-    // Single-contributor dQ can skip the initial clear and atomic updates.
-    // With multiple Q tiles and enough independent KV groups, an aligned
-    // full-attention grid can cover the machine without interleaving.
-    int const workers = std::clamp<int64_t>(int64_t(dprops->multiProcessorCount) - sm_margin,
-                                            1, D256PackedBwdPlan::MaxCtas);
-    int64_t const independent = int64_t(batch_size) * num_heads_k;
-    bool const aligned_grid = !is_varlen && seqlen_q % kBlockM == 0 && seqlen_k % kBlockN == 0;
-    bool const native_grid = aligned_grid && independent * 2 >= workers
-        && k_tiles > 1
-        && (seqlen_q / kBlockM <= 2 || (deterministic && !is_causal
-            && int64_t(k_tiles) * k_tiles < 16LL * workers));
-    bool const d256_training = eligible_d256 && !native_grid;
-    if (d256_training) {
-        for (auto* t : {&q, &k, &v, &dout, &out}) {
-            if (!aligned(*t)) { *t = t->clone(at::MemoryFormat::Contiguous); }
-        }
-    }
-    bool const unpadded_d256 = d256_training;
-#else
-    constexpr bool d256_training = false;
-    constexpr bool unpadded_d256 = false;
-#endif
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = !unpadded_d256 && arch == 89 && use_cvt_tiles && head_size_rounded == 256;
+    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2658,6 +2613,43 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
 #if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
     && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
     && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+    auto aligned = [](at::Tensor const& t) {
+        if (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16) { return false; }
+        for (int i = 0; i + 1 < t.dim(); ++i) {
+            if (t.size(i) > 1 && t.stride(i) % 8) { return false; }
+        }
+        return true;
+    };
+    bool const eligible_d256 = Autograd && arch == 89
+        && std::max(dprops->sharedMemPerBlock, dprops->sharedMemPerBlockOptin) >= 256 * 1024
+        && head_size == 256 && head_size_v == 256
+        && num_heads_k > 0 && num_heads >= num_heads_k && num_heads % num_heads_k == 0
+        && is_varlen_q == is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && total_q > 0 && total_k > 0 && seqlen_q > 0 && seqlen_k > 0 && softcap == 0.0
+        && (is_causal || (window_size_left < 0 && window_size_right < 0))
+        && int64_t(std::max(total_q_padded_rounded, total_k_padded_rounded)) * head_size_rounded <= INT_MAX
+        && int64_t(batch_size) * num_heads <= INT_MAX / std::max(1, seqlen_k_rounded / kBlockN)
+        && aligned(dq) && aligned(dk) && aligned(dv);
+    int const k_tiles = seqlen_k / kBlockN;
+    // Single-contributor dQ can skip the initial clear and atomic updates.
+    // With multiple Q tiles and enough independent KV groups, an aligned
+    // full-attention grid can cover the machine without interleaving.
+    int const workers = std::clamp<int64_t>(int64_t(dprops->multiProcessorCount) - sm_margin,
+                                            1, D256PackedBwdPlan::MaxCtas);
+    int64_t const independent = int64_t(batch_size) * num_heads_k;
+    bool const aligned_grid = !is_varlen && seqlen_q % kBlockM == 0 && seqlen_k % kBlockN == 0;
+    bool const native_grid = aligned_grid && independent * 2 >= workers
+        && k_tiles > 1
+        && (seqlen_q / kBlockM <= 2 || (deterministic && !is_causal
+            && int64_t(k_tiles) * k_tiles < 16LL * workers));
+    bool const d256_training = eligible_d256 && !native_grid;
+
+    // A full fixed tile may reach vectorized preprocessing with an
+    // unaligned storage offset even when its last dimension is contiguous.
+    if (eligible_d256 && !is_varlen_q && seqlen_q % kBlockM == 0) {
+        normalize_d256_input(out);
+        normalize_d256_input(dout);
+    }
     int const sequences = is_varlen_q ? batch_size : 1;
     int const q_rows = is_varlen_q ? total_q_padded_rounded : seqlen_q_rounded;
     int const k_rows = is_varlen_k ? total_k_padded_rounded : seqlen_k_rounded;
@@ -2668,18 +2660,14 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
         * (int64_t(num_heads) * q_rows + (num_heads == num_heads_k ? 0 : 2LL * num_heads_k * k_rows));
     int64_t const row_bytes = 256 * sizeof(float);
     int64_t const allowance = ((dense_full ? 128LL : 256LL) << 20) / row_bytes;
-    int64_t const saved_rows = is_varlen_q ? (3LL * num_heads + 2LL * num_heads_k) * total_q / 2 : 0;
-    int64_t const peak_rows = base_rows + allowance - (4LL << 20) / row_bytes;
-    int64_t limit = is_varlen_q ? std::min(peak_rows, base_rows + saved_rows) : peak_rows;
-    // If waiting for a predecessor costs more than a stripe replay,
-    // use part of the transient allowance to keep that stripe resident.
-    if (is_varlen_q && is_causal) {
-        limit = std::min(peak_rows, limit + allowance / 3);
-    }
+    // Input preparation is independent of the scheduler. Keep bidirectional
+    // packed partials within the regular FP32 planes. For causal or fixed
+    // work reserve 4 MiB of the extra allowance for the plan.
+    int64_t limit = base_rows + (is_varlen_q && !is_causal ? 0 : allowance - (4LL << 20) / row_bytes);
     int const ratio = num_heads_k > 0 ? num_heads / num_heads_k : 1;
     int query_heads = 0;
     if (d256_training && deterministic && seqlen_q == seqlen_k && total_q == total_k) {
-        // A two-stage tile occupies one CU. Pay for a plan only if the live
+        // An HD256 tile occupies one CU. Pay for a plan only if the live
         // K tiles and work per head can amortize the launch and FP32 reduction.
         int64_t const live_n = is_varlen_k ? (int64_t(total_k) + kBlockN - 1) / kBlockN : n_blocks;
         int64_t const depth = std::min<int64_t>(live_n, n_blocks);
@@ -2730,7 +2718,7 @@ std::conditional_t<Autograd, at::Tensor, MhaBwdResult> mha_bwd(
     bool const check_live = phased_d256 && is_causal && is_varlen_q
         && cu_seqlens_q.data_ptr() != cu_seqlens_k.data_ptr();
 #else
-    constexpr bool phased_d256 = false, check_live = false;
+    constexpr bool d256_training = false, phased_d256 = false, check_live = false;
 #endif
     bool const regular_scratch = !phased_d256 || check_live;
     if (regular_scratch && !is_varlen) {
