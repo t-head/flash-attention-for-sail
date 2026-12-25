@@ -686,6 +686,9 @@ CUTLASS_DEVICE void gemm_sm80_d256_qk_prefetch4(
     }
 }
 
+// Stream the first 128 Q columns through two alternating fragments. Cache the rest.
+static constexpr int MaskedD256StreamedQ = 8;
+
 template <typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
           typename TiledMma, typename TiledCopyB, typename ThrCopyB, typename TensorQ0,
           typename LoadQ>
@@ -712,14 +715,15 @@ CUTLASS_DEVICE void gemm_sm80_d256_qk_masked(
         __ppu_sched_bound();
         for_each(make_int_sequence<16>{}, [&](auto k) {
             constexpr int ik = decltype(k)::value;
-            if constexpr (ik == 1) { load_q(Int<2>{}, q_buf0); }
-            else if constexpr (ik == 2) { load_q(Int<3>{}, q_buf1); }
-            else if constexpr (ik == 3) { load_q(Int<4>{}, q_buf0); }
+            if constexpr (ik > 0 && ik + 1 < MaskedD256StreamedQ) {
+                if constexpr (ik % 2 == 1) { load_q(Int<ik + 1>{}, q_buf0); }
+                else { load_q(Int<ik + 1>{}, q_buf1); }
+            }
             for_each(make_int_sequence<4>{}, [&](auto n) {
                 constexpr int in = decltype(n)::value;
-                if constexpr (ik == 0 || ik == 2 || ik == 4) {
+                if constexpr (ik < MaskedD256StreamedQ && ik % 2 == 0) {
                     cute::gemm(tiled_mma, q_buf0, tCrB(_, n, k), acc(_, _0{}, n));
-                } else if constexpr (ik == 1 || ik == 3) {
+                } else if constexpr (ik < MaskedD256StreamedQ && ik % 2 == 1) {
                     cute::gemm(tiled_mma, q_buf1, tCrB(_, n, k), acc(_, _0{}, n));
                 } else {
                     cute::gemm(tiled_mma, tCrA(_, _0{}, k), tCrB(_, n, k), acc(_, _0{}, n));

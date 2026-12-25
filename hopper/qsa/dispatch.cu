@@ -1,5 +1,9 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
 #include "qsa/dispatch.h"
+// Without a separate FP8 translation unit this file instantiates Group4Prefix below.
+#if !defined(FLASHATTENTION_QSA_FP8) && FLASHATTENTION_ENABLE_DECOUPLED
+#define FLASHATTENTION_QSA_GROUP4_FAST
+#endif
 #include "flash_fwd_launch_template.h"
 #include "qsa/union_fwd_sm89.cuh"
 
@@ -377,6 +381,13 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
         else { launch<GqaSharedWarpN, true>(p, stream); }
         return true;
     }
+    // Reuse the single-tile query-first kernel for uniform union fallback rows.
+    if (p.qsa_any_fallback_ptr && p.seqused_q && p.num_splits == 1 && p.h <= 16 * p.h_k
+            && p.k_row_stride == p.v_row_stride && p.total_q == int64_t(p.b) * p.seqlen_q
+            && p.b <= 65535 && p.h_k <= 65535) {
+        launch<GqaSharedQueryFirst, false>(p, stream);
+        return true;
+    }
     if (!p.qsa_any_fallback_ptr && qsa_sm89_uses_single_tile(p)) {
         if (p.num_splits > 1 && qsa_sm89_large_decode(p)) {
             launch<GqaSharedWarpN, true>(p, stream);
@@ -494,6 +505,7 @@ bool run_qsa_union_supported(Flash_fwd_params const& p) {
         && ((p.seqlen_q == 1 && p.b == p.total_q) || (p.seqlen_q > 1 && p.b < p.total_q))
         && p.total_q >= 64 && int64_t(p.total_q) * (p.h / p.h_k) >= 768
         && p.seqlen_k >= 64 && p.seqlen_k <= 8192 && p.num_splits == 1
+        && !(p.seqlen_k <= 512 && p.h == 16 * p.h_k && !qsa_pipeline::short_dense_work(p.total_q, p.h, p.h_k))
         && p.is_causal && !p.is_local && !p.attention_chunk && p.softcap == 0.f && p.scale_softmax > 0.f
         && !p.qsa_allow_aiu && p.cu_seqlens_q && p.seqused_k && p.page_table
         && !p.seqused_q && !p.cu_seqlens_k && !p.knew_ptr && !p.vnew_ptr
