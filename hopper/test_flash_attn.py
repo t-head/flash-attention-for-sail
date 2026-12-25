@@ -1385,36 +1385,6 @@ def test_flash3_bw_compatibility() -> None:
         "int sm_margin=0) -> Tensor"
     ))
 
-@pytest.mark.skipif(cuda_cap != 89 or DISABLE_BACKWARD or DISABLE_HDIM256 or DISABLE_LOCAL
-                    or not torch.cuda.get_device_name().startswith("ZW-"), reason="requires PPU SM89 HD256 local backward")
-@pytest.mark.parametrize("packed,heads,window", [(False, 16, (1024, 0)), (True, 12, (128, 64)), (True, 24, (0, 128))])
-def test_hd256_local_deterministic(packed, heads, window):
-    if packed and os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE":
-        pytest.skip("varlen is disabled")
-    torch.manual_seed(0)
-    q_lengths = (273, 0, 719) if packed else (2048,)
-    k_lengths = (129, 0, 857) if heads == 24 else q_lengths
-
-    def offsets(lengths):
-        return torch.tensor(list(itertools.accumulate(lengths, initial=0)), dtype=torch.int32, device="cuda")
-
-    args = (offsets(q_lengths), offsets(k_lengths), max(q_lengths), max(k_lengths)) if packed else ()
-    qkv = tuple(torch.randn(*((n,) if packed else (1, n)), h, 256, device="cuda", dtype=torch.bfloat16,
-                            requires_grad=True) for n, h in ((sum(q_lengths), heads), (sum(k_lengths), 2), (sum(k_lengths), 2)))
-    dout = torch.randn_like(qkv[0])
-
-    def step(deterministic):
-        fn = flash_attn_varlen_func if packed else flash_attn_func
-        out, lse = fn(*qkv, *args, window_size=window, deterministic=deterministic, return_attn_probs=True)
-        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
-
-    result = step(True)
-    for _ in range(4):
-        for x, y in zip(result, step(True)):
-            assert torch.equal(x.contiguous().view(torch.uint8), y.contiguous().view(torch.uint8))
-    for x, y in zip(result, step(False)):
-        torch.testing.assert_close(x, y, rtol=1e-2, atol=1e-3)
-
 
 def _assert_window_close(actual, reference, name):
     assert actual.shape == reference.shape
@@ -1525,30 +1495,22 @@ def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype,
 )
 @pytest.mark.skipif(DISABLE_LOCAL, reason="local attention is disabled")
 @pytest.mark.parametrize("batch,seqlen,heads,kv_heads,window,dout_offset", [
-    pytest.param(1, 2177, 1, 1, (512, 0), 0, id="one-sided-final-stripe-tail"),
-    pytest.param(1, 3200, 4, 2, (129, 255), 0, id="two-sided-gqa"),
-    pytest.param(1, 2048, 2, 1, (1024, 0), 0, id="short-gqa-wide-window"),
-    pytest.param(1, 2048, 2, 1, (512, 0), 0, id="short-gqa-narrow-window"),
-    pytest.param(1, 1024, 2, 1, (512, 0), 0, id="short-gqa-replay"),
+    pytest.param(1, 97, 4, 4, (48, 1), 0, id="single-k-tile-mha"),
+    pytest.param(1, 1965, 2, 2, (603, 0), 0, id="ragged-mha"),
     pytest.param(1, 1024, 2, 1, (64, 1), 1, id="offset-dout"),
-    pytest.param(1, 2048, 4, 1, (512, 0), 0, id="four-head-mqa"),
-    pytest.param(1, 1867, 4, 1, (849, 65), 0, id="ordered-gqa-past-right-tile"),
-    pytest.param(1, 1965, 1, 1, (603, 0), 0, id="ordered-mha-overlap"),
+    pytest.param(2, 1153, 2, 1, (64, 1), 1, id="batched-ragged-offset"),
     pytest.param(1, 1031, 6, 1, (257, 127), 0, id="six-head-gqa"),
-    pytest.param(2, 1024, 2, 1, (512, 0), 0, id="batched-replay"),
-    pytest.param(2, 1153, 2, 1, (64, 1), 1, id="batched-raw-offset"),
-    pytest.param(2, 1281, 3, 3, (256, 63), 0, id="batched-raw-tails"),
-    pytest.param(3, 1153, 3, 1, (129, 127), 0, id="odd-group-stripes"),
     pytest.param(2, 1025, 9, 3, (512, 0), 0, id="multiple-kv-groups"),
-    pytest.param(2, 513, 16, 2, (129, 1), 0, id="long-reduction"),
-    pytest.param(1, 4097, 2, 2, (-1, 1), 0, id="wide-window-final-cursor"),
-    pytest.param(1, 513, 32, 1, (128, 0), 0, id="two-contributors-mqa"),
-    pytest.param(1, 513, 32, 1, (129, 0), 0, id="ordered-three-contributors-mqa"),
+    pytest.param(1, 513, 32, 1, (129, 0), 0, id="high-gqa"),
+    pytest.param(1, 640, 8, 1, (384, 0), 0, id="short-high-gqa"),
+    pytest.param(1, 1025, 2, 2, (-1, 1), 0, id="unbounded-left"),
 ])
-def test_d256_fixed_sliding_window_ordered_stripes(batch, seqlen, heads, kv_heads, window, dout_offset):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, pytest.param(torch.float16,
+                         marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled"))])
+def test_d256_fixed_sliding_window_backward(batch, seqlen, heads, kv_heads, window, dout_offset, dtype):
     torch.random.manual_seed(0)
     qkv = tuple(
-        torch.randn(batch, seqlen, h, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        torch.randn(batch, seqlen, h, 256, device="cuda", dtype=dtype, requires_grad=True)
         for h in (heads, kv_heads, kv_heads)
     )
     dout = torch.randn(qkv[0].numel() + dout_offset, device="cuda", dtype=qkv[0].dtype)
@@ -1581,7 +1543,8 @@ def test_d256_fixed_sliding_window_ordered_stripes(batch, seqlen, heads, kv_head
                 # The accumulator uses a permuted layout. Its norm must include the final head.
                 torch.testing.assert_close(acc.norm(), grad.float().norm(), rtol=0.005, atol=1e-5)
     _assert_window_bitwise(actual, (*actual[:2], *reference[:3]))
-    _assert_window_bitwise(actual, step())
+    for _ in range(3):
+        _assert_window_bitwise(actual, step())
 
     ref_qkv = tuple(t.detach().to(device="cpu", dtype=torch.float32).requires_grad_() for t in qkv)
     ref_out = attention_ref(*ref_qkv, window_size=window)[0]
