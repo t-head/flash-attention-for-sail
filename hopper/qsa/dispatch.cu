@@ -22,7 +22,6 @@ struct Gqa8 : flash::QsaConfig {
 struct Gqa8Direct : Gqa8 {
     static constexpr bool DirectIndex = true, SingleTile = true;
 };
-struct Gqa8Varlen : Gqa8Direct { static constexpr bool SingleTile = false; };
 // Runtime stride lets GQA8/12/16 share the existing stride-512 instances.
 struct GqaSharedDirect : Gqa8Direct {
     static constexpr int KVStride = 0;
@@ -76,7 +75,6 @@ struct Gqa12WarpN512 : Gqa8Direct {
     static constexpr int Group = 12, Warps = 4, Stages = 1, KVStride = 512;
     static constexpr bool QRegs = false;
 };
-struct Gqa8Wide : Gqa8Varlen { static constexpr int RowBytes = 512; };
 struct Gqa32N16 : Gqa8 {
     static constexpr int Group = 32, M = 32, Warps = 2, RowBytes = 256;
     static constexpr bool TsmKV = true;
@@ -122,11 +120,11 @@ hggcError_t cached_occupancy(int device, int* result, const void* function, int 
     return status;
 }
 
-template<class Config, bool Split, bool Causal=true, int Arch=89>
+template<class Config, bool Split, bool Causal, int Arch>
 void launch(Flash_fwd_params& p, hggcStream_t stream) {
     run_flash_fwd<Arch, 256, 256, 1, cutlass::bfloat16_t, cutlass::bfloat16_t,
         Causal, false, false, true, true, false, 16, false, false,
-        true, Split, false, false, false, false, true, Config>(p, stream);
+        true, Split, false, false, false, false, !Config::CompactPages, Config>(p, stream);
 }
 template<class Config>
 void launch(Flash_fwd_params& p, hggcStream_t stream) {
@@ -559,8 +557,6 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
             launch<GqaSharedDirect, true>(p, stream);
         } else if (qsa_uses_small_wide_tile(p)) {
             launch<GqaSharedDirect>(p, stream);
-        } else if (uniform_q && p.seqlen_k >= 2048) {
-            launch<Gqa8Wide>(p, stream);
         } else if (p.seqlen_k >= 2048) {
             launch<GqaSharedVarlen512>(p, stream);
         } else {
