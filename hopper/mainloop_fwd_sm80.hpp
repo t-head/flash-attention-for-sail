@@ -1908,16 +1908,7 @@ struct CollectiveMainloopFwdSm80 {
 #endif
                     else if constexpr (PrefetchQK && Varlen && kBlockN == 64) {
                         // Avoid keeping threadIdx.x live across the QK barrier in the varlen loop.
-                        auto prob = make_tensor_like<Element>(tSrS);
-                        auto src = recast<cutlass::Array<float, 32> const>(tSrS);
-                        auto dst = recast<cutlass::Array<Element, 32>>(prob);
-                        NumericArrayConverterPPU<Element, float, 32> convert;
-                        uint32_t const lane = __ppu_read_laneid();
-                        #pragma unroll
-                        for (int i = 0; i < size(src); ++i) {
-                            dst(i) = convert.convert(src(i), lane);
-                        }
-                        return prob;
+                        return flash::convert_acc<Element>(tSrS, __ppu_read_laneid());
                     }
                     else { return flash::convert_acc<Element>(tSrS); }
                 }

@@ -268,7 +268,8 @@ template <typename To_type,
           bool Packed = false,
 #endif
           typename Engine, typename Layout>
-inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor) {
+inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor,
+                                   uint32_t lane = get_lane_id()) {
     using From_type = typename Engine::value_type;
     constexpr int numel = decltype(size(tensor))::value;
     NumericArrayConverterPPU<To_type, From_type, numel> convert_op;
@@ -277,7 +278,7 @@ inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor) {
         static_assert(numel == 8 || numel == 16);
         if constexpr (numel == 8) {
             auto frag = convert_op.template convert<true>(
-                *reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
+                *reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()), lane);
             return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
         } else {
             cutlass::Array<To_type, numel> frag;
@@ -285,14 +286,15 @@ inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor) {
             for (int i = 0; i < numel / 8; ++i) {
                 reinterpret_cast<cutlass::Array<To_type, 8> *>(&frag)[i] =
                     NumericArrayConverterPPU<To_type, From_type, 8>{}.template convert<true>(
-                        reinterpret_cast<const cutlass::Array<From_type, 8> *>(tensor.data())[i]);
+                        reinterpret_cast<const cutlass::Array<From_type, 8> *>(tensor.data())[i], lane);
             }
             return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
         }
     } else
 #endif
     {
-        auto frag = convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
+        auto frag = convert_op.convert(
+            *reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()), lane);
         return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
     }
 }
