@@ -186,7 +186,7 @@
     } else {                                                                                     \
       constexpr static int ARCH_NAME = 90;                                                       \
       return __VA_ARGS__();                                                                      \
-    }
+    }                                                                                            \
   }()
 #endif
 #endif

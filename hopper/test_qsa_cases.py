@@ -86,6 +86,10 @@ CASES = [
     Case("sq1_g6_fourwarp",          1,   4893, 256, 2051,  16,   2,  6, 1, "random", cache_length="topk"),
     Case("sq1_g12_fourwarp",         1,   4893, 256, 2051,  16,   1, 12, 1, "random", cache_length="topk"),
     Case("sq1_g12_two_kv_fourwarp",  1,   4893, 256, 2051,  16,   2, 24, 2, "random", cache_length="topk"),
+    Case("sq1_g8_batched",           1,   8192, 256, 2051,  64,  64, 16, 2, "block16tail", cache_length="topk"),
+    Case("sq1_g12_batched",          1,  16384, 256, 2048,  64,  32, 24, 2, "random", cache_length="topk"),
+    Case("sq1_g12_shared",           1,  16384, 256, 2051,  64,  64, 24, 2, "shared", cache_length="topk"),
+    Case("sq1_g6_batched",           1,   4096, 256, 2048,  64,  16, 24, 4, "random", cache_length="topk"),
     Case("sq1_g64_reject",           1,   1024, 256,  128, 544,   2, 64, 1, "structured", error="QSA supports at most 32 query heads per KV head"),
     Case("tail_topk100",            960,   1024, 256,  100, 544,   1, 16, 2, "block16tail"),
     Case("tail_topk100_ps576",      960,   1024, 256,  100, 576,   1, 16, 2, "block64tail"),
@@ -109,9 +113,12 @@ def build_inputs(case, dtype, varlen=False):
     # Source cases use shuffled physical pages; auxiliary cases use identity pages.
     pages = (torch.randperm(blocks, device=device) if case.source
              else torch.arange(blocks, device=device)).reshape(case.batch, blocks_per_batch)
+    if case.mode == "shared":
+        # Share physical IDs but materialize separate, non-broadcast table rows below.
+        pages = pages[:1].expand_as(pages)
     rows = []
     for b, length in enumerate(lengths):
-        if case.mode == "structured":
+        if case.mode in ("structured", "shared"):
             indices = torch.arange(case.topk, device=device).expand(length, -1)
         elif case.mode in ("random", "physical"):
             indices = torch.randint(case.sk, (length, case.topk), device=device)
@@ -406,6 +413,61 @@ def test_qsa_prefill_mixed_selected(queries, prefix_selected, tail_selected,
     assert torch.isfinite(result[0]).all()
     assert diff.max().item() <= 2 * pt_diff.max().item() + 1e-5
     assert diff.mean().item() <= 2 * pt_diff.mean().item() + 1e-6
+
+
+@pytest.mark.parametrize("rows", [4, 16])
+def test_qsa_splitkv_large_partials(rows):
+    # Each split has one nonzero softmax weight. Adding the two partials
+    # before normalization would overflow FP32 even though their mean fits.
+    q = torch.zeros(rows, 16, 256, device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 16
+    k = q.new_zeros((129, 16, 2, 256))
+    k[..., 0] = -200
+    k[0, 1, :, 0] = 0
+    v = torch.zeros_like(k)
+    v[0, 1] = 2.0 ** 127
+    table = torch.zeros(rows, 1, 2051, device="cuda", dtype=torch.int32)
+    table[:, :, 0] = table[:, :, -1] = 1
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    lengths = torch.full((rows,), 2051, device="cuda", dtype=torch.int32)
+    out, lse, partial, _ = _fwd_direct(q, k, v, table, cu, lengths, 1, num_splits=2)
+    assert partial.shape[0] == 2 and torch.isfinite(partial).all()
+    assert (out == 2.0 ** 127).all()
+    torch.testing.assert_close(lse, torch.full_like(lse, math.log(2.0)))
+
+
+@pytest.mark.parametrize("splits", [2, 3, 4, 8])
+def test_qsa_empty_splits(splits):
+    torch.manual_seed(0)
+    selected = [0, 1, 257, 2051] if splits == 2 else [0, 1, 17, 257, 512, 1025, 2048, 2051] * 2
+    lengths = torch.tensor(selected, device="cuda", dtype=torch.int32)
+    rows = lengths.numel()
+    heads, kv_heads = 16, 2
+    q = torch.randn(rows, heads, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(rows * 129, 16, kv_heads, 256, device="cuda", dtype=q.dtype)
+    v = torch.randn_like(k)
+    table = torch.randint(k.shape[0] * 16, (rows, 1, 2051), device="cuda", dtype=torch.int32)
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    args = q, k, v, table, cu, lengths, 1
+    ref, ref_lse = _fwd_direct(*args, num_splits=1)[:2]
+    out, lse, partial, partial_lse = _fwd_direct(*args, num_splits=splits, deterministic=False)
+    assert partial.shape[0] == splits
+    # The one-token row must have exactly one live split per head.
+    assert (torch.isneginf(partial_lse[:, :, 1]).sum(dim=0) == splits - 1).all()
+    assert (out[lengths == 0] == 0).all() and torch.isneginf(lse[:, lengths == 0]).all()
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=8e-3)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-4)
+
+    # Reuse dirty graph buffers when every split becomes empty.
+    if torch.cuda.get_device_capability() == (8, 9):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, lse, partial, partial_lse = _fwd_direct(*args, num_splits=splits)
+        lengths.zero_()
+        partial.fill_(float("nan"))
+        graph.replay()
+        assert torch.isneginf(partial_lse).all()
+        assert (out == 0).all() and torch.isneginf(lse).all()
 
 
 @pytest.mark.parametrize("heads,kv_heads,k_padding,v_padding,num_splits", [
