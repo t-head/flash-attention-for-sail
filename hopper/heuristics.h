@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <vector>
 
 #ifdef USE_PPU
@@ -91,9 +94,12 @@ inline int num_splits_heuristic(int total_mblocks, int num_SMs, int num_n_blocks
             // minimize num_splits to reduce the overhead of combine kernel
             int num_n_blocks_per_split = (num_n_blocks + num_splits - 1) / num_splits;
             int num_splits_worktile_balanced = (num_n_blocks + num_n_blocks_per_split - 1) / num_n_blocks_per_split;
-            unsigned long long next_power = 1ULL << (64 - __builtin_clzll(num_splits_worktile_balanced - 1));
-            if (next_power <= 128 && next_power < num_splits && efficiency[num_splits_worktile_balanced - 1] / efficiency[num_splits - 1] >= 0.8) {
-                num_splits = num_splits_worktile_balanced;
+            if (num_splits_worktile_balanced > 1) {
+                unsigned long long next_power = 1ULL << (64 - __builtin_clzll(static_cast<unsigned long long>(num_splits_worktile_balanced - 1)));
+                if (next_power <= 128 && next_power < static_cast<unsigned long long>(num_splits) &&
+                    efficiency[num_splits_worktile_balanced - 1] / efficiency[num_splits - 1] >= 0.8f) {
+                    num_splits = num_splits_worktile_balanced;
+                }
             }
 #else
         if (efficiency[num_splits - 1] >= 0.85 * max_efficiency) {
@@ -104,3 +110,79 @@ inline int num_splits_heuristic(int total_mblocks, int num_SMs, int num_n_blocks
     }
     return 1;
 }
+
+#ifdef USE_PPU
+// Eligibility guard for the combine-aware PPU single-token decode SplitKV heuristic.
+// Currently calibrated for SM89 (arch == 89) on short/moderate KV lengths
+// (seqlen_k_loaded <= 2048) with non-tiny batched work (total_mblocks >= 4)
+// and standard page sizes (!is_paged_kv || page_size >= 64), where split-combine
+// overhead is a large fraction of total attention latency. Tiny-batch (B=1)
+// single-request decode, small-page paged KV (page_size < 64, which uses the
+// tuned kBlockN=16 path), and longer KV workloads (> 2048) stay on the legacy
+// heuristic.
+inline bool use_ppu_decode_split_heuristic(
+    int arch,
+    int seqlen_q,
+    int seqlen_k_loaded,
+    int total_mblocks,
+    int d_rounded,
+    int dv_rounded,
+    bool is_paged_kv,
+    int page_size,
+    bool is_qsa,
+    bool is_local,
+    bool is_bf16_hd256_dynamic_decode = false
+) {
+    constexpr int kMaxSeqlenKForCombineAwareSplit = 2048;
+    constexpr int kMinMBlocksForCombineAwareSplit = 4;
+    constexpr int kMinPageSizeForCombineAwareSplit = 64;
+    return arch == 89 && seqlen_q == 1 && seqlen_k_loaded <= kMaxSeqlenKForCombineAwareSplit
+        && total_mblocks >= kMinMBlocksForCombineAwareSplit
+        && (!is_paged_kv || page_size >= kMinPageSizeForCombineAwareSplit)
+        && d_rounded == dv_rounded && !is_qsa && !is_local && !is_bf16_hd256_dynamic_decode;
+}
+
+// Adjust the static occupancy table for SM89 FP8 hd>=256 (kBlockN=32 vs BF16 kBlockN=16)
+// inside the combine-aware short/moderate-KV decode path.
+inline int ppu_effective_decode_occ(int raw_occ, int d_rounded, bool is_e4m3) {
+    if (is_e4m3 && d_rounded >= 256) {
+        return std::max(1, raw_occ / 2);
+    }
+    return std::max(1, raw_occ);
+}
+
+inline int ppu_decode_target_ctas(int num_CUs, int occ) {
+    // Target ~13/16 (~0.81) of one resident occupancy wave across all CUs.
+    return std::max(1, static_cast<int>((13LL * std::max(1, occ) * num_CUs) / 16));
+}
+
+// Power-of-two SM-aware SplitKV heuristic for PPU single-token decode.
+// Bounded by min(max_splits, num_n_blocks) and rebalanced to the exact number
+// of nonempty partitions under hopper/block.h's ceiling-based split ranges so
+// short KV caches are never over-split and no empty splits are launched.
+inline int num_splits_heuristic_ppu_decode(
+    int total_mblocks,
+    int num_CUs,
+    int occ,
+    int num_n_blocks,
+    int max_splits
+) {
+    constexpr int kMinNBlocksForSplit = 4;
+    if (total_mblocks <= 0 || num_CUs <= 0 || occ <= 0 || num_n_blocks <= kMinNBlocksForSplit) {
+        return 1;
+    }
+    int const target_ctas = ppu_decode_target_ctas(num_CUs, occ);
+    int const cap = std::min(max_splits, num_n_blocks);
+    if (cap <= 1 || total_mblocks >= target_ctas) {
+        return 1;
+    }
+    float const ratio = static_cast<float>(target_ctas) / static_cast<float>(total_mblocks);
+    int const exp = static_cast<int>(std::floor(std::log2(ratio) + 0.5f));
+    int const splits = (exp <= 0) ? 1 : (exp >= 16 ? cap : (1 << exp));
+    int64_t const clamped = std::max(1, std::min(cap, splits));
+    // Rebalance to nonempty partitions matching ceil_div(num_n_blocks, splits) in hopper/block.h.
+    int64_t const n = num_n_blocks;
+    int64_t const blocks_per_split = (n + clamped - 1) / clamped;
+    return static_cast<int>((n + blocks_per_split - 1) / blocks_per_split);
+}
+#endif

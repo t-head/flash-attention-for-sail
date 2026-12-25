@@ -520,14 +520,30 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, hggcStream_t stream, bo
     int const num_m_blocks = (seqlen_q_packgqa + blockM - 1) / blockM;
     int total_mblocks = params.b * params.h_k * ((params.total_q / params.b * (params.h / params.h_k) + blockM - 1) / blockM);
     int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_e4m3 ? 1 : 2);
+#ifndef FA3_HLLM_BUILD
+    bool const use_ppu_decode = use_ppu_decode_split_heuristic(
+        params.arch, params.seqlen_q, seqlen_k_loaded, total_mblocks,
+        params.d_rounded, params.dv_rounded, params.page_table != nullptr, params.page_size,
+        params.is_qsa, params.is_local);
+    int const eff_occ = ppu_effective_decode_occ(occ, params.d_rounded, params.is_e4m3);
+    int num_splits_average = use_ppu_decode
+        ? num_splits_heuristic_ppu_decode(
+              total_mblocks, params.num_sm, eff_occ, num_n_blocks, 128)
+        : num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
+    int const sm_slots = use_ppu_decode
+        ? ppu_decode_target_ctas(params.num_sm, eff_occ)
+        : (params.num_sm * occ);
+#else
     int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
+    int const sm_slots = params.num_sm * occ;
+#endif
 #endif
     flash::prepare_varlen_num_blocks_kernel<<<1 /*grid*/, 1024 /*block*/, 0, stream>>>(
         params.seqlen_q, params.seqlen_k, params.seqlen_knew,
         params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
         params.seqused_q, params.seqused_k, params.leftpad_k,
 #ifdef USE_PPU
-        params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, params.num_sm * occ, params.num_splits, num_splits_average,
+        params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, sm_slots, params.num_splits, num_splits_average,
 #else
         params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, params.num_sm, params.num_splits,
 #endif

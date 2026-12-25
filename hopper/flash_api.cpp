@@ -778,7 +778,7 @@ inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, 
 }
 #endif
 
-inline int get_num_splits(Flash_fwd_params const& params) {
+inline int get_num_splits(Flash_fwd_params const& params, bool is_bf16_hd256_dynamic_decode = false) {
     #ifdef FLASHATTENTION_DISABLE_SPLIT
     return 1;
     #else
@@ -826,6 +826,24 @@ inline int get_num_splits(Flash_fwd_params const& params) {
     int min_mblocks = (params.num_splits_dynamic_ptr ? 1 : params.b) * params.h_k *
         (((params.num_splits_dynamic_ptr ? std::min(params.seqlen_q, 16) : params.seqlen_q) * (params.h / params.h_k) + kBlockM - 1) / kBlockM);
 #ifndef FA3_HLLM_BUILD
+    if (use_ppu_decode_split_heuristic(
+            params.arch, params.seqlen_q, seqlen_k_loaded, total_mblocks,
+            params.d_rounded, params.dv_rounded, params.page_table != nullptr, params.page_size,
+            params.is_qsa, params.is_local, is_bf16_hd256_dynamic_decode)) {
+        int const eff_occ = ppu_effective_decode_occ(occ, params.d_rounded, params.is_e4m3);
+        int const decode_splits = num_splits_heuristic_ppu_decode(
+            total_mblocks, params.num_sm, eff_occ, num_n_blocks, 128);
+        if (!params.num_splits_dynamic_ptr) {
+            return decode_splits;
+        }
+        if (decode_splits <= 1) {
+            return 1;
+        }
+        int const decode_upper = num_splits_heuristic_ppu_decode(
+            min_mblocks, params.num_sm, eff_occ, num_n_blocks, 128);
+        return flash::bound_decode_scratch_splits(
+            std::max(decode_splits, decode_upper), params.total_q, params.h, params.dv);
+    }
     int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     int num_splits_uppper_bound = num_splits_heuristic(min_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     return params.num_splits_dynamic_ptr ? (num_splits_average > 1 ? num_splits_uppper_bound : 1) : num_splits_average;
@@ -1583,7 +1601,19 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     params.num_splits_dynamic_ptr = !use_dynamic_split ? nullptr : reinterpret_cast<int*>(1);
 
     params.pagedkv_tma = get_pagedkv_tma(params);
+#ifdef USE_PPU
+    bool const supports_plan = params.arch == 89 && paged_KV && is_varlen
+        && params.is_bf16 && params.d == 256 && params.dv == 256 && !params.is_qsa
+        && !params.knew_ptr && !params.is_local && !params.softcap;
+    // The caller knows the phase. A short query in a mixed PnD workload is
+    // insufficient to opt in. Respect explicit split/packing and used-Q overrides.
+    bool const dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
+        && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
+    params.num_splits = num_splits <= 0 ? get_num_splits(params, dynamic_decode) : num_splits;
+#else
+    bool const dynamic_decode = false;
     params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
+#endif
 
 #ifdef USE_PPU
     params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
@@ -1753,17 +1783,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // A prepared plan contains immutable per-request splits and their maximum.
     // Keep the persistent scheduler's 32 atomic counters private to each launch.
     bool using_prepared_plan = false;
-    bool dynamic_decode = false;
 #ifdef USE_PPU
-    bool const supports_plan = params.arch == 89 && paged_KV && is_varlen
-        && params.is_bf16 && params.d == 256 && params.dv == 256 && !params.is_qsa
-        && !params.knew_ptr && !params.is_local && !params.softcap;
     TORCH_CHECK(!(prepare_only || scheduler_workspace_.has_value()) || supports_plan,
                 "prepared scheduler requires BF16 paged hd256 attention on SM89");
-    // The caller knows the phase. A short query in a mixed PnD workload is
-    // insufficient to opt in. Respect explicit split/packing and used-Q overrides.
-    dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
-        && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
     params.prepared_decode_tiles = dynamic_decode;
     int64_t plan_words = use_dynamic_split ? int64_t(params.b) + 1 : 0;
     // Preserve the upstream preference for prepare, before replacing it with buffer capacity.
