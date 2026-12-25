@@ -259,7 +259,8 @@ struct CollectiveMainloopFwdSm80 {
 #ifdef USE_PPU
     static constexpr bool CanCompensatePV = cute::is_same_v<Element, cutlass::bfloat16_t>
         && ((kHeadDim == 128 && kHeadDimV == 128)
-            || (kHeadDim == 256 && kHeadDimV == 256 && kBlockM == 64 && !Split && !UseDecoupled))
+            || (kHeadDim == 256 && kHeadDimV == 256 && !Split && !UseDecoupled
+                && (kBlockM == 64 || (kBlockM == 128 && kBlockN == 48 && kNWarps == 8 && !Q_in_regs))))
         && !Is_QSA;
     static constexpr bool CompensatePV = false;
 
@@ -2076,23 +2077,49 @@ struct CollectiveMainloopFwdSm80 {
                 }
                 auto smem_v = tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0);
                 auto view = smem_thr_copy_V.retile_D(tOrV);
-                // Reuse each V slice for both products. Other output columns are independent.
+                // Limit live V fragments on SM89 HD256. Columns are independent,
+                // but each output must accumulate high then low for every K slice.
+                constexpr int columns = decltype(size<1>(tOrV))::value;
+                constexpr int group = ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 ? 4 : columns;
+                static_assert(columns % group == 0);
                 #pragma unroll
-                for (int k = 0; k < size<2>(tOrP); ++k) {
-                    if constexpr (PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad) {
-                        constexpr int cols = decltype(size<1>(tOrV))::value / (kHeadDimV / kBlockKGmem);
-                        constexpr int rows = kBlockNPagedPerAiuLoad / 16;
-                        #pragma unroll
-                        for (int n = 0; n < size<1>(tOrV); ++n) {
-                            auto page = make_tensor(smem_v.data() + (n / cols) * kBlockN * kBlockKGmem
-                                + (k / rows) * kBlockNPagedPerAiuLoad * kBlockKGmem, smem_v.layout());
-                            cute::copy(smem_tiled_copy_V, page(_, n % cols, k % rows), view(_, n, k));
+                for (int start = 0; start < columns; start += group) {
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tOrP); ++k) {
+                        if constexpr (group == columns && !(PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad)) {
+                            cute::copy(smem_tiled_copy_V, smem_v(_, _, k), view(_, _, k));
+                        } else {
+                            #pragma unroll
+                            for (int j = 0; j < group; ++j) {
+                                int const n = start + j;
+                                if constexpr (PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad) {
+                                    constexpr int cols = columns / (kHeadDimV / kBlockKGmem);
+                                    constexpr int rows = kBlockNPagedPerAiuLoad / 16;
+                                    auto page = make_tensor(smem_v.data() + (n / cols) * kBlockN * kBlockKGmem
+                                        + (k / rows) * kBlockNPagedPerAiuLoad * kBlockKGmem, smem_v.layout());
+                                    cute::copy(smem_tiled_copy_V, page(_, n % cols, k % rows), view(_, n, k));
+                                } else {
+                                    cute::copy(smem_tiled_copy_V, smem_v(_, n, k), view(_, n, k));
+                                }
+                            }
                         }
-                    } else {
-                        cute::copy(smem_tiled_copy_V, smem_v(_, _, k), view(_, _, k));
+                        if constexpr (group == columns) {
+                            cute::gemm(tiled_mma, tOrP(_, _, k), tOrV(_, _, k), tOrO);
+                            cute::gemm(tiled_mma, low(_, _, k), tOrV(_, _, k), tOrO);
+                        } else {
+                            static_assert(decltype(size<1>(tOrO))::value == 1);
+                            #pragma unroll
+                            for (int j = 0; j < group; ++j) {
+                                int const n = start + j;
+                                cute::gemm(tiled_mma, tOrP(_, _0{}, k), tOrV(_, n, k), tOrO(_, _0{}, n));
+                            }
+                            #pragma unroll
+                            for (int j = 0; j < group; ++j) {
+                                int const n = start + j;
+                                cute::gemm(tiled_mma, low(_, _0{}, k), tOrV(_, n, k), tOrO(_, _0{}, n));
+                            }
+                        }
                     }
-                    cute::gemm(tiled_mma, tOrP(_, _, k), tOrV(_, _, k), tOrO);
-                    cute::gemm(tiled_mma, low(_, _, k), tOrV(_, _, k), tOrO);
                 }
             } else if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
                 // FIXME: Prefetching four V fragments reduced BF16 D192/V128 page16 latency by about 1%.

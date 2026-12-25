@@ -275,6 +275,14 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                           && !Is_QSA && !Split && !kBlockM16 && !kBlockM128) {
                 return std::tuple<int, int, int, int, bool>{64, 64, 4, 1, false};
             }
+            // Keep Q in shared memory to make room for both parts of P.
+            // Reuse each KV tile across more rows on SM89, still 16 rows per warp.
+            if constexpr (ForceRescale && kHeadDim == 256) {
+                if constexpr (Arch == 89) {
+                    return std::tuple<int, int, int, int, bool>{128, 48, 8, 1, false};
+                }
+                return std::tuple<int, int, int, int, bool>{64, 32, 4, 1, false};
+            }
 #endif
             return tile_size_fwd_ppu(Arch, kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element),
                 PagedKVNonTMA, Varlen, Split, Has_softcap, AppendKV, PackGQA,
@@ -664,8 +672,8 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
-    // Use a single M64 tile per head dimension for all query lengths.
-    // This also fixes the KV reduction width across prefill and decode.
+    // Use one tile per architecture and head dimension for every query length.
+    // Keep the same KV reduction width across prefill and decode.
     bool const compensated = kHeadDim == kHeadDimV && (kHeadDim == 128 || kHeadDim == 256)
         && !Split && !Is_QSA && cute::is_same_v<T, cutlass::bfloat16_t>
         && flash::use_compensated_pv(params);
