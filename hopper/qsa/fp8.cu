@@ -1,5 +1,7 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
+#if defined(FLASHATTENTION_QSA_FP8) && FLASHATTENTION_ENABLE_DECOUPLED
 #define FLASHATTENTION_QSA_GROUP4_FAST
+#endif
 #include "flash_fwd_launch_template.h"
 
 #ifdef FLASHATTENTION_QSA_FP8
@@ -72,16 +74,45 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FA3_HLLM_BUILD)
 namespace qsa_pipeline {
 struct Group4Prefix : flash::QsaConfig {
-    static constexpr int M = 64, N = 32, Warps = 4, Stages = 1, RowBytes = 64, PrefetchB = 2;
+    static constexpr int M = 128, N = 32, Warps = 8, Stages = 1, RowBytes = 128, PrefetchB = 2;
     static constexpr bool CacheKVInL1 = true;
     static constexpr bool DirectIndex = true, SingleTile = true, GroupPrefix = true;
     static constexpr bool QRegs = false, TsmQ = true, TsmKV = true;
     static constexpr bool AdaptiveVWait = true, ReuseTokenIndices = true;
 };
-void launch_micro(Flash_fwd_params& p, hggcStream_t stream) {
+struct Group4PrefixLong : Group4Prefix {
+    static constexpr int M = 64, Warps = 4, RowBytes = 64;
+};
+struct Group4PrefixGqa12 : Group4PrefixLong {
+    static constexpr bool EarlyIndex = false;
+    static constexpr bool FixedGroup = true;
+    static constexpr int Group = 12;
+};
+
+struct Group4PrefixGqa12Short : Group4PrefixGqa12 {
+    static constexpr bool EarlyIndex = true;
+};
+
+template <typename Config>
+void launch_micro_impl(Flash_fwd_params& p, hggcStream_t stream) {
     run_flash_fwd<89, 256, 256, 1, cutlass::bfloat16_t, cutlass::bfloat16_t,
         false, false, false, true, true, false, 16, false, false,
-        true, false, false, false, false, false, true, Group4Prefix>(p, stream);
+        true, false, false, false, false, false, true, Config>(p, stream);
+}
+
+void launch_micro(Flash_fwd_params& p, hggcStream_t stream) {
+    if (p.h_k > 0 && p.h == 12 * p.h_k) {
+        if (int64_t(p.num_pages) * p.page_size <= 8192) {
+            launch_micro_impl<Group4PrefixGqa12Short>(p, stream);
+        } else {
+            launch_micro_impl<Group4PrefixGqa12>(p, stream);
+        }
+    } else if (p.h_k > 0 && ((p.h == 16 * p.h_k && p.k_descale_head_stride == 4)
+            || p.h <= 8 * p.h_k)) {
+        launch_micro_impl<Group4PrefixLong>(p, stream);
+    } else {
+        launch_micro_impl<Group4Prefix>(p, stream);
+    }
 }
 }
 #endif

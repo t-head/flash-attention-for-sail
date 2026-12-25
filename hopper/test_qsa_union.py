@@ -468,6 +468,39 @@ def test_group4_prefix_request_boundaries():
     qwen38_check(inputs, qwen38_forward(inputs, loc=locations))
 
 
+@pytest.mark.parametrize("group,kv_heads,window", [(12, 2, 4096), (16, 4, 4096), (16, 1, 32768)])
+@torch.no_grad()
+def test_qsa_union_sparse_suffix_replay(group, kv_heads, window):
+    # The request boundary and the last group are both partial. Start each
+    # request with a causal prefix, then slide the sparse selection by 64 quads.
+    cut, rows = 4093, 8185
+    inputs = qwen38_inputs(rows=rows, heads=group * kv_heads, kv_heads=kv_heads, width=2051)
+    for key in ("k_cache", "v_cache"):
+        inputs[key] = inputs[key][:2 * window // 16]
+    loc = torch.tensor([0, cut, rows], device="cuda", dtype=torch.int32)
+    table = inputs["page_table"][:, 0]
+    for start, end, origin in ((0, cut, 0), (cut, rows, window)):
+        visible = torch.arange(1, end - start + 1, device="cuda", dtype=torch.int32)
+        inputs["cache_seqlens"][start:end] = torch.where(visible <= 2048, visible, 2048 + visible % 4)
+        table[start:end] += origin
+        length = visible[2048:, None]
+        quads = (torch.randperm(512, device="cuda") + 64 * length) % (length // 4).clamp_max(768)
+        tokens = origin + 4 * quads[..., None] + torch.arange(4, device="cuda")
+        table[start + 2048:end, :2048] = tokens.flatten(1)
+        table[start + 2048:end, 2048:] = origin + 4 * (length // 4) + torch.arange(3, device="cuda")
+
+    # A duplicate quad must fall back without leaving stale routes on replay.
+    qwen38_check(inputs, qwen38_forward(inputs, loc=loc), reference=False)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = qwen38_forward(inputs, loc=loc)
+    saved = table[-1, :4].clone()
+    for quad in (table[-1, 4:8].clone(), saved):
+        table[-1, :4] = quad
+        graph.replay()
+        qwen38_check(inputs, result, reference=False)
+
+
 @torch.no_grad()
 def test_group4_prefix_graph_tier_switching():
     inputs = qwen38_inputs(rows=768, heads=24, kv_heads=2, width=128)
@@ -518,6 +551,9 @@ def test_group4_prefix_colliding_first_tokens(heads):
                               + torch.arange(2051, device="cuda")[None, None, :]).int())
     inputs["page_table"][:, 0, 0] = 0
     inputs["cache_seqlens"].copy_((row % 15 + 1).int())
+    # A short row matches both long signatures, which disagree at column 16.
+    inputs["cache_seqlens"][:4] = torch.tensor([16, 32, 32, 32], device="cuda")
+    inputs["page_table"][2:4, 0, 16] = 32
     qwen38_check(inputs, qwen38_forward(inputs), reference=False)
     inputs["cache_seqlens"][::17] = 0
     inputs["page_table"][5, 0, 2] = -1

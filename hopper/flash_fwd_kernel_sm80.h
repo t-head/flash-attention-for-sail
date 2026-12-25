@@ -322,6 +322,22 @@ public:
             float softmax_scale_log2 = params.mainloop.softmax_scale_log2;
             // If there's tanh softcap, the scaling will be done before tanh.
             auto block_coord = work_tile_info.get_block_coord(params.scheduler);
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+            if constexpr (CollectiveMainloop::GroupPrefix && NumThreads == 256 && CUTE_STATIC_V(get<0>(TileShape_MNK{})) == 128) {
+                // Reverse the middle span in each cycle of three spans to reuse KV across heads.
+                int const groups = __ldg(params.scheduler.num_splits_dynamic_ptr);
+                int const linear = get<1>(block_coord) * groups + groups - 1 - get<2>(block_coord);
+                int const span = int(gridDim.x) * 3;
+                int const period = linear / span;
+                if (period % 3 == 1) {
+                    int const start = period * span;
+                    int const end = min(start + span, groups * params.scheduler.num_head);
+                    int const reversed = end - 1 - (linear - start);
+                    get<1>(block_coord) = reversed / groups;
+                    get<2>(block_coord) = groups - 1 - reversed % groups;
+                }
+            }
+#endif
             int const bidb = get<2>(block_coord);
             if constexpr (Is_FP8 && !Has_softcap) {
                 int const bidh = get<1>(block_coord);
@@ -332,7 +348,7 @@ public:
             }
             flash::Softmax<CollectiveMainloop::QsaReplicateQK
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                               ? kBlockM / 8 : (Is_QSA ? (CollectiveMainloop::GroupPrefix && NumThreads == 256 ? 8 : 4) * kBlockM / NumThreads
+                               ? kBlockM / 8 : (Is_QSA ? (CollectiveMainloop::GroupPrefix && NumThreads == 256 && kBlockM == 64 ? 8 : 4) * kBlockM / NumThreads
                                                       : 2 * (2 * kBlockM / NumThreads)),
 #else
                                ? kBlockM / 8 : 2 * (2 * kBlockM / NumThreads),

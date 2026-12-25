@@ -10,6 +10,10 @@ namespace flash {
 struct QsaUnionWorkspaceLayout {
     static constexpr int chunk_queries = 256;
     static constexpr int set_splits = 4;
+    // The host allocation and device workspace must use the same N64 mask stride.
+    static constexpr int mask_stride(int gqa) {
+        return (gqa >= 12 ? 6400 : gqa == 8 ? 7168 : 8192) / 64;
+    }
     int kv_width, hash_size, num_chunks, max_set_chunks, max_kv_slots, max_priv_rows, private_width;
     int64_t valid_offset, fallback_offset, routes_offset, token_offsets_offset, chunks_offset;
     int64_t cu_q_offset, cu_k_offset, used_q_offset, used_k_offset, sources_offset, tiles_offset;
@@ -54,7 +58,7 @@ struct QsaUnionWorkspaceLayout {
         , chunk_indices_offset(chunk_keys_offset + int64_t(max_set_chunks) * hash_size)
         , private_table_offset(std::max<int64_t>(chunk_indices_offset + int64_t(max_set_chunks) * hash_size,
               chunk_keys_offset + ((int64_t(p.total_q) + 5LL * std::max(requests, std::min(p.total_q, 256)) + 4) / 2 * 2)
-              + (int64_t(p.total_q) * ((p.h / p.h_k == 16 ? 3584 : p.h / p.h_k == 12 ? 5120 : p.h / p.h_k == 8 ? 7168 : 8192) / 64) + 1) / 2))
+              + (int64_t(p.total_q) * mask_stride(p.h / p.h_k) + 1) / 2))
         , kv_offset(((private_table_offset + int64_t(max_priv_rows) * private_width) * 4 + 15) / 16 * 16)
         , kv_bytes(int64_t(max_kv_slots) * kv_width * p.h_k * 256 * 2)
         , private_offset(kv_offset + 2 * kv_bytes)
