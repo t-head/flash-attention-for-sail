@@ -1307,8 +1307,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         TORCH_CHECK(std::isfinite(scale_log2) && scale_log2 > 0.0f,
                     "D512 softmax_scale must be positive and its log2 conversion must fit FP32");
         TORCH_CHECK(is_sm89 && q_type == at::ScalarType::BFloat16 && head_size_v == 512
-                    && num_heads == 64 && num_heads_k == 1 && !is_qsa,
-                    "D512 SWA requires PPU890, BF16, D512/V512, and 64 Q heads per KV head");
+                    && (num_heads == 64 || num_heads == 128) && num_heads_k == 1 && !is_qsa,
+                    "D512 SWA requires PPU890, BF16, D512/V512, 64 or 128 Q heads and one KV head");
         TORCH_CHECK((window_size_left == 511 || window_size_left == 512) && (is_causal || window_size_right == 0)
                     && attention_chunk == 0 && softcap == 0.0,
                     "D512 SWA requires a left window of 511 or 512 and right window of 0");

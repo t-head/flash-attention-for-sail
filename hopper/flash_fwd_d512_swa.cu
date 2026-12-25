@@ -28,6 +28,7 @@ struct D512SwaParams {
     int64_t page_table_stride;
     int q_length;
     int total_q;
+    int num_heads;
     int batch;
     int page_size;
     float scale;
@@ -43,15 +44,15 @@ struct D512SwaParams {
     int num_splits;
 };
 
-// Each CTA covers all 64 heads of one query and one KV partition. Warps 0-3
+// Each CTA covers 64 heads of one query and one KV partition. Warps 0-3
 // and 4-7 compute the two D256 partial scores for the same head rows; after
 // summing scores, each group accumulates its own D256 output columns.
-constexpr int kHeads = 64;
+constexpr int kHeadsPerCTA = 64;
 constexpr int kDim = 512;
 constexpr int kTileN = 32;
 constexpr int kCubeW = 64;
 constexpr int kThreads = 256;
-constexpr int kQElements = kHeads * kDim;
+constexpr int kQElements = kHeadsPerCTA * kDim;
 constexpr int kKvElements = kTileN * kDim;
 constexpr int kScoreElements = kThreads * 16 * sizeof(float) / sizeof(uint16_t);
 constexpr int kVElements = 2 * kKvElements;
@@ -184,8 +185,13 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     int const warp = __ppu_read_firstlane(tid / 32);
     int const d_half = warp / 4;
     int const q_head0 = (warp % 4) * 16 + lane / 4;
+    // Adjacent H128 CTAs read the same KV range. Keep shared-memory indices
+    // local to 64 heads and apply the head offset only to global tensors.
+    bool const paired = p.num_heads == 2 * kHeadsPerCTA;
+    int const head_offset = paired ? (blockIdx.x % 2) * kHeadsPerCTA : 0;
+    int const query_idx = paired ? blockIdx.x / 2 : blockIdx.x;
     int batch = blockIdx.y;
-    int query = blockIdx.x;
+    int query = query_idx;
     if constexpr (VarlenQ) {
         batch = find_query_batch(p.cu_q, p.batch, query);
         query -= p.cu_q[batch];
@@ -211,17 +217,18 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         left += begin * kTileN;
     }
     int const output_token = VarlenQ ? q_start + query : batch * p.q_length + query;
-    auto* out = reinterpret_cast<uint4*>(p.o + int64_t(output_token) * kQElements);
-    int const partial_query = blockIdx.x;
+    auto* out = reinterpret_cast<uint4*>(p.o + (int64_t(output_token) * p.num_heads + head_offset) * kDim);
     float* partial_out = nullptr;
-    auto* lse = p.lse + (VarlenQ ? q_start + query : int64_t(batch) * kHeads * p.q_length + query);
+    auto* lse = p.lse + (VarlenQ ? query_idx : int64_t(batch) * p.num_heads * p.q_length + query);
     int64_t const lse_stride = SplitKV ? p.partial_lse_head_stride : (VarlenQ ? p.total_q : p.q_length);
     if constexpr (SplitKV) {
         partial_out = p.partial_o + int64_t(blockIdx.z) * p.partial_o_split_stride
-            + int64_t(batch) * p.partial_o_batch_stride + int64_t(partial_query) * p.partial_o_row_stride;
+            + int64_t(batch) * p.partial_o_batch_stride + int64_t(query_idx) * p.partial_o_row_stride
+            + int64_t(head_offset) * p.partial_o_head_stride;
         lse = p.partial_lse + int64_t(blockIdx.z) * p.partial_lse_split_stride
-            + int64_t(batch) * p.partial_lse_batch_stride + partial_query;
+            + int64_t(batch) * p.partial_lse_batch_stride + query_idx;
     }
+    lse += int64_t(head_offset) * lse_stride;
     if (right < left || (SplitKV && query >= q_count)) {
         if constexpr (SplitKV) {
             for (int i = tid; i < kQElements / 4; i += kThreads) {
@@ -233,7 +240,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
             #pragma unroll
             for (int i = tid; i < kQElements / 8; i += kThreads) { out[i] = make_uint4(0, 0, 0, 0); }
         }
-        if (tid < kHeads) { lse[int64_t(tid) * lse_stride] = -INFINITY; }
+        if (tid < kHeadsPerCTA) { lse[int64_t(tid) * lse_stride] = -INFINITY; }
         return;
     }
 
@@ -241,7 +248,8 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     auto* qv_smem = shared;
     auto* k_smem = shared + kQvElements;
     auto* score_smem = reinterpret_cast<float4*>(shared + kVElements);
-    auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(q_start + query) * p.q_token_stride;
+    auto const* q_src = p.q + int64_t(batch) * p.q_batch_stride + int64_t(query_idx) * p.q_token_stride
+        + int64_t(head_offset) * p.q_head_stride;
     auto mapped_for_tile = [&](int tile) {
         if constexpr (DirectPaged) {
             int const row = left + tile * kTileN;
@@ -264,7 +272,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     };
 
     int const last_tile = (right - left) / kTileN;
-    load_tile<kHeads>(qv_smem, q_src, kHeads, p.q_head_stride, warp);
+    load_tile<kHeadsPerCTA>(qv_smem, q_src, kHeadsPerCTA, p.q_head_stride, warp);
     auto const first = mapped_for_tile(0);
     copy_kv(k_smem, p.k, p.k_token_stride, 0, p.k_page_stride, first);
     flash::cp_async_wait<0>();
@@ -412,7 +420,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         #pragma unroll
         for (int row = 0; row < 2; ++row) {
             float const key_max = softmax.row_max(row) * (softmax.softmax_scale_log2 * float(M_LN2));
-            float const sink = p.sink[q_head0 + row * 8];
+            float const sink = p.sink[head_offset + q_head0 + row * 8];
             float const maximum = fmaxf(key_max, sink);
             float const key_scale = expf(key_max - maximum);
             float const sum = softmax.row_sum(row) * key_scale + expf(sink - maximum);
@@ -560,13 +568,13 @@ __global__ __launch_bounds__(kThreads) void d512_swa_merge(D512SwaParams p) {
     if (lane == 0) {
         int64_t const destination = p.cu_q
             ? int64_t(head) * p.total_q + flat_query
-            : (int64_t(batch) * kHeads + head) * p.q_length + partial_query;
+            : (int64_t(batch) * p.num_heads + head) * p.q_length + partial_query;
         p.lse[destination] = combined_lse;
     }
     int64_t const input = int64_t(batch) * p.partial_o_batch_stride
         + int64_t(partial_query) * p.partial_o_row_stride + int64_t(head) * p.partial_o_head_stride;
     auto* destination = reinterpret_cast<BF16*>(p.o)
-        + (int64_t(flat_query) * kHeads + head) * kDim;
+        + (int64_t(flat_query) * p.num_heads + head) * kDim;
     #pragma unroll
     for (int col = lane * 4; col < kDim; col += 32 * 4) {
         float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -591,21 +599,24 @@ __global__ __launch_bounds__(kThreads) void d512_swa_merge(D512SwaParams p) {
 
 template <int NumSplits>
 void launch_d512_merge(D512SwaParams const& inputs, hggcStream_t stream) {
-    constexpr int head_blocks = kHeads / (kThreads / 32);
+    int const head_blocks = inputs.num_heads / (kThreads / 32);
     dim3 const grid = inputs.cu_q ? dim3(inputs.total_q, head_blocks)
                                   : dim3(inputs.q_length, head_blocks, inputs.batch);
     d512_swa_merge<NumSplits><<<grid, kThreads, 0, stream>>>(inputs);
+}
+
+inline dim3 d512_fwd_grid(D512SwaParams const& inputs) {
+    int const queries = inputs.cu_q ? inputs.total_q : inputs.q_length;
+    return dim3(queries * (inputs.num_heads / kHeadsPerCTA), inputs.cu_q ? 1 : inputs.batch, inputs.num_splits);
 }
 
 template <int WindowLeft, bool DirectPaged, bool SplitKV = false>
 void launch_d512_paged(D512SwaParams const& inputs, hggcStream_t stream) {
     auto kernel = inputs.cu_q ? d512_swa_fwd<WindowLeft, true, true, DirectPaged, SplitKV>
                               : d512_swa_fwd<WindowLeft, true, false, DirectPaged, SplitKV>;
-    dim3 grid = inputs.cu_q ? dim3(inputs.total_q) : dim3(inputs.q_length, inputs.batch);
-    if constexpr (SplitKV) { grid.z = inputs.num_splits; }
     CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(kernel),
                                     hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-    kernel<<<grid, kThreads, kSmemBytes, stream>>>(inputs);
+    kernel<<<d512_fwd_grid(inputs), kThreads, kSmemBytes, stream>>>(inputs);
 }
 
 template <int WindowLeft, typename Element>
@@ -625,7 +636,7 @@ void stage_d512_suffix(D512SwaParams& inputs, uint16_t* k, uint16_t* v, int64_t 
 template <int WindowLeft>
 void launch_d512_packed(D512SwaParams const& inputs, hggcStream_t stream) {
     CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(d512_swa_fwd<WindowLeft, false>), hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-    d512_swa_fwd<WindowLeft, false><<<inputs.total_q, kThreads, kSmemBytes, stream>>>(inputs);
+    d512_swa_fwd<WindowLeft, false><<<d512_fwd_grid(inputs), kThreads, kSmemBytes, stream>>>(inputs);
 }
 
 template <int WindowLeft>
@@ -684,6 +695,7 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan pl
     inputs.page_table_stride = params.page_table_batch_stride;
     inputs.q_length = params.seqlen_q;
     inputs.total_q = params.total_q;
+    inputs.num_heads = params.h;
     inputs.batch = params.b;
     inputs.page_size = params.page_table ? params.page_size : 0;
     inputs.scale = params.scale_softmax;

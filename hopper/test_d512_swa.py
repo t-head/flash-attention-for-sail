@@ -107,7 +107,7 @@ def test_d512_paged_swa_auto_split(queries, decode):
 
 
 def _split_reference(q, k, v, table, lengths, query_counts, left, sink):
-    query = q.reshape(-1, 64, 512).float().cpu()
+    query = q.reshape(-1, q.shape[-2], 512).float().cpu()
     keys, values = k.float().cpu(), v.float().cpu()
     mapping, sizes = table.cpu(), lengths.cpu().tolist()
     sink = sink.cpu() if sink is not None else None
@@ -141,23 +141,24 @@ def _split_reference(q, k, v, table, lengths, query_counts, left, sink):
 @requires_split
 @pytest.mark.parametrize("splits", [2, 4, 8])
 @pytest.mark.parametrize("has_sink", [False, True])
+@pytest.mark.parametrize("heads", [64, 128])
 @torch.inference_mode()
-def test_d512_decode_split_kv(page, left, queries, splits, has_sink):
+def test_d512_decode_split_kv(page, left, queries, splits, has_sink, heads):
     torch.manual_seed(513)
     batch, pages = 4, 1024 // page
     table = torch.randperm(batch * pages, device="cuda").int().view(batch, pages)
     lengths = torch.tensor([0, 1, 65, 1024], device="cuda", dtype=torch.int32)
     kv = torch.randn(batch * pages, page, 2, 512, device="cuda", dtype=torch.bfloat16)
     k, v = kv.split(1, dim=2)
-    sink = torch.linspace(-4.003, 14.019, 64, device="cuda") if has_sink else None
+    sink = torch.linspace(-4.003, 14.019, heads, device="cuda") if has_sink else None
     if queries is None:
         counts = [1, 2, 0, 4]
         cu = torch.tensor([0, 1, 3, 3, 7], device="cuda", dtype=torch.int32)
-        q = kv.new_empty((7, 64, 512)).normal_()
+        q = kv.new_empty((7, heads, 512)).normal_()
     else:
         counts = [queries] * batch
         cu = None
-        q = kv.new_empty((batch, queries, 64, 512)).normal_()
+        q = kv.new_empty((batch, queries, heads, 512)).normal_()
 
     def forward():
         return flash_attn_with_kvcache(
@@ -175,7 +176,7 @@ def test_d512_decode_split_kv(page, left, queries, splits, has_sink):
         assert (actual - expected).norm() / expected.norm().clamp_min(1e-12) < 0.01
         empty = torch.isneginf(expected_lse)
         torch.testing.assert_close(actual[empty], expected[empty], rtol=0, atol=0)
-        actual_lse = lse.T.cpu() if cu is not None else lse.transpose(1, 2).reshape(-1, 64).cpu()
+        actual_lse = lse.T.cpu() if cu is not None else lse.transpose(1, 2).reshape(-1, heads).cpu()
         torch.testing.assert_close(actual_lse, expected_lse, rtol=1e-5, atol=5e-4)
 
     check(forward())
@@ -193,22 +194,23 @@ def test_d512_decode_split_kv(page, left, queries, splits, has_sink):
 @requires_paged
 @requires_split
 @pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("heads", [64, 128])
 @torch.inference_mode()
-def test_d512_split_kv_used_queries(varlen):
+def test_d512_split_kv_used_queries(varlen, heads):
     torch.manual_seed(514)
     batch, queries, page, pages = 3, 4, 64, 16
     counts = [4, 1, 0]
-    q = torch.randn(batch, queries, 64, 513, device="cuda", dtype=torch.bfloat16)[..., 1:]
+    q = torch.randn(batch, queries, heads, 513, device="cuda", dtype=torch.bfloat16)[..., 1:]
     out = torch.full_like(q, 17.0)
     k = torch.randn(batch * pages, page, 1, 513, device="cuda", dtype=torch.bfloat16)[..., 1:]
     v = torch.randn_like(k)
     table = torch.randperm(batch * pages, device="cuda").int().view(batch, pages)
     lengths = torch.tensor([1024, 65, 0], device="cuda", dtype=torch.int32)
     used = torch.tensor(counts, device="cuda", dtype=torch.int32)
-    sink = torch.linspace(-4.003, 14.019, 64, device="cuda")
+    sink = torch.linspace(-4.003, 14.019, heads, device="cuda")
     kwargs = {}
     if varlen:
-        q, out = q.reshape(-1, 64, 512), out.reshape(-1, 64, 512)
+        q, out = q.reshape(-1, heads, 512), out.reshape(-1, heads, 512)
         kwargs = dict(cu_seqlens_q=torch.arange(0, 13, 4, device="cuda", dtype=torch.int32),
                       max_seqlen_q=4)
     result, lse, partial_out, partial_lse = flash_attn_3_cuda.fwd(
@@ -222,8 +224,8 @@ def test_d512_split_kv_used_queries(varlen):
     partials = partial_out.cpu()
     split_lse = partial_lse.cpu()
     if varlen:
-        partials = partials.view(4, 64, batch, queries, 512).transpose(1, 2)
-        split_lse = split_lse.view(4, 64, batch, queries).transpose(1, 2)
+        partials = partials.view(4, heads, batch, queries, 512).transpose(1, 2)
+        split_lse = split_lse.view(4, heads, batch, queries).transpose(1, 2)
     for index, count in enumerate(counts):
         assert not partials[:, index, :, count:].count_nonzero()
         assert torch.isneginf(split_lse[:, index, :, count:]).all()
@@ -231,9 +233,9 @@ def test_d512_split_kv_used_queries(varlen):
     assert not partials[0, 1, :, 0].count_nonzero()
     assert torch.isneginf(split_lse[0, 1, :, 0]).all()
     assert torch.isfinite(split_lse[1:, 1, :, 0]).all()
-    actual = result.view(batch, queries, 64, 512).float().cpu()
-    normalizers = lse.T.reshape(batch, queries, 64).cpu() if varlen else lse.transpose(1, 2).cpu()
-    flat_q = q.reshape(batch, queries, 64, 512)
+    actual = result.view(batch, queries, heads, 512).float().cpu()
+    normalizers = lse.T.reshape(batch, queries, heads).cpu() if varlen else lse.transpose(1, 2).cpu()
+    flat_q = q.reshape(batch, queries, heads, 512)
     for index, count in enumerate(counts):
         torch.testing.assert_close(actual[index, count:], torch.full_like(actual[index, count:], 17.0),
                                    rtol=0, atol=0)
@@ -409,25 +411,62 @@ def test_d512_inactive_queries(d512_fwd, varlen, splits, supply_out):
     assert torch.isneginf(lse[1:]).all()
 
 
+@pytest.mark.parametrize("layout,splits", [
+    ("packed", 1),
+    pytest.param("paged", 1, marks=requires_paged),
+    pytest.param("paged", 4, marks=[requires_paged, requires_split]),
+])
+@torch.inference_mode()
+def test_d512_h128_matches_two_h64_calls(layout, splits):
+    """Both head ranges must retain their own Q, sink, output and LSE."""
+    torch.manual_seed(128)
+    sink = torch.linspace(-4, 12, 128, device="cuda")
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    common = dict(causal=True, window_size=(512, 0), num_splits=splits)
+    if layout == "packed":
+        cu = torch.tensor([0, 7, 7, 522], device="cuda", dtype=torch.int32)
+        q = torch.randn(522, 128, 512, **opts)
+        k, v = torch.randn(2, 522, 1, 512, **opts)
+
+        def forward(x, s):
+            return flash_attn_varlen_func(x, k, v, cu, cu, 515, 515, s_aux=s,
+                                          return_attn_probs=True, **common)[:2]
+    else:
+        q = torch.randn(3, 4, 128, 512, **opts)
+        k, v = torch.randn(2, 48, 64, 1, 512, **opts)
+        table = torch.randperm(48, device="cuda", dtype=torch.int32).view(3, 16)
+        lengths = torch.tensor([0, 33, 1024], device="cuda", dtype=torch.int32)
+
+        def forward(x, s):
+            return flash_attn_with_kvcache(x, k, v, cache_seqlens=lengths, page_table=table,
+                                           s_aux=s, return_softmax_lse=True, **common)[:2]
+
+    out, lse = forward(q, sink)
+    for start in (0, 64):
+        heads = slice(start, start + 64)
+        _check_bits((out[..., heads, :], lse[..., heads, :]), forward(q[..., heads, :], sink[heads]))
+
+
 @pytest.mark.parametrize("layout,page_size", [("packed", 0), ("paged", 64), ("paged", 128),
                                              ("paged_varlen", 64), ("paged_varlen", 128)])
 @pytest.mark.parametrize("window_left", [511, 512])
 @pytest.mark.parametrize("has_sink", [False, True])
 @pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("heads", [64, 128])
 @torch.inference_mode()
-def test_d512_swa(layout, page_size, window_left, has_sink, strided):
+def test_d512_swa(layout, page_size, window_left, has_sink, strided, heads):
     """Full FP32 reference for ragged windows, paged layouts and FP32 sink."""
     torch.manual_seed(512)
     qs = [17] * 4 if layout == "paged" else [17, 3, 0, 33]
     ks = [601, 0, 97, 513]
     live_q = [max(n - 1, 0) for n in qs] if strided else qs
     live_k = [max(n - 3, 0) for n in ks] if strided else ks
-    q = (torch.randn(sum(qs), 64, 512) * 0.3).bfloat16().cuda()
+    q = (torch.randn(sum(qs), heads, 512) * 0.3).bfloat16().cuda()
     k = (torch.randn(sum(ks), 1, 512) * 0.3).bfloat16()
     v = torch.randn_like(k) * 0.3
     cu_q = torch.tensor([0, *itertools.accumulate(qs)], dtype=torch.int32, device="cuda")
     cu_k = torch.tensor([0, *itertools.accumulate(ks)], dtype=torch.int32, device="cuda")
-    sink = torch.linspace(-4.003, 6.019, 64) if has_sink else None
+    sink = torch.linspace(-4.003, 6.019, heads) if has_sink else None
     kwargs = dict(causal=True, window_size=(window_left, 0), num_splits=1,
                   s_aux=sink.cuda() if sink is not None else None)
     def operand(tensor):
@@ -441,7 +480,7 @@ def test_d512_swa(layout, page_size, window_left, has_sink, strided):
     q = operand(q)
     supplied_out = operand(torch.empty_like(q).fill_(17)) if strided else None
     if supplied_out is not None:
-        out_view = supplied_out.view(len(qs), qs[0], 64, 512) if layout == "paged" else supplied_out
+        out_view = supplied_out.view(len(qs), qs[0], heads, 512) if layout == "paged" else supplied_out
         lowlevel = dict(out=out_view, softmax_scale=512 ** -0.5, is_causal=True, num_splits=1,
                         window_size_left=window_left, window_size_right=0, s_aux=kwargs["s_aux"],
                         seqused_q=torch.tensor(live_q, dtype=torch.int32, device="cuda"))
@@ -465,7 +504,7 @@ def test_d512_swa(layout, page_size, window_left, has_sink, strided):
             page_offset += count
         pk, pv, table = operand(pk.cuda()), operand(pv.cuda()), table.cuda()
         lengths = torch.tensor(live_k, dtype=torch.int32, device="cuda")
-        query = q.view(len(qs), qs[0], 64, 512) if layout == "paged" else q
+        query = q.view(len(qs), qs[0], heads, 512) if layout == "paged" else q
         varlen = {} if layout == "paged" else dict(cu_seqlens_q=cu_q, max_seqlen_q=max(qs))
         def run():
             if supplied_out is not None:
@@ -498,11 +537,11 @@ def test_d512_swa(layout, page_size, window_left, has_sink, strided):
             if sink is not None:
                 denominator = torch.logaddexp(denominator, sink[:, None])
             weights = (scores - denominator[..., None]).exp().masked_fill(~valid[None], 0)
-            full_o = torch.full((q_capacity, 64, 512), 17.0)
+            full_o = torch.full((q_capacity, heads, 512), 17.0)
             full_o[:nq] = torch.einsum("hqk,kd->qhd", weights, v[ko:ko+nk, 0].float())
             expected_o.append(full_o)
             denominator[:, ~valid.any(-1)] = -torch.inf
-            full_lse = torch.zeros(q_capacity, 64)
+            full_lse = torch.zeros(q_capacity, heads)
             full_lse[:nq] = denominator.T
             expected_lse.append(full_lse)
             live_rows.append(torch.arange(q_capacity) < nq)
@@ -516,7 +555,7 @@ def test_d512_swa(layout, page_size, window_left, has_sink, strided):
         live = torch.cat(live_rows)
         assert (actual[live] - ref[live]).norm() / ref[live].norm().clamp_min(1e-12) < 0.01
         torch.testing.assert_close(actual[~live], ref[~live], rtol=0, atol=0)
-        actual_lse = lse.transpose(-1, -2).reshape(sum(qs), 64).cpu()
+        actual_lse = lse.transpose(-1, -2).reshape(sum(qs), heads).cpu()
         torch.testing.assert_close(actual_lse[live], torch.cat(expected_lse)[live], atol=3e-4, rtol=1e-5)
 
     check(run())

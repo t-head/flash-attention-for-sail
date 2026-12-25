@@ -36,6 +36,7 @@ def measure(forward, iterations, rounds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", nargs="+", type=int, default=[1, 8, 16, 32])
+    parser.add_argument("--heads", type=int, choices=[64, 128], default=64)
     parser.add_argument("--page-size", type=int, choices=[64, 128], default=64)
     parser.add_argument("--kv", type=int, default=16384)
     parser.add_argument("--prefill", type=int, default=4096)
@@ -46,19 +47,19 @@ def main():
         parser.error("positive sizes and at least four KV positions are required")
     torch.manual_seed(512)
     opts = dict(dtype=torch.bfloat16, device="cuda")
-    common = dict(causal=True, window_size=(512, 0), s_aux=torch.randn(64, device="cuda"))
-    print("mode,batch,queries,kv,splits,median_us,mfu_percent")
+    common = dict(causal=True, window_size=(512, 0), s_aux=torch.randn(args.heads, device="cuda"))
+    print("mode,batch,queries,kv,heads,splits,median_us,mfu_percent")
 
     def report(mode, batch, queries, kv, splits, forward):
         us = measure(forward, args.iterations, args.rounds)
         visible = sum(min(513, pos + 1) for pos in range(kv - queries, kv))
-        flops = 4 * batch * 64 * 512 * visible
+        flops = 4 * batch * args.heads * 512 * visible
         mfu = 100 * flops / (us * 1e-6 * 415e12)
-        print(f"{mode},{batch},{queries},{kv},{splits},{us:.2f},{mfu:.2f}", flush=True)
+        print(f"{mode},{batch},{queries},{kv},{args.heads},{splits},{us:.2f},{mfu:.2f}", flush=True)
 
     n = args.prefill
     cu = torch.tensor([0, n], dtype=torch.int32, device="cuda")
-    q = torch.randn(n, 64, 512, **opts)
+    q = torch.randn(n, args.heads, 512, **opts)
     k, v = torch.randn(2, n, 1, 512, **opts)
     report("packed", 1, n, n, 1,
            lambda: flash_attn_varlen_func(q, k, v, cu, cu, n, n, num_splits=1, **common))
@@ -69,7 +70,7 @@ def main():
         lengths = torch.full((batch,), args.kv, dtype=torch.int32, device="cuda")
         k, v = torch.randn(2, batch * pages, args.page_size, 1, 512, **opts)
         for queries in (1, 4):
-            q = torch.randn(batch, queries, 64, 512, **opts)
+            q = torch.randn(batch, queries, args.heads, 512, **opts)
             for splits in (1, 2, 4, 8):
                 report("paged", batch, queries, args.kv, splits,
                        lambda: flash_attn_with_kvcache(q, k, v, page_table=table,
