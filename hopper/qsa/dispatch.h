@@ -12,6 +12,7 @@ struct QsaConfig {
     static constexpr bool NativeK = false, ShareKV = false;
     static constexpr bool FixedGroup = false, DirectIndex = false, SingleTile = false;
     static constexpr bool DirectGroupIndex = false;
+    static constexpr bool Fp8DirectSplit = false;
     static constexpr bool TrimHighRows = false;
     static constexpr bool GroupPrefix = false;
     static constexpr bool Bitmask = false;
@@ -59,27 +60,36 @@ inline bool qsa_fp8_config_supported(Flash_fwd_params const& p) {
 #endif
 }
 
-// Physical-slot fast paths require one query per batch element and contiguous physical KV pages.
-inline bool qsa_fp8_has_contiguous_layout(Flash_fwd_params const& p) {
-    return qsa_fp8_config_supported(p)
-        && p.seqlen_q == 1 && p.total_q == p.b && p.b > 0 && p.b <= 65535
-        && p.seqlen_k > 0
-        && p.k_head_stride == 256 && p.v_head_stride == 256
-        && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
+inline bool qsa_fp8_flat_kv(Flash_fwd_params const& p) {
+    return p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride
-        && p.k_row_stride == p.h_k * 256 && p.v_row_stride == p.k_row_stride;
+        && p.k_row_stride == p.v_row_stride
+        && (p.k_row_stride & 15) == 0 && (p.k_head_stride & 15) == 0 && (p.v_head_stride & 15) == 0;
 }
 
+// Generalized tuned single-query decode across any page_size with flat KV stride.
 inline bool qsa_fp8_uses_tuned_layout(Flash_fwd_params const& p) {
-    return ((p.h == 6 && p.h_k == 1) || (p.h == 24 && p.h_k == 2))
-        && p.page_size == 64 && p.seqlen_k <= 65536
-        && qsa_fp8_has_contiguous_layout(p);
+    int const splits = p.num_splits > 0 ? p.num_splits : 1;
+    return qsa_fp8_config_supported(p)
+        && p.h / p.h_k <= 16
+        && p.seqlen_q == 1 && p.total_q == p.b && p.b > 0 && p.b <= 65535
+        && int64_t(p.h_k) * splits <= 65535
+        && p.seqlen_k > 0 && p.seqlen_k <= 65536
+        && !p.seqused_q && !p.qsa_any_fallback_ptr
+        && qsa_fp8_flat_kv(p);
 }
 
-inline bool qsa_fp8_uses_low_rows(Flash_fwd_params const& p) {
-    // The single-tile grid places KV heads on y; MMA rows 8..15 must be padding.
-    return p.num_splits == 1 && p.h_k <= 65535 && qsa_fp8_has_contiguous_layout(p)
-        && p.h / p.h_k <= 8;
+// Single-tile query-first kernel for Union fallback rows and uniform multi-query (MTP).
+inline bool qsa_fp8_uses_query_first(Flash_fwd_params const& p) {
+    return qsa_fp8_config_supported(p)
+        && p.h / p.h_k <= 16
+        && p.num_splits <= 1
+        && p.total_q == int64_t(p.b) * p.seqlen_q
+        && p.b > 0 && p.b <= 65535 && p.h_k <= 65535
+        && p.seqlen_k > 0 && p.seqlen_k <= 65536
+        && qsa_fp8_flat_kv(p)
+        && ((p.qsa_any_fallback_ptr && p.seqused_q)
+            || (!p.qsa_any_fallback_ptr && !p.seqused_q && p.seqlen_q > 1));
 }
 
 inline bool qsa_config_supported(Flash_fwd_params const& p) {
@@ -164,7 +174,7 @@ inline bool qsa_sm80_uses_single_tile(Flash_fwd_params const& p) {
 }
 
 inline bool qsa_uses_single_tile(Flash_fwd_params const& p) {
-    if (p.pack_gqa && (qsa_fp8_uses_tuned_layout(p) || qsa_fp8_uses_low_rows(p))) { return true; }
+    if (p.pack_gqa && (qsa_fp8_uses_tuned_layout(p) || qsa_fp8_uses_query_first(p))) { return true; }
     return qsa_config_supported(p)
         && (((p.h == 3 * p.h_k || p.h == 6 * p.h_k || p.h == 12 * p.h_k)
              && p.k_row_stride == p.v_row_stride

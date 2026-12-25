@@ -354,9 +354,11 @@ struct CollectiveEpilogueFwd {
         }
         Tensor tOrO_out = make_tensor_like<Element>(tOrO);
         // SplitKV stores FP32 partials directly; the BF16 smem output is unused.
+        static constexpr bool IsQsaFp8 = Is_QSA && QsaConfig::Fp8DirectSplit;
         static constexpr bool QsaSplitStore = Is_QSA
-            && ArchTag::kMinComputeCapability == 80 && QsaConfig::SingleTile;
-        if (!QsaSplitStore || !is_split) { flash::convert_type_out(tOrO, tOrO_out); }
+            && (ArchTag::kMinComputeCapability == 80 || QsaConfig::Fp8DirectSplit) && QsaConfig::SingleTile;
+        static constexpr bool QsaSplitNoSmem = QsaSplitStore || (IsQsaFp8 && Split);
+        if (!QsaSplitNoSmem || !is_split) { flash::convert_type_out(tOrO, tOrO_out); }
         if constexpr (NeedFP8Permute && !Split) { flash::permute_output_fp8_Vcolmajor(tOrO_out); }
 
         // Make sure all WGs have finished reading V
@@ -366,15 +368,16 @@ struct CollectiveEpilogueFwd {
         auto sync_output = [&] {
 #if defined(USE_PPU) && USE_AIU
             if constexpr (TeamStorage) { __ppu_barrier_sync(team_barrier, NumEpilogueThreads, 1); }
+            else if constexpr (IsQsaFp8 && NumEpilogueThreads == 32) { __syncwarp(); }
             else
 #endif
             { flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier); }
         };
-        sync_output();
+        if (!QsaSplitStore || !is_split) { sync_output(); }
 
         // Step 1: Write O from rmem -> smem
         if constexpr (Use_smem) {
-            if (!QsaSplitStore || !is_split) {
+            if (!QsaSplitNoSmem || !is_split) {
                 auto smem_tiled_copy_O = make_tiled_copy_C(SmemCopyAtomO{}, tiled_mma);
                 auto smem_thr_copy_O = smem_tiled_copy_O.get_thread_slice(thread_idx);
                 Tensor taccOrO = smem_thr_copy_O.retile_S(tOrO_out);        // ((Atom,AtomNum), MMA_M, MMA_N)
@@ -551,7 +554,16 @@ struct CollectiveEpilogueFwd {
                     );
                 } else {
                     // If PackGQA, we split the work of compute O_ptr among threads in the same row
-                    PackGQA_t::store_O(mO, tOrO, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+                    int m_block_epi = m_block;
+                    int thread_idx_epi = thread_idx;
+#ifdef USE_PPU
+                    // Break prologue/epilogue CSE on FP8 SingleTile so PackGQA::store_O
+                    // doesn't spill 3-4 address temps across the entire mainloop.
+                    if constexpr (IsQsaFp8 && QsaConfig::SingleTile && !Split) {
+                        asm volatile("" : "+r"(m_block_epi), "+r"(thread_idx_epi));
+                    }
+#endif
+                    PackGQA_t::store_O(mO, tOrO, params.qhead_per_khead_divmod, thread_idx_epi, seqlen_o, m_block_epi);
                 }
             } else if constexpr (Split) {
                 Tensor mOpartial = make_tensor(make_gmem_ptr(params.ptr_O_partial + offset_o * get<0>(params.stride_O_partial)), params.shape_O_packed, params.stride_O_partial_packed)(_, _, bidh, !is_varlen ? bidb : 0, split_idx);
@@ -643,7 +655,7 @@ struct CollectiveEpilogueFwd {
             const int row = m_block * kBlockM + thread_idx;
             if constexpr (!PackGQA) {
                 if (row < seqlen_o) { mLSE(row) = -INFINITY; }
-            } else if constexpr (Is_QSA) {
+            } else if constexpr (Is_QSA && !QsaConfig::GroupPrefix) {
                 if (m_block < seqlen_o && thread_idx < qhead_per_khead) {
                     mLSE(make_coord(make_coord(thread_idx, m_block))) = -INFINITY;
                 }

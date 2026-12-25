@@ -282,21 +282,28 @@ __global__ void decode_combine_kernel(Flash_fwd_params p) {
 }  // namespace qsa
 
 bool run_qsa_decode_combine(Flash_fwd_params const& p, hggcStream_t stream) {
-    bool const small_decode_2048 = qsa_small_decode_2048(p);
-    bool const tiny_grid = small_decode_2048 && qsa_sm89_uses_single_tile(p)
-        && int64_t(p.total_q) * p.h <= 64 && p.num_splits <= 64
-        && !p.seqused_q && !p.num_splits_dynamic_ptr && !p.tile_count_semaphore;
-    bool const group12_small = p.h == 12 * p.h_k
-        && ((p.b <= 6 && p.h_k == 1 && p.k_row_stride == 256)
-            || (p.b <= 2 && p.h_k == 2 && p.k_row_stride == 512))
-        && p.k_row_stride == p.v_row_stride
-        && small_decode_2048
-        && (p.num_splits == 32 || p.num_splits == 64);
-    if (!qsa_config_supported(p) || p.d != 256 || p.dv != 256
-        || p.seqlen_q != 1 || p.total_q != p.b || p.b > 16
-        || p.num_splits <= 1 || p.num_splits > 128
-        || (!tiny_grid && !group12_small && (p.h_k != 1 || (p.h != 3 && p.h != 6)))
-        || p.o_head_stride != 256 || p.oaccum_row_stride != 256) { return false; }
+    bool const fp8_decode = p.is_e4m3 && p.is_bf16 && p.arch == 89 && qsa_fp8_config_supported(p)
+        && p.seqlen_q == 1 && p.total_q == p.b && p.b > 0 && p.b <= 65535 && p.h <= 65535
+        && p.num_splits > 1 && p.num_splits <= 128
+        && !p.seqused_q && p.o_head_stride == 256 && p.oaccum_row_stride == 256
+        && (int64_t(p.total_q) * p.h <= 256 || p.num_splits >= 16);
+    if (!fp8_decode) {
+        bool const small_decode_2048 = qsa_small_decode_2048(p);
+        bool const tiny_grid = small_decode_2048 && qsa_sm89_uses_single_tile(p)
+            && int64_t(p.total_q) * p.h <= 64 && p.num_splits <= 64
+            && !p.seqused_q && !p.num_splits_dynamic_ptr && !p.tile_count_semaphore;
+        bool const group12_small = p.h == 12 * p.h_k
+            && ((p.b <= 6 && p.h_k == 1 && p.k_row_stride == 256)
+                || (p.b <= 2 && p.h_k == 2 && p.k_row_stride == 512))
+            && p.k_row_stride == p.v_row_stride
+            && small_decode_2048
+            && (p.num_splits == 32 || p.num_splits == 64);
+        if (!qsa_config_supported(p) || p.d != 256 || p.dv != 256
+            || p.seqlen_q != 1 || p.total_q != p.b || p.b > 16
+            || p.num_splits <= 1 || p.num_splits > 128
+            || (!tiny_grid && !group12_small && (p.h_k != 1 || (p.h != 3 && p.h != 6)))
+            || p.o_head_stride != 256 || p.oaccum_row_stride != 256) { return false; }
+    }
     dim3 grid(p.total_q, p.h, 256 / 64);
     if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 128) {
         qsa::decode_combine_kernel<128, 16, true><<<grid, 512, 0, stream>>>(p);
@@ -499,22 +506,30 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
 
 bool run_qsa_union_supported(Flash_fwd_params const& p) {
 #if FLASHATTENTION_ENABLE_DECOUPLED
-    return p.arch == 89 && p.is_qsa && p.is_bf16
+    bool const is_fp8 = p.is_e4m3;
+    bool const dtype_ok = p.is_bf16
+#ifdef FLASHATTENTION_QSA_FP8
+        || is_fp8
+#endif
+        ;
+    int const elem_bytes = is_fp8 ? 1 : 2;
+    int const align_elems = is_fp8 ? 16 : 8;
+    return p.arch == 89 && p.is_qsa && dtype_ok
         && p.d == 256 && p.dv == 256 && p.h_k > 0 && p.h > 0
         && p.h % p.h_k == 0 && p.h / p.h_k <= 32 && p.h_k <= 65535 && p.pack_gqa
         && ((p.seqlen_q == 1 && p.b == p.total_q) || (p.seqlen_q > 1 && p.b < p.total_q))
-        && p.total_q >= 64 && int64_t(p.total_q) * (p.h / p.h_k) >= 768
+        && p.total_q >= 64 && int64_t(p.total_q) * (p.h / p.h_k) >= (is_fp8 ? 192 : 768)
         && p.seqlen_k >= 64 && p.seqlen_k <= 8192 && p.num_splits == 1
         && !(p.seqlen_k <= 512 && p.h == 16 * p.h_k && !qsa_pipeline::short_dense_work(p.total_q, p.h, p.h_k))
         && p.is_causal && !p.is_local && !p.attention_chunk && p.softcap == 0.f && p.scale_softmax > 0.f
         && !p.qsa_allow_aiu && p.cu_seqlens_q && p.seqused_k && p.page_table
-        && !p.seqused_q && !p.cu_seqlens_k && !p.knew_ptr && !p.vnew_ptr
+        && !p.seqused_q && !p.cu_seqlens_k && !p.knew_ptr && !p.vnew_ptr && !p.seqlens_rotary
         && !p.qv_ptr && !p.rotary_cos_ptr && !p.rotary_sin_ptr && !p.s_aux_ptr
         && !p.leftpad_k && !p.kv_batch_idx
         && p.page_size > 0 && p.num_pages > 0 && p.v_dim_stride == 1
-        && 2LL * ((p.seqlen_k + 63) / 64 * 64) * p.h_k * 512 <= (256LL << 20)
-        && p.k_batch_stride % 8 == 0 && p.k_row_stride % 8 == 0 && p.k_head_stride % 8 == 0
-        && p.v_batch_stride % 8 == 0 && p.v_row_stride % 8 == 0 && p.v_head_stride % 8 == 0;
+        && 2LL * ((p.seqlen_k + 63) / 64 * 64) * p.h_k * 256LL * elem_bytes <= (256LL << 20)
+        && p.k_batch_stride % align_elems == 0 && p.k_row_stride % align_elems == 0 && p.k_head_stride % align_elems == 0
+        && p.v_batch_stride % align_elems == 0 && p.v_row_stride % align_elems == 0 && p.v_head_stride % align_elems == 0;
 #else
     return false;
 #endif
