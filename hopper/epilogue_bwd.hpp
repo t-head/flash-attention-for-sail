@@ -423,7 +423,7 @@ struct CollectiveEpilogueBwd {
 };
 
 template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
+          int NumEpilogueThreads_, bool Varlen_, bool Deterministic, bool LocalDkvOrder=false>
 struct CollectiveEpilogueBwdGQA {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -565,7 +565,9 @@ struct CollectiveEpilogueBwdGQA {
 
         // Make sure all WGs have finished reading K and V, otherwise we get racy dQ
         // because smem_q could be changed.
-        flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+        if constexpr (!LocalDkvOrder) {
+            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+        }
         if constexpr (Use_TMA) {
             Tensor taccdKVrdV = r2s_thr_copy_dKVaccum.retile_S(tdVrdV); // ((Atom,AtomNum), MMA_M, MMA_N)
             cute::copy(r2s_tiled_copy_dKVaccum, taccdKVrdV, tdKVsdKVaccum);
@@ -578,11 +580,52 @@ struct CollectiveEpilogueBwdGQA {
         // CTA-wide thread index) has to be passed or warps 1..N run ahead of the release.
         using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
         int const lane_idx = thread_idx % cutlass::NumThreadsPerWarp;
+        int const lock_index = n_block * num_batch * num_head_kv;
+        auto add_dkv = [&](float* dst, float value) {
+            if constexpr (LocalDkvOrder && !Varlen) {
+                // The first head owns the tile until it signals the next head.
+                // Match the original FP32 addition to positive zero.
+                if (bidh_idx_in_group == 0) {
+                    *dst = __fadd_rn(0.f, value);
+                    return;
+                }
+            }
+            atomicAdd(dst, value);
+        };
+        auto wait_dkv = [&] {
+            if constexpr (LocalDkvOrder) {
+                if (bidh_idx_in_group > 0) {
+                    cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
+                        lock_ptr, thread_idx, lock_index, bidh_idx_in_group);
+                }
+            } else {
+                Barrier::wait_eq(lock_ptr, lane_idx, lock_index, bidh_idx_in_group);
+            }
+        };
+        auto arrive_dkv = [&] {
+            if constexpr (LocalDkvOrder) {
+                if (bidh_idx_in_group + 1 >= params.qhead_per_khead_divmod.divisor) { return; }
+            }
+            // Every warp has issued its additions before publishing the next head's turn.
+            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+            if constexpr (LocalDkvOrder) {
+                if (thread_idx == 0) {
+                    asm volatile ("ppu.fence.acq_rel.gpu;\n" ::: "memory");
+                    asm volatile ("ppu.st.relaxed.gpu.b32 [%0], %1;\n"
+                                  :: "l"(lock_ptr + lock_index), "r"(bidh_idx_in_group + 1) : "memory");
+                }
+            } else
+#endif
+            if (thread_idx < cutlass::NumThreadsPerWarp) {
+                Barrier::arrive_inc(lock_ptr, lane_idx, lock_index);
+            }
+        };
 
         // if (thread_idx == 0) { printf("blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dv_semaphore = %p, num_batch = %d, num_head_kv = %d, n_block = %d, bihd_idx_in_group = %d\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dv_semaphore, num_batch, num_head_kv, n_block, bidh_idx_in_group);}
 
         if constexpr (Deterministic) {
-            Barrier::wait_eq(lock_ptr, lane_idx, n_block * num_batch * num_head_kv, bidh_idx_in_group);
+            wait_dkv();
         }
         // if (thread_idx == 0) { printf("After barrier blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dv_semaphore = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dv_semaphore);}
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -614,19 +657,13 @@ struct CollectiveEpilogueBwdGQA {
                 int const dst = !Use_CVT_SWZL_LD ? i
                               : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                               : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
+                add_dkv(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
 #endif
         if constexpr (Deterministic) {
-            // The release must happen after every warp has issued its atomicAdd, so a CTA-wide
-            // barrier precedes it. arrive_inc() starts with a full-mask __syncwarp(), so the whole
-            // first warp has to enter it, and only its lane 0 bumps the counter.
-            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
-            if (thread_idx < cutlass::NumThreadsPerWarp) {
-                Barrier::arrive_inc(lock_ptr, lane_idx, n_block * num_batch * num_head_kv);
-            }
+            arrive_dkv();
         }
 
         if constexpr (Use_TMA) {
@@ -638,7 +675,7 @@ struct CollectiveEpilogueBwdGQA {
         // if (thread_idx == 0) { printf("blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dk_semaphore = %p, num_batch = %d, num_head_kv = %d, n_block = %d, bihd_idx_in_group = %d\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dk_semaphore, num_batch, num_head_kv, n_block, bidh_idx_in_group);}
 
         if constexpr (Deterministic) {
-            Barrier::wait_eq(lock_ptr, lane_idx, n_block * num_batch * num_head_kv, bidh_idx_in_group);
+            wait_dkv();
         }
         // if (thread_idx == 0) { printf("After barrier blockIdx.x = %d, blockIdx.y = %d, blockIdx.z = %d, bidb = %d, bidh_kv = %d, lock_ptr = %p, dk_semaphore = %p\n", blockIdx.x, blockIdx.y, blockIdx.z, bidb, bidh_kv, lock_ptr, params.dk_semaphore);}
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -662,19 +699,13 @@ struct CollectiveEpilogueBwdGQA {
                 int const dst = !Use_CVT_SWZL_LD ? i
                               : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
                               : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
+                add_dkv(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
 #endif
         if constexpr (Deterministic) {
-            // The release must happen after every warp has issued its atomicAdd, so a CTA-wide
-            // barrier precedes it. arrive_inc() starts with a full-mask __syncwarp(), so the whole
-            // first warp has to enter it, and only its lane 0 bumps the counter.
-            flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
-            if (thread_idx < cutlass::NumThreadsPerWarp) {
-                Barrier::arrive_inc(lock_ptr, lane_idx, n_block * num_batch * num_head_kv);
-            }
+            arrive_dkv();
         }
         // // Tell warp 0 that smem_k and smem_v are ready
         // flash::named_barrier_arrive(NumEpilogueThreads + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::KVEmpty) /*id*/);
@@ -695,5 +726,134 @@ struct CollectiveEpilogueBwdGQA {
     }
 
 };
+
+#if defined(USE_PPU) && USE_AIU
+template <class Output>
+struct CollectiveEpilogueBwdGQAGroup {
+    using Element = typename Output::Element;
+    using TensorStorage = typename Output::TensorStorage;
+    static constexpr int NumEpilogueThreads = Output::NumEpilogueThreads;
+    static constexpr bool Varlen = false;
+    static constexpr bool Use_CVT_SWZL_LD = Output::Use_CVT_SWZL_LD;
+    static constexpr int TileElements = Output::kBlockN * Output::kHeadDim;
+    static_assert(!Output::Varlen && !Output::Use_TMA);
+
+    struct Arguments {
+        typename Output::Arguments output;
+        float* first_dk;
+        float* first_dv;
+        int* ready;
+        int k_tiles;
+        int kv_heads;
+    };
+
+    struct Params {
+        typename Output::Params output;
+        float* first_dk;
+        float* first_dv;
+        int* ready;
+        int k_tiles;
+        int kv_heads;
+        cutlass::FastDivmod group;
+    };
+
+    static Params to_underlying_arguments(Arguments const& args) {
+        return {Output::to_underlying_arguments(args.output), args.first_dk, args.first_dv,
+                args.ready, args.k_tiles, args.kv_heads,
+                cutlass::FastDivmod(args.output.num_heads_q / args.kv_heads)};
+    }
+
+    CUTLASS_DEVICE static void prefetch_tma_descriptors(Params const&) {}
+
+    template <class SharedStorage, class Fragment, class TiledMma>
+    CUTLASS_DEVICE void store(Params const& params, Fragment& dk, Fragment& dv,
+                              SharedStorage& shared_storage, TiledMma tiled_mma, int thread_idx,
+                              cute::tuple<int32_t, int32_t, int32_t> const& coord) {
+        auto [n_block, q_head, batch] = coord;
+        int rank;
+        int const kv_head = params.group.divmod(rank, q_head);
+        int64_t const bh = int64_t(batch) * params.kv_heads + kv_head;
+        int64_t const tile_idx = bh * params.k_tiles + n_block;
+        int64_t const offset = tile_idx * TileElements;
+        auto* const first_k = reinterpret_cast<float4*>(params.first_dk + offset) + thread_idx;
+        auto* const first_v = reinterpret_cast<float4*>(params.first_dv + offset) + thread_idx;
+        int* const ready = params.ready + tile_idx;
+        static_assert(CUTE_STATIC_V(size(dk)) * NumEpilogueThreads == TileElements);
+
+        auto accumulate = [&](int previous) {
+            using Barrier = cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>;
+            Barrier::wait_eq(ready, thread_idx, 0, previous);
+            auto reduce = [&](float4 const* tile, Fragment& values) {
+                #pragma unroll
+                for (int group = 0; group < size(values) / 4; ++group) {
+                    auto const first = tile[group * NumEpilogueThreads];
+                    int const i = group * 4;
+                    values(i  ) = __fadd_rn(first.x, values(i  ));
+                    values(i+1) = __fadd_rn(first.y, values(i+1));
+                    values(i+2) = __fadd_rn(first.z, values(i+2));
+                    values(i+3) = __fadd_rn(first.w, values(i+3));
+                }
+            };
+            reduce(first_k, dk);
+            reduce(first_v, dv);
+        };
+        // Each head waits for its predecessor, then republishes the FP32
+        // sum. Only the last head converts and writes the output.
+        if (rank != 0) { accumulate(rank); }
+        if (rank + 1 != params.group.divisor) {
+            auto publish = [&](float4* tile, Fragment const& values) {
+                #pragma unroll
+                for (int group = 0; group < size(values) / 4; ++group) {
+                    int const i = group * 4;
+                    // Initialize from +0 before publication, matching the first atomic add.
+                    auto value = [&](int j) {
+                        return rank == 0 ? __fadd_rn(0.f, values(j)) : values(j);
+                    };
+                    tile[group * NumEpilogueThreads] = make_float4(
+                        value(i), value(i+1), value(i+2), value(i+3));
+                }
+            };
+            publish(first_k, dk);
+            publish(first_v, dv);
+            __syncthreads();
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
+            if (thread_idx == 0) {
+                asm volatile ("ppu.st.release.gpu.b32 [%0], %1;\n"
+                              :: "l"(ready), "r"(rank + 1) : "memory");
+            }
+#endif
+        } else {
+            // The temporary float4 layout and final fragment-major layout
+            // share storage. Finish all reads before overwriting another lane.
+            static_assert(!Use_CVT_SWZL_LD);
+            __syncthreads();
+            #pragma unroll
+            for (int i = 0; i < size(dk); ++i) {
+                int64_t const idx = offset + thread_idx + i * NumEpilogueThreads;
+                params.first_dk[idx] = dk(i);
+                params.first_dv[idx] = dv(i);
+            }
+            Output{}.store(params.output, dk, dv, shared_storage, tiled_mma, thread_idx,
+                           {n_block, kv_head, batch});
+        }
+    }
+
+    CUTLASS_DEVICE void store_zero(Params const& params, int thread_idx,
+                                   cute::tuple<int32_t, int32_t, int32_t> const& coord) {
+        auto [n_block, q_head, batch] = coord;
+        int rank;
+        int const kv_head = params.group.divmod(rank, q_head);
+        if (rank + 1 == params.group.divisor) {
+            int64_t const tile = (int64_t(batch) * params.kv_heads + kv_head) * params.k_tiles + n_block;
+            for (int i = thread_idx; i < TileElements; i += NumEpilogueThreads) {
+                params.first_dk[tile * TileElements + i] = 0.f;
+                params.first_dv[tile * TileElements + i] = 0.f;
+            }
+            Output{}.store_zero(params.output, thread_idx, {n_block, kv_head, batch});
+        }
+    }
+};
+
+#endif
 
 } // namespace flash
