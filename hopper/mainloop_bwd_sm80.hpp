@@ -253,7 +253,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false, bool TrimPaddedHeadDim=false>
+        bool V_in_regs=false>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -281,10 +281,14 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool HeadMajorDqFlags = Varlen && Deterministic && !Is_local
         && ArchTag::kMinComputeCapability == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
         && std::is_same_v<Element, cutlass::bfloat16_t>;
-    static_assert(!TrimPaddedHeadDim || (kHeadDim == 96 && !SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
-                                      && NumMmaWarps == 8 && AtomLayoutNdKV == 4 && AtomLayoutMdQ == 4));
+    // Padded HD96 (Q/K and V <= 80) trims the padded 16-wide step of S/dP and the padded
+    // dQ atomics inside the existing HD96 kernels. The decision is made at runtime (see
+    // mma()), so no extra kernel instantiations are generated.
     // Local masking is register-limited: trim S/dP but keep the full dQ/dK/dV
     // fragments and atomics to avoid spills in the local path.
+    static constexpr bool kCanTrimPaddedHeadDim = kHeadDim == 96 && ArchTag::kMinComputeCapability == 89
+        && !Has_softcap && !SdP_swapAB && !dKV_swapAB && !dQ_swapAB && !V_in_regs
+        && NumMmaWarps == 8 && AtomLayoutNdKV == 4 && AtomLayoutMdQ == 4;
 
     using SeqlenInfo_t = flash::SeqlenInfoQK<Varlen, kBlockM>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local>;
@@ -332,8 +336,7 @@ struct CollectiveMainloopBwdSm80 {
     // static_asserts. ANDing each macro with ArchTag::kMinComputeCapability keeps every template
     // on its intended path. These reduce to the original macro values in the SM89-only build.
     static constexpr bool kUse_PPU1v0_SliceLayout = (PPU1v0_R2S_SLICE_LAYOUT != 0) && (ArchTag::kMinComputeCapability == 80);
-    // The trimmed D96 kernel uses the PPU1.5 slice layout on its ArchTag path.
-    static constexpr bool kUse_PPU1v5_SliceLayout = ((PPU1v5_R2S_SLICE_LAYOUT != 0) || TrimPaddedHeadDim) && (ArchTag::kMinComputeCapability == 89);
+    static constexpr bool kUse_PPU1v5_SliceLayout = (PPU1v5_R2S_SLICE_LAYOUT != 0) && (ArchTag::kMinComputeCapability == 89);
     static constexpr bool kUse_R2S_SliceLayout    = kUse_PPU1v0_SliceLayout || kUse_PPU1v5_SliceLayout;
 
     static constexpr int NumMmaThreads = NumMmaWarps * cutlass::NumThreadsPerWarp;
@@ -930,6 +933,11 @@ struct CollectiveMainloopBwdSm80 {
         SharedStorage& shared_storage
         ) {
         static_assert(is_rmem<FrgTensordKV>::value, "dK and dV tensor must be rmem resident.");
+
+        // Padded HD96 (Q/K and V widths <= 80) keeps the D96 kernel and workspaces and
+        // only skips the padded MMA step / atomics, decided at runtime.
+        [[maybe_unused]] bool const trim_padded = kCanTrimPaddedHeadDim
+            && get<1>(params.shape_Q) <= 80 && get<1>(params.shape_V) <= 80;
 
         int n_block = get<0>(block_coord);
         int bidh = get<1>(block_coord);
@@ -1757,7 +1765,9 @@ struct CollectiveMainloopBwdSm80 {
             else { return i; }
         };
 
-        auto bwd_step = [&](int m_block, auto mask_fn) {
+        auto bwd_step = [&](int m_block, auto mask_fn, auto trim_c) {
+            using TrimTag = std::decay_t<decltype(trim_c)>;
+            constexpr bool kTrimPadded = TrimTag::value;
             Tensor tSrS = partition_fragment_C(tiled_mma_SdP, select<!SdP_swapAB ? 0 : 1, !SdP_swapAB ? 1 : 0>(TileShape_MNK{}));
             clear(tSrS);
             // Single-buffered head dims (hdim256) drain everything here: dO is loaded from the
@@ -1780,8 +1790,7 @@ struct CollectiveMainloopBwdSm80 {
             // if (cute::thread0()) { print(tiled_mma_SdP); print(tSrS); printf("\n"); print(tSrQ); printf("\n"); print(tSrK); printf("\n"); print(tSsQ); printf("\n"); print(tSsK); printf("\n"); }
             /** recompute s=Q*K^T */
 #ifdef USE_PPU
-            if constexpr (TrimPaddedHeadDim) {
-                static_assert(!KV_in_regs && !SdP_swapAB);
+            if constexpr (kTrimPadded) {
                 bwd_gemm_hd96_80(tSrS, tSrQ, tSrK, tSsQ(_, _, _, kStages > 1 ? smem_pipe_read : 0), tSsK,
                                  tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV,
                                  smem_thr_copy_QdO, smem_thr_copy_KV, cute::conditional_return<Load_dO_in_S>(load_dO_cur, nullptr));
@@ -1898,8 +1907,7 @@ struct CollectiveMainloopBwdSm80 {
             Tensor tdPrdO = mma_partition_fragment_AB</*A=*/!SdP_swapAB>(thr_mma_SdP, sdO(_, _, _0{}));
             Tensor tdPrV_cur = cute::conditional_return<V_in_regs || KV_in_regs>(tdPrV, mma_partition_fragment_AB</*A=*/SdP_swapAB>(thr_mma_SdP, sV));
 #ifdef USE_PPU
-            if constexpr (TrimPaddedHeadDim) {
-                static_assert(!V_in_regs && !KV_in_regs && !SdP_swapAB);
+            if constexpr (kTrimPadded) {
                 bwd_gemm_hd96_80(tdPrdP, tdPrdO, tdPrV_cur, tdPsdO(_, _, _, kStages_dO > 1 ? smem_pipe_read_do_cur : 0), tdPsV,
                                  tiled_mma_SdP, smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV, hook);
             } else
@@ -1993,7 +2001,7 @@ struct CollectiveMainloopBwdSm80 {
                 // if (cute::thread0()) { print_tensor(tdVrdV); }
             };
             /** dQ = dS*K */
-            auto do_mma_dQ = [&] (auto hook) {
+            auto do_mma_dQ = [&] (auto hook, auto trim_c) {
                 if constexpr (Deterministic && !TightDetLock && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
                     // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
                     // wait is then propagated inside that warp, so the per-warp lane index has
@@ -2006,12 +2014,24 @@ struct CollectiveMainloopBwdSm80 {
                 clear(tdQrdQ);
                 Tensor tdQrdS = mma_partition_fragment_AB</*A=*/!dQ_swapAB>(thr_mma_dQ, sdS);
                 Tensor tdQrK = mma_partition_fragment_AB</*A=*/dQ_swapAB>(thr_mma_dQ, sKt);
-                if constexpr (TrimPaddedHeadDim && !Is_local) {
-                    bool const first_warp_slice = (thread_idx / (32 * AtomLayoutMdQ)) == 0;
-                    bwd_head_dim_split(first_warp_slice, [&](auto n) {
-                        auto&& acc = bwd_take_first<decltype(n)::value, 2>(tdQrdQ);
-                        auto&& reg = bwd_take_first<decltype(n)::value, 1>(tdQrK);
-                        auto&& smem = bwd_take_first<decltype(n)::value, 1>(tdQsKt);
+                if constexpr (decltype(trim_c)::value && !Is_local) {
+                        bool const first_warp_slice = (thread_idx / (32 * AtomLayoutMdQ)) == 0;
+                        bwd_head_dim_split(first_warp_slice, [&](auto n) {
+                            auto&& acc = bwd_take_first<decltype(n)::value, 2>(tdQrdQ);
+                            auto&& reg = bwd_take_first<decltype(n)::value, 1>(tdQrK);
+                            auto&& smem = bwd_take_first<decltype(n)::value, 1>(tdQsKt);
+                            flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+                                , 1 /*PrefetchB*/
+#endif
+#ifdef USE_PPU
+                                , PrefetchSdQ
+#endif
+                            >(
+                                acc, tdQrdS, reg, tdQsdS, smem, tiled_mma_dQ,
+                                smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
+                        });
+                } else {
                         flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                             , 1 /*PrefetchB*/
@@ -2020,21 +2040,10 @@ struct CollectiveMainloopBwdSm80 {
                             , PrefetchSdQ
 #endif
                         >(
-                            acc, tdQrdS, reg, tdQsdS, smem, tiled_mma_dQ,
+                            tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
                             smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
-                    });
-                } else {
-                    flash::gemm_sm80<false /*A_in_regs*/, false /*B_in_regs*/, /*SwapAB=*/dQ_swapAB
-#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                        , 1 /*PrefetchB*/
-#endif
-#ifdef USE_PPU
-                        , PrefetchSdQ
-#endif
-                    >(
-                        tdQrdQ, tdQrdS, tdQrK, tdQsdS, tdQsKt, tiled_mma_dQ,
-                        smem_tiled_copy_dS, smem_tiled_copy_Kt, smem_thr_copy_dS, smem_thr_copy_Kt, hook);
                 }
+
                 // if (cute::thread0()) { print_tensor(tdQrdQ); }
                 // We can reuse r2s_thr_copy_dQaccum for this partitioning
                 Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
@@ -2085,9 +2094,10 @@ struct CollectiveMainloopBwdSm80 {
                                            m_block * dq_m_stride, n_block);
                     }
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
-                    if constexpr (TrimPaddedHeadDim && !Is_local) {
+                    if constexpr (decltype(trim_c)::value && !Is_local) {
                         constexpr int kFull = CUTE_STATIC_V(size(tdQrdQ_atomic));
-                        static_assert(kFull % 3 == 0);
+                        static_assert(kFull % 3 == 0 || !decltype(trim_c)::value,
+                                      "trimmed dQ atomics require a three-way head-dim split");
                         int const valid = (thread_idx / (32 * AtomLayoutMdQ)) == 0 ? kFull : kFull * 2 / 3;
                         #pragma unroll
                         for (int i = 0; i < kFull; ++i) {
@@ -2166,11 +2176,11 @@ struct CollectiveMainloopBwdSm80 {
                     }
                 }
                 if (thread_idx >= NumMmaThreads / 2) {
-                    do_mma_dQ(load_Q_next);
+                    do_mma_dQ(load_Q_next, trim_c);
                     do_mma_dV(nullptr);
                 } else {
                     do_mma_dV(load_Q_next);
-                    do_mma_dQ(nullptr);
+                    do_mma_dQ(nullptr, trim_c);
                 }
                 // Both halves are done reading sdO before the next iteration reuses the buffer. dO
                 // itself is loaded from the S-gemm hook (Load_dO_in_S), not prefetched here.
@@ -2224,7 +2234,7 @@ struct CollectiveMainloopBwdSm80 {
                 }
                 // If kStages == 1, we want to do Mma_dK first so we can start loading Q for the next iteration
                 if constexpr (InterleaveDQAtomics) {
-                    Tensor tdQrdQ = do_mma_dQ(load_dO_next);
+                    Tensor tdQrdQ = do_mma_dQ(load_dO_next, trim_c);
                     Tensor tdQrdQ_atomic = r2s_thr_copy_dQaccum.retile_S(tdQrdQ);
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
                     do_mma_dK([&] (int k, int num_k) {
@@ -2234,12 +2244,12 @@ struct CollectiveMainloopBwdSm80 {
                         }
                     });
                 } else {
-                    if constexpr (kStages > 1) { do_mma_dQ(load_dO_next); }
+                    if constexpr (kStages > 1) { do_mma_dQ(load_dO_next, trim_c); }
                     do_mma_dK(cute::conditional_return<(kStages > 1)>(nullptr, load_dO_next));
                 }
                 if constexpr (kStages == 1) {
                     __syncthreads();
-                    do_mma_dQ(load_Q_next);
+                    do_mma_dQ(load_Q_next, trim_c);
                 }
             }
             if constexpr (CombineQdOCopy) { cute::cp_async_fence(); }
@@ -2291,15 +2301,38 @@ struct CollectiveMainloopBwdSm80 {
             }
         };
 
-        // We have separate iterations with causal masking. Not necessary for hdim 128 but for hdim 64
-        // this helps quite a bit to not have to do causal masking for most of the iterations.
+        // For non-deterministic kernels, hoist the invariant padded-HD96 check outside
+        // each m_block loop so the branch runs once and each path stays contiguous.
+        // Deterministic kernels keep the branch inside the loop: splitting it out
+        // increases register pressure and causes spills in that path.
         if constexpr ((Is_causal || Is_local) && SeparateMaskingIterations) {
             auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
             int const m_block_masking_max = ((n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k - params.window_size_right) / kBlockM + 1;
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
-                bwd_step(m_block, mask_fn);
-                dq_deterministic_arrive(m_block);
+            if constexpr (kCanTrimPaddedHeadDim && !Deterministic) {
+                if (trim_padded) {
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
+                        bwd_step(m_block, mask_fn, cute::true_type{});
+                        dq_deterministic_arrive(m_block);
+                    }
+                } else {
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
+                        bwd_step(m_block, mask_fn, cute::false_type{});
+                        dq_deterministic_arrive(m_block);
+                    }
+                }
+            } else {
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
+                    if constexpr (kCanTrimPaddedHeadDim) {
+                        if (trim_padded) { bwd_step(m_block, mask_fn, cute::true_type{}); }
+                        else { bwd_step(m_block, mask_fn, cute::false_type{}); }
+                    } else {
+                        bwd_step(m_block, mask_fn, cute::false_type{});
+                    }
+                    dq_deterministic_arrive(m_block);
+                }
             }
         }
 
@@ -2338,18 +2371,60 @@ struct CollectiveMainloopBwdSm80 {
             mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations,
                                 Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block);
         };
-        CUTLASS_PRAGMA_NO_UNROLL
-        for (; m_block < m_block_max_before_local_mask; ++m_block) {
-            bwd_step(m_block, mask_fn);
-            dq_deterministic_arrive(m_block);
+        if constexpr (kCanTrimPaddedHeadDim && !Deterministic) {
+            if (trim_padded) {
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; m_block < m_block_max_before_local_mask; ++m_block) {
+                    bwd_step(m_block, mask_fn, cute::true_type{});
+                    dq_deterministic_arrive(m_block);
+                }
+            } else {
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; m_block < m_block_max_before_local_mask; ++m_block) {
+                    bwd_step(m_block, mask_fn, cute::false_type{});
+                    dq_deterministic_arrive(m_block);
+                }
+            }
+        } else {
+            CUTLASS_PRAGMA_NO_UNROLL
+            for (; m_block < m_block_max_before_local_mask; ++m_block) {
+                if constexpr (kCanTrimPaddedHeadDim) {
+                    if (trim_padded) { bwd_step(m_block, mask_fn, cute::true_type{}); }
+                    else { bwd_step(m_block, mask_fn, cute::false_type{}); }
+                } else {
+                    bwd_step(m_block, mask_fn, cute::false_type{});
+                }
+                dq_deterministic_arrive(m_block);
+            }
         }
 
         if constexpr (Is_local && SeparateMaskingIterations) {
             auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, false /*Causal_mask*/, Is_local>(tSrS, m_block, n_block); };
-            CUTLASS_PRAGMA_NO_UNROLL
-            for (; m_block < m_block_max; ++m_block) {
-                bwd_step(m_block, mask_fn);
-                dq_deterministic_arrive(m_block);
+            if constexpr (kCanTrimPaddedHeadDim && !Deterministic) {
+                if (trim_padded) {
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; m_block < m_block_max; ++m_block) {
+                        bwd_step(m_block, mask_fn, cute::true_type{});
+                        dq_deterministic_arrive(m_block);
+                    }
+                } else {
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; m_block < m_block_max; ++m_block) {
+                        bwd_step(m_block, mask_fn, cute::false_type{});
+                        dq_deterministic_arrive(m_block);
+                    }
+                }
+            } else {
+                CUTLASS_PRAGMA_NO_UNROLL
+                for (; m_block < m_block_max; ++m_block) {
+                    if constexpr (kCanTrimPaddedHeadDim) {
+                        if (trim_padded) { bwd_step(m_block, mask_fn, cute::true_type{}); }
+                        else { bwd_step(m_block, mask_fn, cute::false_type{}); }
+                    } else {
+                        bwd_step(m_block, mask_fn, cute::false_type{});
+                    }
+                    dq_deterministic_arrive(m_block);
+                }
             }
         }
 
