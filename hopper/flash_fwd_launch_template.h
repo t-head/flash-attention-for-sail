@@ -239,9 +239,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 
 #ifdef USE_PPU
 #if defined(FLASHATTENTION_DISABLE_SM90)
-    // Only instantiate the compensated launch for ordinary single-split tiles.
+    // Match the host dispatch below. Keep dense training and reads from a
+    // paged cache with sequence metadata, but leave in-kernel KV appends alone.
     static constexpr bool HasDeterministicKernel = cute::is_same_v<Element, cutlass::bfloat16_t>
         && !Split && !Is_QSA && !UseDecoupled && !PreparedDecode && !TeamPingPong && !DenseCausalM64
+        && !AppendKV && (!PagedKVNonTMA || Varlen)
         && !kBlockM128 && !kBlockM16 && kHeadDim == kHeadDimV
         && (kHeadDim == 128 || kHeadDim == 256);
     // Choose the policy before tiling so only compensated kernels change their Q storage.
@@ -684,11 +686,14 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static_assert(sizeof(T) == 2 || sizeof(T) == 1, "Only 16bit and 8bit are supported");
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
+    bool const has_varlen = params.cu_seqlens_q || params.cu_seqlens_k
+        || params.seqused_q || params.seqused_k || params.leftpad_k;
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
     // Use one tile per architecture and head dimension for every query length.
     // Keep the same KV reduction width across prefill and decode.
     bool const compensated = kHeadDim == kHeadDimV && (kHeadDim == 128 || kHeadDim == 256)
         && !Split && !Is_QSA && cute::is_same_v<T, cutlass::bfloat16_t>
+        && !params.knew_ptr && (!PagedKVNonTMA || has_varlen)
         && flash::use_compensated_pv(params);
 #else
     constexpr bool compensated = false;
@@ -783,7 +788,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
         VCOLMAJOR_SWITCH(params.v_dim_stride != 1, V_colmajor_, [&] {
             static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1;
-            VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k, Varlen, [&] {
+            VARLEN_SWITCH(has_varlen, Varlen, [&] {
                 // Only needed here to decide if we should use cluster
                 static constexpr int kBlockM = Arch >= 90 ? std::get<0>(tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(T) /*element_size*/, V_colmajor, PagedKVNonTMA, Has_softcap)) : 128;
 
