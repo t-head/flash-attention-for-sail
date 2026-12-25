@@ -122,11 +122,11 @@ hggcError_t cached_occupancy(int device, int* result, const void* function, int 
     return status;
 }
 
-template<class Config, bool Split, bool Causal=true, int Arch=89>
+template<class Config, bool Split, bool Causal, int Arch>
 void launch(Flash_fwd_params& p, hggcStream_t stream) {
     run_flash_fwd<Arch, 256, 256, 1, cutlass::bfloat16_t, cutlass::bfloat16_t,
         Causal, false, false, true, true, false, 16, false, false,
-        true, Split, false, false, false, false, true, Config>(p, stream);
+        true, Split, false, false, false, false, !Config::CompactPages, Config>(p, stream);
 }
 template<class Config>
 void launch(Flash_fwd_params& p, hggcStream_t stream) {

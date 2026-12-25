@@ -513,6 +513,7 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool PackGQA = PackGQA_;
     static constexpr bool Split = Split_;
     static constexpr bool Is_QSA = Is_QSA_;
+    static constexpr bool CompactPages = QsaConfig::CompactPages;
     static constexpr bool GroupPrefix = Is_QSA && QsaConfig::GroupPrefix;
 #ifdef FLASHATTENTION_QSA_FP8
     static constexpr bool Is_QSA_FP8 = Is_QSA && Is_FP8;
@@ -847,8 +848,8 @@ struct CollectiveMainloopFwdSm80 {
     using SmemCopyOpKVt = SmemCopyOpKVtDefault;
 #endif
     // TSM reads shared memory only; global QSA K/V loads remain cp.async.
-    static constexpr bool QsaTsmQ = QsaConfig::TsmQ && (Is_QSA || DenseM64Paired) && PackGQA;
-    static constexpr bool QsaTsmKV = QsaConfig::TsmKV && (Is_QSA || DenseM64Paired) && !PagedKVAiu;
+    static constexpr bool QsaTsmQ = QsaConfig::TsmQ && (Is_QSA || DenseM64Paired || CompactPages) && PackGQA;
+    static constexpr bool QsaTsmKV = QsaConfig::TsmKV && (Is_QSA || DenseM64Paired || CompactPages) && !PagedKVAiu;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     static constexpr bool QsaTsmK = QsaTsmKV || (QsaConfig::NativeK && Is_QSA && !PagedKVAiu);
     using SmemCopyAtomQ = std::conditional_t<!PackGQA || QsaTsmQ, Copy_Atom<SmemCopyOpQ, Element>, std::conditional_t<Is_QSA && kBlockM == 8, Copy_Atom<PPU_U32x2_LDSM_N, Element>, SmemCopyAtom>>;
@@ -1307,6 +1308,28 @@ struct CollectiveMainloopFwdSm80 {
     }
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+#if USE_AIU
+    template<class Tensor, class Mma>
+    CUTLASS_DEVICE static void mask_compact(int const* task, Tensor& acc, Mma mma, int tid, int block,
+                                         cutlass::FastDivmod const& group) {
+        auto c = mma.get_thread_slice(tid).partition_C(make_identity_tensor(Shape<Int<kBlockM>, Int<kBlockN>>{}));
+        auto coords = make_tensor(c.data(), flash::convert_layout_acc_rowcol(c.layout()));
+        auto scores = make_tensor(acc.data(), flash::convert_layout_acc_rowcol(acc.layout()));
+        auto entries = reinterpret_cast<int2 const*>(task + qsa::CompactHeader + block * kBlockN);
+        #pragma unroll
+        for (int m = 0; m < size<0>(scores); ++m) {
+            int const idx = get<0>(coords(m, _0{}));
+            int const row = group.divide(idx);
+            int bit = 1 << row;
+            #pragma unroll
+            for (int n = 0; n < size<1>(scores); n += 2) {
+                auto pair = __ldg(entries + get<1>(coords(_0{}, n)) / 2);
+                if (!(pair.x & bit)) scores(m, n) = -INFINITY;
+                if (!(pair.y & bit)) scores(m, n + 1) = -INFINITY;
+            }
+        }
+    }
+#endif
     template <bool ReuseTokens=false, typename SharedStorage, typename FrgTensorO, typename Softmax>
 #else
     template <typename SharedStorage, typename FrgTensorO, typename Softmax>
@@ -1347,6 +1370,11 @@ struct CollectiveMainloopFwdSm80 {
             params.qhead_per_khead_divmod, Is_QSA ? int(get<1>(params.shape_pagetable)) : 0);
         int n_block_min = get<0>(n_block_min_max);
         int n_block_max = get<1>(n_block_min_max);
+        int const* task = nullptr;
+        if constexpr (CompactPages) {
+            task = params.ptr_pagetable + bidb * get<1>(params.shape_pagetable);
+            n_block_max = *task;
+        }
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
         if constexpr (Is_causal || Is_local || Varlen || Split || Is_QSA) {
             if (n_block_max <= n_block_min) { return false; }
@@ -1877,6 +1905,11 @@ struct CollectiveMainloopFwdSm80 {
         );
 #endif
 
+        // V reuses K's page offsets and prefetches the next tile's page IDs.
+        int page_offsets[16], next_offsets[16];
+        if constexpr (CompactPages && PagedKV) {
+            paged_kv_manager.prefetch_compact(task, n_block_max - 1, next_offsets);
+        }
 #if defined(USE_PPU) && USE_AIU
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && FLASHATTENTION_ENABLE_DECOUPLED
         auto kv_aiu_descs = [&] {
@@ -1961,6 +1994,9 @@ struct CollectiveMainloopFwdSm80 {
                 flash::copy</*Is_even_MN=*/!Seqlenk_mask && EvenN, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/true>(
                     gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur, t0KcK, tKpK, seqlenk_row_limit);
 #endif
+            } else if constexpr (CompactPages) {
+                paged_kv_manager.template load_compact<true>(
+                    task, params.ptr_K, bidh_kv, n_block, page_offsets, next_offsets, sK(_, _, smem_pipe_write));
             } else {
                 paged_kv_manager.template load_page_table<Seqlenk_mask>(n_block);
                 paged_kv_manager.template load_K<Seqlenk_mask>(n_block, sK(_, _, smem_pipe_write));
@@ -2025,6 +2061,9 @@ struct CollectiveMainloopFwdSm80 {
                     }
                 }
 #endif
+            } else if constexpr (CompactPages) {
+                paged_kv_manager.template load_compact<false>(
+                    task, params.ptr_V, bidh_kv, n_block, page_offsets, next_offsets, sV(_, _, smem_pipe_write));
             } else {
                 paged_kv_manager.template load_V<Seqlenk_mask, Seqlenk_mask && UseDecoupled && PagedKVAiu>(
                     n_block, sV(_, _, smem_pipe_write));
@@ -2322,9 +2361,9 @@ struct CollectiveMainloopFwdSm80 {
 #endif
             static constexpr bool TrimHighRows = Is_QSA_FP8 && QsaConfig::FixedGroup && QsaConfig::Group == 6;
 #ifdef FLASHATTENTION_QSA_GROUP4_FAST
-            static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows || (QsaConfig::Bitmask && !DenseM64Paired);
+            static constexpr bool Check_inf = CompactPages || decltype(check_inf_type)::value || TrimHighRows || (QsaConfig::Bitmask && !DenseM64Paired);
 #else
-            static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows || GroupPrefix || (QsaConfig::Bitmask && !DenseM64Paired);
+            static constexpr bool Check_inf = CompactPages || decltype(check_inf_type)::value || TrimHighRows || GroupPrefix || (QsaConfig::Bitmask && !DenseM64Paired);
 #endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             // The first iteration waits for Q before filling cached_q. Later iterations
@@ -2456,9 +2495,9 @@ struct CollectiveMainloopFwdSm80 {
                 }
 #endif
             };
-            if constexpr (Is_QSA_FP8 && !Share_KV_Smem) { load_V_next(); }
+            if constexpr ((Is_QSA_FP8 && !Share_KV_Smem) || CompactPages) { load_V_next(); }
             auto qk_prefetch = [&] {
-                if constexpr (!Is_QSA_FP8) { load_V_next(); }
+                if constexpr (!Is_QSA_FP8 && !CompactPages) { load_V_next(); }
             };
             if constexpr (QsaConfig::Bitmask) {
                 auto const* masks = reinterpret_cast<uint16_t const*>(params.ptr_k_descale);
@@ -2601,6 +2640,9 @@ struct CollectiveMainloopFwdSm80 {
 #endif
             smem_pipe_write = smem_pipe_write < kStages - 1 ? smem_pipe_write + 1 : 0;
             scoremod_premask_fn(tSrS);
+            if constexpr (CompactPages) {
+                mask_compact(task, tSrS, TiledMmaQK{}, qk_thread_idx, n_block, params.qhead_per_khead_divmod);
+            }
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
             // Before the mask, each finite score bounds its masked value.
             // A warp may skip the exact reduction if every lane proves that both
@@ -2689,7 +2731,7 @@ struct CollectiveMainloopFwdSm80 {
 #else
                 if constexpr (kStages == 1) { sync(); load_K_next(); }
 #endif
-                if constexpr (!LateBitmask) { mask_fn(tSrS, n_block); }
+                if constexpr (!LateBitmask && !CompactPages) { mask_fn(tSrS, n_block); }
                 if constexpr (GroupPrefix && !Is_FP8) {
                     if constexpr (ApplyUnionMask) {
                         if constexpr (std::is_same_v<std::decay_t<decltype(gp_st)>, QuadMask>) {

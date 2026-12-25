@@ -2153,7 +2153,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                 : (params.seqlen_q == 1 ? 1 : params.b);
             int32_t const* loc = qsa_query_loc_ ? qsa_query_loc_->data_ptr<int32_t>()
                 : (params.seqlen_q == 1 ? nullptr : params.cu_seqlens_q);
-            flash::QsaUnionWorkspaceLayout layout(params, requests);
+            flash::QsaUnionWorkspaceLayout layout(params, requests, num_splits <= 0 ? qsa_compact_rows(params) : 0);
             auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
             run_qsa_union_pipeline(params, loc, requests, workspace.data_ptr(), layout, stream);
             launched = true;

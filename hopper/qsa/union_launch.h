@@ -14,6 +14,15 @@ struct QsaUnionWorkspaceLayout {
     static constexpr int mask_stride(int gqa) {
         return (gqa >= 12 ? 6400 : gqa == 8 ? 7168 : 8192) / 64;
     }
+    // Reserve the extra flag only for Compact. Leave the native small
+    // hash kernel and its workspace offsets independent of Compact.
+    static constexpr int native_flags = 80, flag_words = native_flags + 4;
+    static constexpr int compact_hash = 16384, compact_alignment = 64;
+    static int compact_pitch(int rows, int width) {
+        // Four header words and one padded N32 tile, even without any overlap.
+        return ((rows * width + compact_alignment - 1) / compact_alignment + 1) * compact_alignment;
+    }
+    int compact_rows = 0;
     int kv_width, hash_size, num_chunks, max_set_chunks, max_kv_slots, max_priv_rows, private_width;
     int64_t valid_offset, fallback_offset, routes_offset, token_offsets_offset, chunks_offset;
     int64_t cu_q_offset, cu_k_offset, used_q_offset, used_k_offset, sources_offset, tiles_offset;
@@ -22,9 +31,10 @@ struct QsaUnionWorkspaceLayout {
     int64_t row_cu_offset, fallback_q_offset, selected_offset, shared_offset, set_bits_offset, chunk_keys_offset, chunk_indices_offset, private_table_offset;
     int64_t kv_offset, kv_bytes, private_offset, private_bytes, private_lse_offset, bytes;
 
-    QsaUnionWorkspaceLayout(Flash_fwd_params const& p, int requests)
-        : kv_width((p.seqlen_k + 63) / 64 * 64)
-        , hash_size(p.seqlen_k <= 2051 ? 4096 : 16384)
+    QsaUnionWorkspaceLayout(Flash_fwd_params const& p, int requests, int rows = 0)
+        : compact_rows(rows)
+        , kv_width((p.seqlen_k + 63) / 64 * 64)
+        , hash_size(!rows && p.seqlen_k <= 2051 ? 4096 : compact_hash)
         , num_chunks((p.total_q + chunk_queries - 1) / chunk_queries + (requests == 1 ? 0 : requests))
         , max_set_chunks(std::min(num_chunks, int((32LL << 20) / ((kv_width + set_splits * (kv_width / 32 + 2) + 2 * hash_size) * 4LL))))
         , max_kv_slots(std::max(1, std::min({num_chunks, 256,
@@ -33,7 +43,7 @@ struct QsaUnionWorkspaceLayout {
               && int64_t(p.total_q) * (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) * 4 <= (64LL << 20) ? p.total_q : 0)
         , private_width(max_priv_rows > 0 ? (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) : 0)
         , valid_offset(0)
-        , fallback_offset(80)
+        , fallback_offset(compact_rows ? flag_words : native_flags)
         , routes_offset(fallback_offset + p.total_q)
         , token_offsets_offset(routes_offset + p.total_q)
         , chunks_offset(token_offsets_offset + p.total_q)
