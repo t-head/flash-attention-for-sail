@@ -439,6 +439,7 @@ template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
 #endif
 #ifdef USE_PPU
          bool PrefetchSerpentine=false,
+         int kNumKAtoms = 0,
 #endif
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
@@ -451,6 +452,10 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     static_assert(PrefetchB == 1 || PrefetchB == 2);
     static_assert(PrefetchB == 1 || (!B_in_regs && !SwapAB));
+#endif
+#ifdef USE_PPU
+    static_assert(kNumKAtoms == 0 || (!PrefetchSerpentine && !SwapAB && kNumKAtoms <= CUTE_STATIC_V(size<2>(tCrA))),
+                  "kNumKAtoms requires the default PPU QK pipeline");
 #endif
     if constexpr (SwapAB) {
         gemm_sm80<B_in_regs, A_in_regs>(acc, tCrB, tCrA, tCsB, tCsA, tiled_mma, smem_tiled_copy_B, smem_tiled_copy_A, smem_thr_copy_B, smem_thr_copy_A, fn);
@@ -475,8 +480,9 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
             cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
         }
+        constexpr int kNumKIters_ = kNumKAtoms > 0 ? kNumKAtoms : CUTE_STATIC_V(size<2>(tCrA));
         #pragma unroll
-        for (int i = 0; i < size<2>(tCrA); ++i) {
+        for (int i = 0; i < kNumKIters_; ++i) {
             if constexpr (PrefetchSerpentine) {
                 if (i + 1 < size<2>(tCrA)) {
                     cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1));
@@ -498,7 +504,7 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
                 }
             }
             if constexpr (!std::is_same_v<Hook, std::nullptr_t>) {
-                if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, int(size<2>(tCrA))); }
+                if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, kNumKIters_); }
                 else if (i == 0) { fn(); }
             }
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
@@ -596,7 +602,11 @@ CUTLASS_DEVICE void gemm_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tensor2 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+template<
+#ifdef USE_PPU
+         int kNAtoms = 0,
+#endif
+         typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
          typename TiledMma, typename TiledCopy, typename ThrCopy>
 CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsB,
                                  TiledMma tiled_mma, TiledCopy smem_tiled_copy_B,
@@ -612,7 +622,16 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
     #pragma unroll
     for (int i = 0; i < size<2>(tCrA); ++i) {
         cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
-        cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        if constexpr (kNAtoms > 0) {
+            static_assert(kNAtoms <= CUTE_STATIC_V(size<2>(acc)), "kNAtoms exceeds the accumulator");
+            for_each(make_int_sequence<kNAtoms>{}, [&](auto n) {
+                for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
+                    cute::gemm(tiled_mma, tCrA(_, m, i), tCrB(_, n, i), acc(_, m, n));
+                });
+            });
+        } else {
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
     }
     }
 #else

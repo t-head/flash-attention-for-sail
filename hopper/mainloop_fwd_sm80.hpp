@@ -558,6 +558,23 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+#ifdef FLASHATTENTION_ENABLE_HD96_PADDED_TRIM
+#ifdef USE_PPU
+    // Padded-head-dim trim inside the existing HD96 kernel instantiation: the SM89 BF16
+    // HD96 forward templates that upstream already builds issue 5 of the 6 QK/PV atoms.
+    // The host dispatch only routes d <= 80 here (larger head dims use the existing HD128
+    // kernel), so no new kernel instantiation is added.
+    static constexpr bool kTrimPaddedHeadDim =
+        ArchTag::kMinComputeCapability == 89 && kHeadDim == 96 && kHeadDimV == 96
+        && !Has_softcap && !Is_QSA && !Is_FP8 && !PagedKV && !PagedKVAiu && !AppendKV
+        && !Is_local && !Varlen && !Split && kBlockM > 16
+        && cute::is_same_v<Element, cutlass::bfloat16_t>;
+#else
+    static constexpr bool kTrimPaddedHeadDim = false;
+#endif
+#else
+    static constexpr bool kTrimPaddedHeadDim = false;
+#endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
     static constexpr bool DecoupledAiu16 = UseDecoupled && PagedKVAiu && kBlockNPagedPerAiuLoad == 16;
     static constexpr bool DecoupledD256Tuning = UseDecoupled && !Is_FP8
@@ -2572,6 +2589,11 @@ struct CollectiveMainloopFwdSm80 {
                         tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
                         tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
                     );
+                } else if constexpr (kTrimPaddedHeadDim) {
+                    flash::gemm_sm80<Q_in_regs, false, false, 1, false, 5>(
+                        tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                    );
                 } else {
                     flash::gemm_sm80<Q_in_regs, false, false,
                         Is_QSA && !QsaReplicateQK ? QsaConfig::PrefetchB : 1>(
@@ -2580,10 +2602,17 @@ struct CollectiveMainloopFwdSm80 {
                     );
                 }
 #else
-                flash::gemm_sm80<Q_in_regs>(
-                    tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
-                    tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
-                );
+                if constexpr (kTrimPaddedHeadDim) {
+                    flash::gemm_sm80<Q_in_regs, false, false, false, 5>(
+                        tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                    );
+                } else {
+                    flash::gemm_sm80<Q_in_regs>(
+                        tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                    );
+                }
 #endif
             }
 #else
@@ -3134,7 +3163,11 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 {
-                    flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                    if constexpr (kTrimPaddedHeadDim) {
+                        flash::gemm_rs_sm80<5>(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                    } else {
+                        flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
+                    }
                 }
             }
 #else
