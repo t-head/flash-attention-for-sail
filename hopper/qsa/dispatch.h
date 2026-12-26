@@ -25,6 +25,8 @@ struct QsaConfig {
 namespace qsa {
 hggcError_t cached_occupancy(int device, int* result, const void* function,
                            int block, size_t smem, unsigned flags);
+void expand_causal_prefixes(Flash_bwd_params&, int* storage, int* invalid, hggcStream_t);
+void validate_grouped_sequence(Flash_bwd_params const&, int* invalid, int* bounds, hggcStream_t);
 }
 
 // Shape shared by the tuned split count, forward tile, and decode merge.
@@ -233,6 +235,32 @@ struct QsaBackwardTileBatch {
 void compute_qsa_bwd_tiles(Flash_bwd_params&, QsaBackwardTileBatch, hggcStream_t);
 void reduce_qsa_bwd_tiles(Flash_bwd_params const&, QsaBackwardTileBatch,
                           int64_t const* keys, int64_t const* order, hggcStream_t);
-int qsa_deterministic_kv_planes(Flash_bwd_params const&);
-void run_qsa_bwd_planes(Flash_bwd_params const&, int planes, float* dk, float* dv, hggcStream_t);
+// A disjoint interval in the physical KV pool, measured in rows (not pages).
+struct QsaKVWindow {
+    static constexpr int kRowBits = 13;
+    static constexpr int kRows = 1 << kRowBits;
+    int first, rows;
+    int const* bounds;  // Inclusive min/max KV ids per query, only for multiple windows.
+
+    // Multiple query rows per segment. Gathered KV may cover more than the
+    // local queries, including history from earlier context-parallel ranks.
+    static bool packed(Flash_bwd_params const& p) {
+        int64_t const pool = int64_t(p.num_pages) * p.page_size;
+        return p.is_causal && p.seqused_k && p.seqlen_q > 1 && p.b > 0 && p.b < p.total_q &&
+               pool > kRows && pool >= p.total_q && (p.b > 1 || pool != p.total_q);
+    }
+
+    static bool supports(Flash_bwd_params const& p) {
+        // Per-query prefixes address physical rows, including history and
+        // page padding. Packed requests are normalized before validation.
+        int64_t const pool = int64_t(p.num_pages) * p.page_size;
+        bool const paged = p.deterministic && pool > kRows && p.seqlen_q == 1 && p.b == p.total_q;
+        return p.is_causal && p.seqused_k && (pool == p.total_q || paged || packed(p));
+    }
+};
+
+bool qsa_atomic_sequence_candidate(Flash_bwd_params const&);
+void run_qsa_atomic_sequence(Flash_bwd_params const&, QsaKVWindow, hggcStream_t);
+int qsa_deterministic_kv_planes(Flash_bwd_params const&, int& rows);
+void run_qsa_bwd_planes(Flash_bwd_params const&, QsaKVWindow, int planes, float* dk, float* dv, bool last, hggcStream_t);
 void convert_qsa_bwd(Flash_bwd_params const&, hggcStream_t);

@@ -23,6 +23,7 @@
 #include "qsa/union_launch.h"
 #include "flash_fwd_dispatch.h"
 #include "decode_scratch.h"
+#include "qsa/grouped_backward.h"
 #endif
 #include "static_switch.h"
 #include "tile_size.h"
@@ -2788,9 +2789,6 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     auto dq = at::empty(q.sizes(), q.options());
     auto dk = at::empty(k.sizes(), k.options());
     auto dv = at::empty(v.sizes(), v.options());
-    auto dq_accum = at::zeros(q.sizes(), q.options().dtype(at::kFloat));
-    auto dk_accum = at::zeros(k.sizes(), k.options().dtype(at::kFloat));
-    auto dv_accum = at::zeros(v.sizes(), v.options().dtype(at::kFloat));
     auto lse = softmax_lse.contiguous();
     Flash_bwd_params params{};
     params.q_ptr = q.data_ptr();
@@ -2814,9 +2812,6 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     params.dq_ptr = dq.data_ptr();
     params.dk_ptr = dk.data_ptr();
     params.dv_ptr = dv.data_ptr();
-    params.dq_accum_ptr = dq_accum.data_ptr();
-    params.dk_accum_ptr = dk_accum.data_ptr();
-    params.dv_accum_ptr = dv_accum.data_ptr();
     params.softmax_lse_ptr = lse.data_ptr();
     params.cu_seqlens_q = cu_seqlens_q.data_ptr<int>();
     params.page_table = indices.data_ptr<int>();
@@ -2839,14 +2834,17 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     params.arch = arch;
     params.num_sm = dprops->multiProcessorCount;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    // The caller supplies valid sparse indices and sequence metadata.
-    // Grouped MMA assumes finite operands, and deterministic 10Q requires sorted unique prefixes.
-    int const planes = params.deterministic ? qsa_deterministic_kv_planes(params) : 0;
-    if (planes > 0) {
-        auto dk_planes = at::zeros({planes, k.numel()}, q.options().dtype(at::kFloat));
-        auto dv_planes = at::zeros_like(dk_planes);
-        run_qsa_bwd_planes(params, planes, dk_planes.data_ptr<float>(), dv_planes.data_ptr<float>(), stream);
-    } else if (params.deterministic) {
+    if (qsa::try_grouped_backward(params, q, k, out, dout, dq, stream)) {
+        return {dq, dk, dv};
+    }
+
+    auto dq_accum = at::zeros(q.sizes(), q.options().dtype(at::kFloat));
+    auto dk_accum = at::zeros(k.sizes(), k.options().dtype(at::kFloat));
+    auto dv_accum = at::zeros(v.sizes(), v.options().dtype(at::kFloat));
+    params.dq_accum_ptr = dq_accum.data_ptr();
+    params.dk_accum_ptr = dk_accum.data_ptr();
+    params.dv_accum_ptr = dv_accum.data_ptr();
+    if (params.deterministic) {
         // Bound temporary FP32 gradients independently of sequence length and KV pool size.
         constexpr int cols = QsaBackwardTileBatch::kCols;
         constexpr int max_tiles = 512;
