@@ -1725,6 +1725,146 @@ def test_d256_training_fwd_grid_z_limit(batch):
     torch.testing.assert_close(lse[[0, -1]], expected_lse, rtol=0, atol=1e-5)
 
 
+@pytest.mark.skipif(
+    cuda_cap != 89 or DISABLE_HDIM96, reason="requires SM89 HD96 forward"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize(
+    "d,dv,causal,varlen,kv_heads,window,softcap,num_splits",
+    [
+        (72, 72, False, False, 4, (-1, -1), 0.0, 1),
+        (80, 80, False, False, 1, (-1, -1), 0.0, 1),
+        (72, 72, False, True, 1, (31, 7), 0.0, 1),
+        (80, 80, True, False, 1, (-1, -1), 0.0, 1),
+        (80, 80, True, True, 2, (-1, -1), 0.0, 1),
+        (80, 80, False, False, 4, (31, 7), 0.0, 1),
+        (80, 80, False, True, 1, (-1, -1), 0.0, 2),
+        (64, 96, False, False, 4, (-1, -1), 0.0, 1),
+        (80, 80, False, False, 4, (-1, -1), 2.0, 1),
+        (96, 96, False, False, 4, (-1, -1), 0.0, 1),
+    ],
+)
+def test_flash_attn_hd96_forward_padded_head_dim(
+    d, dv, causal, varlen, kv_heads, window, softcap, num_splits, dtype
+):
+    if varlen and os.getenv(
+        "FLASH_ATTENTION_DISABLE_VARLEN", "FALSE"
+    ) == "TRUE":
+        pytest.skip("variable-length attention is disabled")
+    if d != dv and DISABLE_HDIMV:
+        pytest.skip("asymmetric head dimensions are disabled")
+    if window != (-1, -1) and DISABLE_LOCAL:
+        pytest.skip("local attention is disabled")
+    if softcap and DISABLE_SOFTCAP:
+        pytest.skip("softcap is disabled")
+    if num_splits > 1 and DISABLE_SPLIT:
+        pytest.skip("split-KV attention is disabled")
+    torch.manual_seed(42)
+    qlens = [129, 63] if varlen else [129]
+    klens = [151, 95] if varlen else [151]
+
+    def make_input(shape):
+        if shape[-1] not in (72, 80):
+            return torch.randn(shape, device="cuda", dtype=dtype)
+        # Poison extra stride so reads past the logical head dim show up.
+        storage = torch.full(
+            (*shape[:-1], shape[-1] + 16), float("nan"),
+            device="cuda", dtype=dtype,
+        )
+        value = storage[..., :shape[-1]]
+        value.copy_(torch.randn_like(value))
+        return value
+
+    q = make_input((sum(qlens), 4, d))
+    k = make_input((sum(klens), kv_heads, d))
+    v = make_input((sum(klens), kv_heads, dv))
+    cu_q = torch.tensor([0, *itertools.accumulate(qlens)],
+                        device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, *itertools.accumulate(klens)],
+                        device="cuda", dtype=torch.int32)
+
+    def run():
+        kw = dict(causal=causal, window_size=window, softcap=softcap,
+                  num_splits=num_splits)
+        if varlen:
+            return flash_attn_varlen_func(q, k, v, cu_q, cu_k,
+                                          max(qlens), max(klens), **kw)
+        return flash_attn_func(q[None], k[None], v[None], **kw)[0]
+
+    out = run()
+    prev = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        out_det, out_det2 = run(), run()
+    finally:
+        torch.use_deterministic_algorithms(prev)
+    assert torch.equal(out_det, out_det2)
+    qr, kr, vr = (x.detach().float() for x in (q, k, v))
+    refs, qstart, kstart = [], 0, 0
+    for nq, nk in zip(qlens, klens):
+        ref, _ = attention_ref(
+            qr[None, qstart:qstart + nq], kr[None, kstart:kstart + nk],
+            vr[None, kstart:kstart + nk], causal=causal,
+            window_size=window, softcap=softcap,
+        )
+        refs.append(ref[0])
+        qstart += nq
+        kstart += nk
+    ref = torch.cat(refs)
+    assert torch.isfinite(out).all()
+    tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
+    rel = (out.float() - ref).norm() / ref.norm().clamp_min(1e-30)
+    assert rel.item() < tol
+    rtol = 0.04 if dtype == torch.bfloat16 else 0.006
+    atol = 0.012 if dtype == torch.bfloat16 else 0.002
+    torch.testing.assert_close(out.float(), ref, rtol=rtol, atol=atol)
+    torch.testing.assert_close(out_det.float(), out.float(),
+                               rtol=rtol, atol=atol)
+
+@pytest.mark.skipif(
+    cuda_cap != 89 or DISABLE_HDIM96, reason="requires SM89 HD96 forward"
+)
+@pytest.mark.parametrize(
+    "seqlen,spike,pack_gqa",
+    [(1024, False, False), (1024, False, True), (1024, True, False),
+     (10240, False, False)],
+)
+def test_flash_attn_hd96_forward_padded_gqa(seqlen, spike, pack_gqa):
+    # Padded head dim (d=72 -> 96) GQA forward: exercises the trimmed QK/PV GEMMs
+    # on long KV spans, a logit spike that forces an O rescale, FP32 LSE agreement
+    # and deterministic replay on the exact kernel.
+    if pack_gqa and DISABLE_PACKGQA:
+        pytest.skip("pack_gqa is disabled")
+    torch.manual_seed(0)
+    B, H, HK, D = (10 if seqlen == 1024 else 1), 4, 1, 72
+    q = (torch.randn(B, seqlen, H, D, device="cuda") * 0.1).bfloat16()
+    k = (torch.randn(B, seqlen, HK, D, device="cuda") * 0.1).bfloat16()
+    v = (torch.randn(B, seqlen, HK, D, device="cuda") * 0.1).bfloat16()
+    if spike:
+        q[:, 0] = 4.0
+        k[: B // 2, 0] = 4.0
+        k[B // 2 :, 10] = 4.0
+    kw = dict(causal=False, pack_gqa=pack_gqa, return_attn_probs=True)
+    out, lse, *_ = flash_attn_func(q, k, v, **kw)
+    ref, _ = attention_ref(q.float(), k.float(), v.float(), causal=False)
+    kf = k.float().repeat_interleave(H // HK, dim=2)
+    scores = torch.einsum("bthd,bshd->bhts", q.float() / math.sqrt(D), kf)
+    ref_lse = torch.logsumexp(scores, dim=-1)
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    torch.testing.assert_close(out.float(), ref, rtol=0.04, atol=0.012)
+    torch.testing.assert_close(lse.float(), ref_lse, rtol=1e-2, atol=1e-2)
+    prev = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        d1, dl1, *_ = flash_attn_func(q, k, v, **kw)
+        d2, dl2, *_ = flash_attn_func(q, k, v, **kw)
+    finally:
+        torch.use_deterministic_algorithms(prev)
+    assert torch.equal(d1, d2) and torch.equal(dl1, dl2)
+    torch.testing.assert_close(d1.float(), out.float(), rtol=0.04, atol=0.012)
+
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
     # for downstream libaries, users, and exported models.

@@ -380,6 +380,21 @@ void run_mha_fwd_constexpr(Flash_fwd_params &params, hggcStream_t stream) {
             }
             #endif
             #ifndef FLASHATTENTION_DISABLE_HDIM96
+#ifdef FLASHATTENTION_ENABLE_HD96_PADDED_TRIM
+            if constexpr (Arch == 89 && !Split && !PagedKVNonTMA && !Has_softcap) {
+                // The SM89 BF16 HD96 kernel trims its padded GEMM atoms, so it only
+                // covers d <= 80. Larger head dims keep using the existing HD128 kernel.
+                bool const trim_scope =
+                    !params.is_local && !params.is_qsa && !params.use_kblockm_16
+                    && params.knew_ptr == nullptr
+                    && params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr
+                    && params.seqused_q == nullptr && params.seqused_k == nullptr
+                    && params.leftpad_k == nullptr;
+                if (params.d <= 80 || !trim_scope) {
+                    return run_mha_fwd_<Arch, cutlass::bfloat16_t, 96, 96, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream);
+                }
+            } else
+#endif
             if (params.d <= 96) { return run_mha_fwd_<Arch, cutlass::bfloat16_t, 96, 96, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream); }
             #endif
             #ifndef FLASHATTENTION_DISABLE_HDIM128
