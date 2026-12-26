@@ -197,7 +197,7 @@ __forceinline__ __device__ void scale_apply_ex2_emulation_2(Tensor<Engine0, Layo
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template <int kNRows, int Max_offset=0>
+template <int kNRows, int Max_offset=0, bool SkipRescale=false>
 struct Softmax {
 
     using TensorT = decltype(make_tensor<float>(Shape<Int<kNRows>>{}));
@@ -270,7 +270,9 @@ struct Softmax {
                     scores_scale(mi) = scores_max_prev(mi) == scores_max_cur ? 1.f : exp2f((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
                 } else
 #endif
-                {
+                if constexpr (Max_offset != 0 && SkipRescale) {
+                    scores_scale(mi) = scores_max_prev(mi) == scores_max_cur ? 1.f : exp2f((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
+                } else {
                     scores_scale(mi) = exp2f((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
                 }
                 row_sum(mi) *= scores_scale(mi);
@@ -406,6 +408,9 @@ struct Softmax {
         static_assert(CUTE_STATIC_V(size<0>(acc_o_rowcol)) == kNRows);
         #pragma unroll
         for (int mi = 0; mi < size<0>(acc_o_rowcol); ++mi) {
+            if constexpr (Max_offset != 0 && SkipRescale) {
+                if (scores_scale(mi) == 1.f) { continue; }
+            }
             #pragma unroll
             for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) {
 #ifdef FLASHATTENTION_QSA_FP8
