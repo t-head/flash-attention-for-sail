@@ -438,7 +438,7 @@ template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
          int PrefetchB=1,
 #endif
 #ifdef USE_PPU
-         bool PrefetchSerpentine=false,
+         bool PrefetchSerpentine=false, bool Serpentine=PrefetchSerpentine,
 #endif
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
@@ -504,8 +504,8 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             if constexpr (PrefetchB == 2) { __ppu_sched_bound(); }
 #endif
-            if constexpr (PrefetchSerpentine) {
-                __ppu_sched_bound();
+            if constexpr (Serpentine) {
+                if constexpr (PrefetchSerpentine) { __ppu_sched_bound(); }
                 for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
                     for_each(make_int_sequence<decltype(size<2>(acc))::value>{}, [&](auto n) {
                         // Alternate direction across rows to reuse the last B fragment.

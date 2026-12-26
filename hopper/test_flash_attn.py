@@ -1764,3 +1764,101 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or DISABLE_HDIM128 or DISABLE_BACKWARD,
+    reason="requires backward with head dimension 128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]),
+)
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("sq,sk,kv_heads,packed", [
+    (8231, 385, 4, False),
+    (8327, 8241, 4, False),
+    pytest.param(16413, 513, 2, True, marks=pytest.mark.skipif(
+        os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
+        reason="varlen disabled",
+    )),
+    (32775, 641, 2, False),
+])
+def test_flash_attn_hd128_backward_groups(
+    dtype, causal, sq, sk, kv_heads, packed,
+):
+    # Span groups of 2, 4 and 8 query tiles, including a partial last group.
+    # At (8327, 8241), causal KV blocks enter the middle of a group.
+    torch.manual_seed(312)
+    opts = dict(deterministic=True, causal=causal, pack_gqa=False)
+    lens = [(129, 257), (sq, sk)] if packed else [(sq, sk)]
+
+    def make(n, heads):
+        return torch.randn(
+            n, heads, 128, device="cuda", dtype=dtype, requires_grad=True,
+        )
+
+    def cu(lengths):
+        return torch.tensor(
+            [0, *itertools.accumulate(lengths)], device="cuda",
+            dtype=torch.int32,
+        )
+
+    ql, kl = zip(*lens)
+    q = make(sum(ql), 4)
+    k, v = make(sum(kl), kv_heads), make(sum(kl), kv_heads)
+    if packed:
+        out = flash_attn_varlen_func(
+            q, k, v, cu(ql), cu(kl), sq, sk, **opts,
+        )
+    else:
+        out = flash_attn_func(q[None], k[None], v[None], **opts)[0]
+    dout = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), dout, retain_graph=True)
+    repeat = torch.autograd.grad(out, (q, k, v), dout)
+    for got, again in zip(grads, repeat):
+        assert torch.equal(got.view(torch.int16), again.view(torch.int16))
+
+    qo = ko = 0
+    for nq, nk in lens:
+        qr, kr = slice(qo, qo + nq), slice(ko, ko + nk)
+        ins = [x.detach().float().requires_grad_()
+               for x in (q[qr], k[kr], v[kr])]
+        ref, _ = attention_ref(*(x[None] for x in ins), causal=causal)
+        expected = torch.autograd.grad(ref[0], ins, dout[qr].float())
+        tol = 0.015 if dtype == torch.bfloat16 else 0.003
+        for grad, idx, want in zip(grads, (qr, kr, kr), expected):
+            assert (grad[idx].float() - want).norm() < tol * want.norm()
+        qo, ko = qo + nq, ko + nk
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or DISABLE_HDIM128 or DISABLE_BACKWARD,
+    reason="requires backward with head dimension 128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]),
+)
+@pytest.mark.parametrize("causal", [False, True])
+def test_flash_attn_hd128_gqa_accumulator_layout(dtype, causal):
+    # A single key tile and only one active head per group remove any
+    # ambiguity in the addition order. Both paths must return the same
+    # FP32 dK/dV buffers, including the position of each accumulator.
+    torch.manual_seed(184)
+
+    def make(heads):
+        return torch.randn(1, 128, heads, 128, device="cuda", dtype=dtype)
+
+    q, k, v, dout = make(4), make(2), make(2), make(4)
+    dout[:, :, 1::2].zero_()
+    out, lse, *_ = flash_attn_func(
+        q, k, v, causal=causal, pack_gqa=False, return_attn_probs=True,
+    )
+
+    def buffers(ordered):
+        return torch.ops.flash_attn_3.bwd(
+            dout, q, k, v, out, lse, is_causal=causal, deterministic=ordered,
+        )[6:8]
+
+    for a, b in zip(buffers(False), buffers(True)):
+        assert a.dtype == b.dtype == torch.float32
+        assert torch.equal(a.view(torch.int32), b.view(torch.int32))

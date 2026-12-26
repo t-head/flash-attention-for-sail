@@ -114,9 +114,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
     >;
 #ifdef USE_PPU
-    // Schedule independent heads on the inner grid axis for SM80 HD128 non-softcap tiles
-    // outside fixed dense deterministic GQA so heads advance the same key tile concurrently.
-    constexpr bool HeadInner = Arch == 80 && kHeadDim == 128 && !Has_softcap && (!Deterministic || (Is_causal && !Is_local));
+    // Fixed dense SM80 HD128 tiles advance consecutive key blocks
+    // for each query head to reuse the same query rows.
+    constexpr bool HeadInner = Arch == 80 && kHeadDim == 128 && !Has_softcap
+        && ((Is_causal && !Is_local) || (!Deterministic && (Varlen || Is_local)));
     constexpr bool UseLPTScheduler = Is_causal && !Varlen && !(Arch == 80 && kHeadDim == 128 && Deterministic && !Has_softcap);
 #else
     constexpr bool HeadInner = false;
