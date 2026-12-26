@@ -45,6 +45,10 @@ struct BwdSmemBudget<89> {
     static constexpr int kBudgetBytes = 128 * 1024;
 };
 
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+
+#endif
 template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
 class FlashAttnBwdSm80 {
 
@@ -108,6 +112,13 @@ public:
         SmemBudget::kPadToBudget && int(sizeof(SharedStorage)) < SmemBudget::kBudgetBytes
             ? SmemBudget::kBudgetBytes
             : int(sizeof(SharedStorage));
+#ifdef FLASHATTENTION_D256_BWD
+
+    // The GQA epilogue barrier must cover the CTA before the next K tile reuses shared Q/K.
+    static_assert(!CollectiveMainloop::OwnsDqPartition || CollectiveEpilogue::NumEpilogueThreads == NumThreads);
+    static_assert(!CollectiveMainloop::ScheduledD256 || SharedStorageSize <= 256 * 1024,
+                  "The selected HD256 schedule must fit in one PPU shared-memory allocation");
+#endif
 
     // Device side arguments
     struct Arguments {
@@ -203,8 +214,20 @@ public:
             // dK and dV output accumulator.
             Tensor tdKrdK = partition_fragment_C(tiled_mma_dKV, select<!dKV_swapAB ? 1 : 2, !dKV_swapAB? 2 : 1>(TileShape_MNK{}));
             Tensor tdVrdV = partition_fragment_C(tiled_mma_dKV, select<!dKV_swapAB ? 1 : 2, !dKV_swapAB? 2 : 1>(TileShape_MNK{}));
+#ifdef FLASHATTENTION_D256_BWD
+            bool const tile_valid = [&] {
+                if constexpr (CollectiveMainloop::OwnsDqPartition) {
+                    return mainloop.mma(params.mainloop, tdKrdK, tdVrdV, threadIdx.x,
+                                        block_coord_, shared_storage);
+                } else {
+                    return mainloop.mma(params.mainloop, tdKrdK, tdVrdV, threadIdx.x,
+                                        block_coord, shared_storage);
+                }
+            }();
+#else
             bool tile_valid = mainloop.mma(params.mainloop, tdKrdK, tdVrdV, threadIdx.x,
                                            block_coord, shared_storage);
+#endif
             scheduler.prefetch_next_work(params.scheduler, work_tile_info);
             if (tile_valid) {
                 epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
@@ -218,4 +241,8 @@ public:
 
 };
 
+#ifdef FLASHATTENTION_D256_BWD
+} // namespace d256_bwd
+
+#endif
 } // namespace flash

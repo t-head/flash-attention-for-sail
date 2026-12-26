@@ -45,7 +45,7 @@ CUTLASS_DEVICE int cvt_swzl_acc_permute_index_hdim256(int i) {
 }
 
 template <class TileShape_MNK_, class Element_, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1>
+          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1, bool D256Cvt=false>
 struct CollectiveEpilogueBwd {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -80,8 +80,7 @@ struct CollectiveEpilogueBwd {
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
 #if defined(USE_PPU) && USE_AIU
-    // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || D256Cvt) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
@@ -422,6 +421,22 @@ struct CollectiveEpilogueBwd {
 
 };
 
+#ifdef FLASHATTENTION_D256_BWD
+namespace d256_bwd {
+
+// The partition policy and output layout follow the instantiated mainloop.
+template <class Mainloop, bool Deterministic>
+struct CollectiveEpilogueBwdGQA {
+    using TileShape_MNK = typename Mainloop::TileShape_MNK;
+    using ElementAccum = typename Mainloop::ElementAccum;
+    using Element = ElementAccum;
+    using ArchTag = typename Mainloop::ArchTag;
+    static constexpr int NumEpilogueThreads = Mainloop::NumMmaThreads;
+    static constexpr bool Varlen = Mainloop::Varlen;
+    static constexpr bool UniqueKVOwner = Mainloop::OwnsDqPartition;
+    static constexpr bool LocalKVAccum = !Mainloop::ParallelD256;
+    static constexpr bool FirstHeadStore = Mainloop::PackedD256;
+#else
 template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
           int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
 struct CollectiveEpilogueBwdGQA {
@@ -431,6 +446,7 @@ struct CollectiveEpilogueBwdGQA {
     using ArchTag = ArchTag_;
     static constexpr int NumEpilogueThreads = NumEpilogueThreads_;
     static constexpr bool Varlen = Varlen_;
+#endif
     static constexpr bool Use_TMA = ArchTag::kMinComputeCapability >= 90;
 
     static_assert(ArchTag::kMinComputeCapability >= 80);
@@ -438,6 +454,9 @@ struct CollectiveEpilogueBwdGQA {
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
 
+#ifdef FLASHATTENTION_D256_BWD
+    static constexpr bool Use_CVT_SWZL_LD = Mainloop::Use_CVT_SWZL_LD;
+#else
     // Same CVT fast path condition as the mainloop / non-GQA epilogue: the dK/dV accumulators
     // come back in the permuted CVT register layout and have to be un-permuted before the
     // (baseline layout) r2g partitioning is used to write dKaccum / dVaccum.
@@ -447,6 +466,7 @@ struct CollectiveEpilogueBwdGQA {
     static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
+#endif
 #endif
     static_assert(NumEpilogueThreads % cutlass::NumThreadsPerWarp == 0, "NumEpilogueThreads must be a multiple of NumThreadsPerWarp");
     static constexpr int NumWarpGroups = NumEpilogueThreads / cutlass::NumThreadsPerWarpGroup;
@@ -510,6 +530,10 @@ struct CollectiveEpilogueBwdGQA {
         int* dv_semaphore;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+#ifdef FLASHATTENTION_D256_BWD
+        struct NoKVAccumulation {};
+        [[no_unique_address]] std::conditional_t<UniqueKVOwner && !LocalKVAccum, bool, NoKVAccumulation> accumulate_kv{};
+#endif
     };
 
     static Params
@@ -552,8 +576,13 @@ struct CollectiveEpilogueBwdGQA {
         bool const is_varlen = Varlen && params.cu_seqlens;
         Tensor mdKaccum = make_tensor(make_gmem_ptr(params.ptr_dKaccum), params.shape_dKaccum, params.stride_dKaccum)(_, bidh_kv, !is_varlen ? bidb : 0);
         Tensor mdVaccum = make_tensor(make_gmem_ptr(params.ptr_dVaccum), params.shape_dVaccum, params.stride_dVaccum)(_, bidh_kv, !is_varlen ? bidb : 0);
-        Tensor gdKaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdKaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
-        Tensor gdVaccum = local_tile(domain_offset(make_coord(seqlen_info.offset_padded * kHeadDim), mdVaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
+        int const accum_offset =
+#ifdef FLASHATTENTION_D256_BWD
+            UniqueKVOwner && LocalKVAccum ? 0 :
+#endif
+            seqlen_info.offset_padded;
+        Tensor gdKaccum = local_tile(domain_offset(make_coord(accum_offset * kHeadDim), mdKaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
+        Tensor gdVaccum = local_tile(domain_offset(make_coord(accum_offset * kHeadDim), mdVaccum), Shape<Int<kBlockN * kHeadDim>>{}, make_coord(n_block));  // (M * K)
 
         R2STiledCopydKVaccum r2s_tiled_copy_dKVaccum;
         auto r2s_thr_copy_dKVaccum = r2s_tiled_copy_dKVaccum.get_thread_slice(thread_idx);
@@ -570,6 +599,34 @@ struct CollectiveEpilogueBwdGQA {
             Tensor taccdKVrdV = r2s_thr_copy_dKVaccum.retile_S(tdVrdV); // ((Atom,AtomNum), MMA_M, MMA_N)
             cute::copy(r2s_tiled_copy_dKVaccum, taccdKVrdV, tdKVsdKVaccum);
         }
+
+#ifdef FLASHATTENTION_D256_BWD
+        auto store_dkv = [&](auto& output, auto const& values) {
+            auto publish = [&](auto add) {
+                #pragma unroll
+                for (int i = 0; i < size(values); ++i) {
+                    int const dst = !Use_CVT_SWZL_LD ? i
+                        : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
+                                           : cvt_swzl_acc_permute_index(i);
+                    if constexpr ((UniqueKVOwner || FirstHeadStore) && !decltype(add)::value) { output(dst) = values(i); }
+                    else { atomicAdd(&output(dst), values(i)); }
+                }
+            };
+            if constexpr (FirstHeadStore) {
+                // Only the first ordered head owns the entire K/V tile.
+                // Successors wait for its CTA release before adding to it.
+                static_assert(Deterministic && !UniqueKVOwner);
+                if (bidh_idx_in_group != 0) { return publish(cute::true_type{}); }
+            }
+            if constexpr (UniqueKVOwner && !LocalKVAccum) {
+                if (bidh == 0 && params.accumulate_kv) {
+                    publish(cute::true_type{});
+                    return;
+                }
+            }
+            publish(cute::false_type{});
+        };
+#endif
 
         int const num_batch = params.num_batch;
         int const num_head_kv = get<1>(params.shape_dKaccum);
@@ -609,6 +666,9 @@ struct CollectiveEpilogueBwdGQA {
             static_assert(CUTE_STATIC_V(size(tdVrdV_atomic)) == CUTE_STATIC_V(size(tdVgdV_atomic)));
             static_assert(!Use_CVT_SWZL_LD || CUTE_STATIC_V(size(tdVrdV_atomic)) == 64,
                           "The CVT register permutation assumes 64 accumulator elements per thread");
+#ifdef FLASHATTENTION_D256_BWD
+            store_dkv(tdVgdV_atomic, tdVrdV_atomic);
+#else
             #pragma unroll
             for (int i = 0; i < size(tdVrdV_atomic); ++i) {
                 int const dst = !Use_CVT_SWZL_LD ? i
@@ -616,6 +676,7 @@ struct CollectiveEpilogueBwdGQA {
                               : cvt_swzl_acc_permute_index(i);
                 atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
             }
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
 #endif
@@ -657,6 +718,9 @@ struct CollectiveEpilogueBwdGQA {
             Tensor tdKrdK_atomic = r2g_thr_copy_dKVaccum.retile_S(tdKrdK);
             Tensor tdKgdK_atomic = r2g_thr_copy_dKVaccum.partition_D(gdKaccum);
             static_assert(CUTE_STATIC_V(size(tdKrdK_atomic)) == CUTE_STATIC_V(size(tdKgdK_atomic)));
+#ifdef FLASHATTENTION_D256_BWD
+            store_dkv(tdKgdK_atomic, tdKrdK_atomic);
+#else
             #pragma unroll
             for (int i = 0; i < size(tdKrdK_atomic); ++i) {
                 int const dst = !Use_CVT_SWZL_LD ? i
@@ -664,6 +728,7 @@ struct CollectiveEpilogueBwdGQA {
                               : cvt_swzl_acc_permute_index(i);
                 atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
             }
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
 #endif
@@ -695,5 +760,9 @@ struct CollectiveEpilogueBwdGQA {
     }
 
 };
+
+#ifdef FLASHATTENTION_D256_BWD
+} // namespace d256_bwd
+#endif
 
 } // namespace flash

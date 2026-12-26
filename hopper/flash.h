@@ -268,6 +268,46 @@ struct Flash_bwd_params : public Flash_fwd_params {
     index_t dq_accum_split_stride;
 };
 
+#if defined(FLASHATTENTION_ENABLE_D256_TRAINING_BWD) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && !defined(FLASHATTENTION_DISABLE_BACKWARD)
+// A CTA owns a contiguous range of K tiles in one or more packed heads.
+struct D256PackedBwdPlan {
+    static constexpr int MaxCtas = 64;
+
+    struct Group {
+        int first_job, parts;
+    };
+    struct Job {
+        int batch, head, begin_n, end_n, part, dq_tile_offset, first_m;
+    };
+
+    int cta_jobs[MaxCtas + 1];
+    // The group and job arrays follow this header in the same device allocation.
+    Group* groups;
+    Job* jobs;
+    static int64_t bytes(int batches, int heads, int ctas) {
+        int64_t const groups = int64_t(batches) * heads;
+        return sizeof(D256PackedBwdPlan) + groups * sizeof(Group) + (groups + ctas) * sizeof(Job);
+    }
+};
+
+struct D256OrderedBwdWorkspace {
+    int lse_head_stride;
+    int stats_head_stride;
+    bool accumulate_kv = false;
+    bool final_kv = true;
+    D256PackedBwdPlan const* pack_plan = nullptr;
+    int pack_ctas = 0;
+    int first_m = 0, end_m = 0;  // Zero end_m selects the unstriped kernel.
+};
+bool d256_bwd_single_stage();
+int64_t d256_packed_dq_workspace_rows(int total_q, int max_q, int batches, int heads, int ctas, bool causal);
+void prepare_d256_packed_bwd(D256PackedBwdPlan*, int const*, int const*, int, int, int, bool, int, int, int, int, hggcStream_t);
+void run_d256_ordered_bwd(Flash_bwd_params&, D256OrderedBwdWorkspace const&, hggcStream_t);
+void run_d256_pipelined_bwd(Flash_bwd_params&, hggcStream_t, int cache_bytes);
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA=false>
