@@ -111,7 +111,8 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
-        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
+        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads,
+            Varlen, Deterministic, kHeadDim == 256 && kBlockN == 128 && AtomLayoutMSdP == 4>
     >;
 #ifdef USE_PPU
     // Schedule independent heads on the inner grid axis for SM80 HD128 non-softcap tiles
@@ -500,6 +501,25 @@ void run_mha_bwd_hdim256(Flash_bwd_params &params, hggcStream_t stream) {
             // params.d == params.dv == kHeadDim, so fall back to the CVT-off tile otherwise
             // (e.g. headdim 64 with headdim_v 256).
             if (params.d == 256 && params.dv == 256) {
+#if USE_AIU
+                if constexpr (Arch == 89 && !Is_local && !Has_softcap && std::is_same_v<T, cutlass::bfloat16_t>) {
+                    if (params.h != params.h_k && !params.seqused_q && !params.seqused_k
+                        && bool(params.cu_seqlens_q) == bool(params.cu_seqlens_k)) {
+                        // The one-stage schedule overlaps the ordered dQ wait with dV.
+                        // With unordered updates the second Q stage hides more load latency.
+                        VARLEN_SWITCH(params.cu_seqlens_q != nullptr, Varlen, [&] {
+                            if (params.deterministic) {
+                                run_flash_bwd<Arch, 256, 64, 128, T, Is_causal, false, false, Varlen, true, true,
+                                              1, 1, false, false, false, 4, 4, 2, 2, false>(params, stream);
+                            } else if (params.d256_two_stage_q) {
+                                run_flash_bwd<Arch, 256, 64, 128, T, Is_causal, false, false, Varlen, false, true,
+                                              1, 2, false, false, false, 4, 4, 2, 2, false>(params, stream);
+                            }
+                        });
+                        if (params.deterministic || params.d256_two_stage_q) { return; }
+                    }
+                }
+#endif
                 run_mha_bwd_dispatch<Arch, T, 64, 128, 256, Is_causal, Is_local, Has_softcap, 1, 1, false, false, false, 4, 2, 2, 2, false>(params, stream);
             } else {
                 run_mha_bwd_dispatch<Arch, T, 64, 64, 256, Is_causal, Is_local, Has_softcap, 1, 1, false, false, false, 2, 4, 2, 2, false>(params, stream);
