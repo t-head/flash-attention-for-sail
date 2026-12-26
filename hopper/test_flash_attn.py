@@ -1764,3 +1764,189 @@ def test_flash3_bw_compatibility() -> None:
         "int attention_chunk=0, bool has_softcap=False, int num_splits=0, bool? pack_gqa=None, "
         "int sm_margin=0) -> Tensor"
     ))
+
+
+def _assert_window_close(actual, reference, name):
+    assert actual.shape == reference.shape
+    reference = reference.float()
+    error = torch.linalg.vector_norm(actual.float() - reference)
+    relative_l2 = error / torch.linalg.vector_norm(reference).clamp_min(1e-12)
+    assert relative_l2.item() <= 0.01, f"{name} relative L2 error: {relative_l2.item():.6g}"
+
+
+def _assert_window_bitwise(actual, reference):
+    for name, tensor, expected in zip(("out", "LSE", "dQ", "dK", "dV"), actual, reference):
+        bits = torch.int32 if tensor.dtype == torch.float32 else torch.int16
+        assert torch.equal(tensor.contiguous().view(bits), expected.contiguous().view(bits)), name
+
+
+@pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_BACKWARD or DISABLE_HDIM256
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
+    reason="requires PPU SM89 D256 varlen backward",
+)
+@pytest.mark.skipif(DISABLE_LOCAL, reason="local attention is disabled")
+@pytest.mark.parametrize("q_lengths,k_lengths,dtype,window", [
+    pytest.param(
+        (273, 0, 765), (320, 63, 641), torch.float16, (127, 0),
+        id="two-contributors-offset-keys",
+        marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled"),
+    ),
+    pytest.param((193, 0, 995), (193, 0, 995), torch.bfloat16, (173, 67), id="packed-local-frontier"),
+    pytest.param((405, 0, 871), (309, 0, 941), torch.float16, (207, 49), id="packed-offset-frontier",
+                 marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled")),
+    pytest.param((53, 65), (1031, 513), torch.bfloat16, (169, 64), id="packed-saturated-right"),
+    pytest.param((8193,), (8193,), torch.bfloat16, (512, 128), id="middle-of-kv"),
+    pytest.param(
+        (513, 0, 257, 1025), (1025, 129, 0, 257), torch.float16, (0, 128),
+        id="asymmetric-with-empty-sequences",
+        marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled"),
+    ),
+])
+def test_d256_sliding_window_backward_deterministic(q_lengths, k_lengths, dtype, window):
+    torch.random.manual_seed(0)
+    dev = "cuda"
+    q_offsets = list(itertools.accumulate(q_lengths, initial=0))
+    k_offsets = list(itertools.accumulate(k_lengths, initial=0))
+    qkv = tuple(
+        torch.randn(tokens, heads, 256, device=dev, dtype=dtype, requires_grad=True)
+        for tokens, heads in ((q_offsets[-1], 16), (k_offsets[-1], 2), (k_offsets[-1], 2))
+    )
+    cu_q = torch.tensor(q_offsets, device=dev, dtype=torch.int32)
+    cu_k = torch.tensor(k_offsets, device=dev, dtype=torch.int32)
+    dout = torch.randn_like(qkv[0])
+
+    def step(q_prefix=cu_q, k_prefix=cu_k, mq=max(q_lengths), mk=max(k_lengths)):
+        out, lse = flash_attn_varlen_func(
+            *qkv, q_prefix, k_prefix, mq, mk, window_size=window,
+            deterministic=True, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    expected = step()
+    for _ in range(4):
+        _assert_window_bitwise(step(), expected)
+
+    # Padding a bucket or inserting empty segments does not change
+    # the reduction order of any nonempty segment.
+    bound = max(max(q_lengths), max(k_lengths))
+    _assert_window_bitwise(step(mq=bound + 128, mk=bound + 128), expected)
+    _assert_window_bitwise(step(torch.cat((cu_q[:1], cu_q)), torch.cat((cu_k[:1], cu_k)),
+                                bound + 64, bound + 256), expected)
+
+    for b, (nq, nk) in enumerate(zip(q_lengths, k_lengths)):
+        q_slice = slice(q_offsets[b], q_offsets[b + 1])
+        k_slice = slice(k_offsets[b], k_offsets[b + 1])
+        indices = (q_slice, q_slice, k_slice, k_slice)
+        actual = [t[s] for t, s in zip((expected[0], *expected[2:]), indices)]
+        if not nq or not nk:
+            for tensor in actual:
+                assert torch.count_nonzero(tensor).item() == 0
+            continue
+
+        # For the long, square case, check the middle 128 rows. Each sampled
+        # key needs all contributing queries and the full window of each query.
+        check = slice(None)
+        if nq > 2048:
+            assert nq == nk and min(window) >= 0
+            halo = sum(window)
+            start = nq // 2 - 64
+            region = slice(start - halo, start + 128 + halo)
+            q_slice = slice(q_slice.start + region.start, q_slice.start + region.stop)
+            k_slice = slice(k_slice.start + region.start, k_slice.start + region.stop)
+            actual = [t[region] for t in actual]
+            check = slice(halo, halo + 128)
+
+        ref_qkv = tuple(
+            t[s].detach().cpu().float().unsqueeze(0).requires_grad_()
+            for t, s in zip(qkv, (q_slice, k_slice, k_slice))
+        )
+        ref_out = attention_ref(*ref_qkv, window_size=window)[0]
+        ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout[q_slice].cpu().float().unsqueeze(0))
+        for name, result, ref in zip(("out", "dQ", "dK", "dV"), actual, (ref_out, *ref_grads)):
+            _assert_window_close(result[check].cpu(), ref[0, check], name)
+
+
+@pytest.mark.skipif(
+    cuda_cap != 89 or not torch.cuda.get_device_name().startswith("ZW-")
+    or DISABLE_BACKWARD or DISABLE_HDIM256,
+    reason="requires PPU SM89 D256 backward",
+)
+@pytest.mark.skipif(DISABLE_LOCAL, reason="local attention is disabled")
+@pytest.mark.parametrize("batch,seqlen,heads,kv_heads,window,dout_offset", [
+    pytest.param(1, 97, 4, 4, (48, 1), 0, id="single-k-tile-mha"),
+    pytest.param(1, 1965, 2, 2, (603, 0), 0, id="ragged-mha"),
+    pytest.param(1, 1024, 2, 1, (64, 1), 1, id="offset-dout"),
+    pytest.param(2, 1153, 2, 1, (64, 1), 1, id="batched-ragged-offset"),
+    pytest.param(1, 1031, 6, 1, (257, 127), 0, id="six-head-gqa"),
+    pytest.param(2, 1025, 9, 3, (512, 0), 0, id="multiple-kv-groups"),
+    pytest.param(1, 513, 32, 1, (129, 0), 0, id="high-gqa"),
+    pytest.param(1, 640, 8, 1, (384, 0), 0, id="short-high-gqa"),
+    pytest.param(1, 1025, 2, 2, (-1, 1), 0, id="unbounded-left"),
+    pytest.param(1, 2177, 1, 1, (512, 0), 0, id="one-sided-final-stripe-tail"),
+    pytest.param(1, 3200, 4, 2, (129, 255), 0, id="two-sided-gqa"),
+    pytest.param(1, 2048, 2, 1, (1024, 0), 0, id="short-gqa-wide-window"),
+    pytest.param(1, 2048, 2, 1, (512, 0), 0, id="short-gqa-narrow-window"),
+    pytest.param(1, 1024, 2, 1, (512, 0), 0, id="short-gqa-replay"),
+    pytest.param(1, 2048, 4, 1, (512, 0), 0, id="four-head-mqa"),
+    pytest.param(1, 1867, 4, 1, (849, 65), 0, id="ordered-gqa-past-right-tile"),
+    pytest.param(1, 1965, 1, 1, (603, 0), 0, id="ordered-mha-overlap"),
+    pytest.param(2, 1024, 2, 1, (512, 0), 0, id="batched-replay"),
+    pytest.param(2, 1281, 3, 3, (256, 63), 0, id="batched-raw-tails"),
+    pytest.param(3, 1153, 3, 1, (129, 127), 0, id="odd-group-stripes"),
+    pytest.param(2, 513, 16, 2, (129, 1), 0, id="long-reduction"),
+    pytest.param(1, 4097, 2, 2, (-1, 1), 0, id="wide-window-final-cursor"),
+    pytest.param(1, 513, 32, 1, (128, 0), 0, id="two-contributors-mqa"),
+    pytest.param(1, 896, 6, 1, (704, 0), 0, id="one-wave-high-gqa"),
+    pytest.param(1, 1024, 5, 1, (832, 0), 0, id="one-wave-ragged-window"),
+    pytest.param(1, 2560, 2, 1, (2496, 0), 0, id="one-wave-last-replay-tile"),
+    pytest.param(1, 2560, 2, 1, (2497, 0), 0, id="one-wave-first-scan-tile"),
+])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, pytest.param(torch.float16,
+                         marks=pytest.mark.skipif(DISABLE_FP16, reason="float16 is disabled"))])
+def test_d256_fixed_sliding_window_backward(batch, seqlen, heads, kv_heads, window, dout_offset, dtype):
+    torch.random.manual_seed(0)
+    qkv = tuple(
+        torch.randn(batch, seqlen, h, 256, device="cuda", dtype=dtype, requires_grad=True)
+        for h in (heads, kv_heads, kv_heads)
+    )
+    dout = torch.randn(qkv[0].numel() + dout_offset, device="cuda", dtype=qkv[0].dtype)
+    dout = dout[dout_offset:].view_as(qkv[0])
+
+    def step():
+        out, lse = flash_attn_func(
+            *qkv, window_size=window, deterministic=True, return_attn_probs=True,
+        )
+        return out.detach(), lse, *torch.autograd.grad(out, qkv, dout)
+
+    actual = step()
+    # Omitted gradient buffers must expose the same results as preallocated buffers.
+    reference = torch.ops.flash_attn_3.bwd(
+        dout.clone(), *qkv, actual[0], actual[1], window_size_left=window[0],
+        window_size_right=window[1], deterministic=True,
+    )
+    assert len(reference) == 8
+    dq_accum = reference[5]
+    assert dq_accum.dtype == torch.float32
+    assert dq_accum.shape == (batch, heads, ((seqlen + 63) // 64) * 64 * 256)
+    if seqlen % 64 == 0:
+        # The public accumulator contains every K contribution before scaling.
+        torch.testing.assert_close(dq_accum.norm() / 16, reference[0].float().norm(), rtol=0.005, atol=1e-5)
+    if heads != kv_heads:
+        for acc, grad in zip(reference[6:], reference[1:3]):
+            assert acc.dtype == torch.float32
+            assert acc.shape == (batch, kv_heads, ((seqlen + 127) // 128) * 128 * 256)
+            if seqlen % 128 == 0:
+                # The accumulator uses a permuted layout. Its norm must include the final head.
+                torch.testing.assert_close(acc.norm(), grad.float().norm(), rtol=0.005, atol=1e-5)
+    _assert_window_bitwise(actual, (*actual[:2], *reference[:3]))
+    for _ in range(3):
+        _assert_window_bitwise(actual, step())
+
+    ref_qkv = tuple(t.detach().to(device="cpu", dtype=torch.float32).requires_grad_() for t in qkv)
+    ref_out = attention_ref(*ref_qkv, window_size=window)[0]
+    ref_grads = torch.autograd.grad(ref_out, ref_qkv, dout.cpu().float())
+    for name, result, expected in zip(("out", "dQ", "dK", "dV"), (actual[0], *actual[2:]),
+                                      (ref_out, *ref_grads)):
+        _assert_window_close(result.cpu(), expected, name)
