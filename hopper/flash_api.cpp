@@ -2411,15 +2411,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
         softmax_scale = softmax_scale_.value();
     }
 
-    // This needs to go before kBlockM & kBlockN since we rely on the correct window_size and is_causal to set kBlockM
-    if (window_size_left >= seqlen_k - 1) { window_size_left = -1; }
-    if (window_size_right >= seqlen_q - 1) { window_size_right = -1; }
+    int const arch = dprops->major * 10 + dprops->minor;
+    // A bucket's maximum can change without changing a single segment.
+    // Canonicalize against a stable upper bound before choosing local,
+    // causal or dense backward, so the Q reduction order is invariant.
+#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_DISABLE_SM8x) \
+    && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_BACKWARD) \
+    && !defined(FLASHATTENTION_DISABLE_LOCAL)
+    bool const ordered_d256 = arch == 89 && deterministic && softcap == 0.0
+        && head_size == 256 && head_size_v == 256 && seqlen_k > 0;
+#else
+    constexpr bool ordered_d256 = false;
+#endif
+    bool const packed_window = ordered_d256 && is_varlen && !seqused_q_ && !seqused_k_;
+    if (window_size_left >= (packed_window && is_varlen_k ? total_k : seqlen_k) - 1) { window_size_left = -1; }
+    if (window_size_right >= (packed_window && is_varlen_q ? total_q : seqlen_q) - 1) { window_size_right = -1; }
     if (is_causal) { window_size_right = 0; }
     // There's a case where is_causal=false, window_size=(-1, 0). Then set_params_bprop will set params.is_causal=true.
     // If we don't have is_causal here matching params.is_causal, we might get the wrong kBlockM (and cause IMA).
     is_causal = window_size_left < 0 && window_size_right == 0;
 
-    int const arch = dprops->major * 10 + dprops->minor;
     int const head_size_rounded = round_up_headdim(std::max(head_size, head_size_v));
     int const head_size_v_rounded = head_size_rounded;
 #ifdef USE_PPU
@@ -2559,16 +2570,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     }
 
     auto opts = q.options();
-    // PPU/AIU: Pad Q, dO, K, V tensors to prevent OOB gmem reads.
-    // The CVT_LAYOUT path uses 8*64 tile as an atomic AIU operator(whose boundary desc is not set),
-    // When seqlen is not divisible by kBlockM/kBlockN, the last tile reads past
-    // the end of the tensor, causing IMA. Padding ensures OOB reads land in
-    // valid (allocated) memory.
-    // Only enable on sm89 with hdim128/256 and when the CVT tiles are actually used (see
-    // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
-    // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
+    bool const local_hd256 = ordered_d256 && use_cvt_tiles && !is_causal
+        && (window_size_left >= 0 || window_size_right >= 0);
+    auto aligned_rows = [batch_size](at::Tensor const& x) {
+        return reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0 && x.stride(-2) % 8 == 0
+            && x.stride(-3) % 8 == 0 && (batch_size == 1 || x.stride(0) % 8 == 0);
+    };
+    // The HD256 mainloop uses sequence-bounded AIU loads (no HD128 CVT
+    // swizzle). Preprocess predicates the O/dO tail. Keep the existing
+    // padding and realignment path for views and other dispatches.
+    auto dense = [&](at::Tensor const& x) { return x.is_contiguous() && aligned_rows(x); };
+    bool const enable_bwd_seqlen_padding = arch == 89 && use_cvt_tiles && head_size_rounded == 256
+        && !(local_hd256 && dense(q) && dense(k) && dense(v) && dense(out) && dense(dout));
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2589,9 +2603,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
             at::Tensor dout_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
             dout_padded.narrow(1, 0, seqlen_q).copy_(dout);
             dout = dout_padded;
-            at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
-            out_padded.narrow(1, 0, seqlen_q).copy_(out);
-            out = out_padded;
+            // O is read only by the predicated backward preprocessing copy.
+            // Keep a padded copy for layouts that cannot issue its aligned vector loads.
+            if (!local_hd256 || is_varlen || seqlen_q != seqlen_k || !aligned_rows(out)) {
+                at::Tensor out_padded = torch::zeros({batch_size, seqlen_q_padded, num_heads, head_size_v}, opts);
+                out_padded.narrow(1, 0, seqlen_q).copy_(out);
+                out = out_padded;
+            }
+        } else if (local_hd256 && !aligned_rows(dout)) {
+            // Full tiles read dO in 16-byte vectors. A contiguous view can
+            // still have an unaligned storage offset.
+            dout = dout.clone(at::MemoryFormat::Contiguous);
         }
     }
     if (enable_bwd_seqlen_padding && total_k > 0) {

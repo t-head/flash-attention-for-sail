@@ -893,6 +893,14 @@ struct CollectiveMainloopBwdSm80 {
         // With a full window every valid KV block contributes to every Q tile.
         // For causal attention m_block_min is monotonic in n_block, so every predecessor of a
         // participating CTA also participates in that m_block and the counter can reach n_block.
+        auto dq_rank = [&](int mb) {
+            if constexpr (!Is_local) { return n_block; }
+            // Invert the left edge of BlockMN::get_m_block_min_max. K tiles
+            // before the window never increment this Q tile's semaphore.
+            int64_t const first = int64_t(mb) * kBlockM + seqlen_info.seqlen_k
+                - seqlen_info.seqlen_q - params.window_size_left;
+            return n_block - (first > 0 ? int(first / kBlockN) : 0);
+        };
         int const dq_num_batch = params.num_batch;
         int const dq_num_head = get<2>(params.shape_Q);
         using DqBarrier = cutlass::GenericBarrier<cutlass::detail::SyncwarpSync>;
@@ -1912,13 +1920,13 @@ struct CollectiveMainloopBwdSm80 {
             };
             /** dQ = dS*K */
             auto do_mma_dQ = [&] (auto hook) {
-                if constexpr (Deterministic && !TightDetLock && !(Stagger_dQ_dV && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>)) {
+                if constexpr (Deterministic && !TightDetLock && !(Stagger_dQ_dV && (Is_local || std::is_same_v<Element, cutlass::bfloat16_t>))) {
                     // DqBarrier uses SyncwarpSync: only the lane-0 of each warp spins and the
                     // wait is then propagated inside that warp, so the per-warp lane index has
                     // to be passed. Passing the CTA-wide thread_idx lets warps 1..N run ahead
                     // and race on the dQ atomicAdd.
                     DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                       m_block * dq_m_stride, n_block);
+                                       m_block * dq_m_stride, dq_rank(m_block));
                 }
                 Tensor tdQrdQ = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 2, !dQ_swapAB ? 2 : 0>(TileShape_MNK{}));
                 clear(tdQrdQ);
@@ -1982,7 +1990,7 @@ struct CollectiveMainloopBwdSm80 {
                 } else {
                     if constexpr (TightDetLock) {
                         DqBarrier::wait_eq(dq_lock_ptr, thread_idx % cutlass::NumThreadsPerWarp,
-                                           m_block * dq_m_stride, n_block);
+                                           m_block * dq_m_stride, dq_rank(m_block));
                     }
                     Tensor tdQgdQaccum_atomic = tdQgdQaccum(_, _, m_block);
                     #pragma unroll
@@ -2034,10 +2042,10 @@ struct CollectiveMainloopBwdSm80 {
                 // the next iteration can be issued from inside the staggered region's first gemm.
                 do_mma_dK(nullptr);
                 __syncthreads();
-                if constexpr (Deterministic && !Is_local && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                if constexpr (Deterministic && (Is_local || std::is_same_v<Element, cutlass::bfloat16_t>)) {
                     // One acquiring poller per CTA. The full-CTA barrier is outside
                     // the staggered region, so both halves have matching barriers.
-                    // dQ still commits in exactly the original n_block order.
+                    // dQ commits in increasing order of participating K tiles.
                     if constexpr (UseCursor) {
                         if (thread_idx == 0 && n_block > 0) {
                             int const needed = m_block + 1;
@@ -2052,7 +2060,7 @@ struct CollectiveMainloopBwdSm80 {
                         __syncthreads();
                     } else {
                         cutlass::GenericBarrier<cutlass::detail::SyncthreadsSync>::wait_eq(
-                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, n_block);
+                            dq_lock_ptr, thread_idx, m_block * dq_m_stride, dq_rank(m_block));
                     }
                 }
                 if (thread_idx >= NumMmaThreads / 2) {
@@ -2153,15 +2161,15 @@ struct CollectiveMainloopBwdSm80 {
                 // and only its lane 0 elects to bump the counter.
                 if (thread_idx < cutlass::NumThreadsPerWarp) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 100
-                    if constexpr (Stagger_dQ_dV && !Is_local
+                    if constexpr (Stagger_dQ_dV
                                   && ArchTag::kMinComputeCapability == 89
                                   && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128
-                                  && std::is_same_v<Element, cutlass::bfloat16_t>) {
+                                  && (Is_local || std::is_same_v<Element, cutlass::bfloat16_t>)) {
                         // Same full first-warp synchronization as arrive_inc().
                         cutlass::detail::SyncwarpSync::sync();
                         if (thread_idx == 0) {
                             int* flag = UseCursor ? params.dq_semaphore + cursor_index : dq_lock_ptr + mb * dq_m_stride;
-                            int const next = UseCursor ? mb + 1 : n_block + 1;
+                            int const next = UseCursor ? mb + 1 : dq_rank(mb) + 1;
                             // Dense publishes the last completed Q tile plus one. Packed
                             // publishes the next KV contributor to this Q tile. The GPU
                             // fence orders all writes preceding the full-CTA barrier.
