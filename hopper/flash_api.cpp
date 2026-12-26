@@ -771,7 +771,13 @@ inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, 
     if (params.seqlen_q <= 16 && qsa_mblocks < target_mblocks) {
         int const splits = long_gqa8 ? std::min(128, target_mblocks / qsa_mblocks)
                                    : (target_mblocks + qsa_mblocks / 2) / qsa_mblocks;
-        return std::min(splits, std::max(1, num_n_blocks / 4));
+        // A short Q1 gather can use two N tiles per split when that
+        // fills more SMs and the merge still fits a single warp per row.
+        int const limit = std::max(1, num_n_blocks / 4);
+        bool const short_rows = params.arch == 89 && params.is_bf16 && params.seqlen_q == 1
+            && params.total_q == params.b && !params.seqused_q && int64_t(params.total_q) * params.h >= params.num_sm
+            && limit > 1 && limit * int64_t(qsa_mblocks) < params.num_sm && num_n_blocks / 2 <= 4;
+        return std::min(splits, short_rows ? num_n_blocks / 2 : limit);
     }
     if (params.seqlen_q > 16 && slots / qsa_mblocks > 1) { return std::min(128, slots / qsa_mblocks); }
     return 1;
@@ -1681,11 +1687,17 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // Packing is resolved only after the initial split heuristic. Refine the
     // automatic count before allocating split buffers, using the same direct
     // path eligibility as launch and scheduler metadata.
+#ifndef FA3_HLLM_BUILD
+    bool const batched_gather = qsa_batched_gather(params)
+        && (!qsa_query_loc_ || qsa_query_loc_->numel() - 1 == params.total_q);
+#else
+    constexpr bool batched_gather = false;
+#endif
     if (num_splits <= 0 && qsa_sm89_small_cache_wave(params)) { params.num_splits = 1; }
     else if (num_splits <= 0
         && qsa_small_decode_2048(params)
         && qsa_config_supported(params)
-        && (qsa_sm89_uses_single_tile(params) || qsa_sm80_uses_single_tile(params))
+        && (batched_gather || qsa_sm89_uses_single_tile(params) || qsa_sm80_uses_single_tile(params))
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
         && !q_v_.has_value() && !s_aux_.has_value()
         // A wide table can still describe short-context prefill. Keep its
@@ -1694,7 +1706,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         int64_t const work = int64_t(params.h_k) * params.total_q;
         // Limit merge work for SM80's two-warp tiles and small SM89 grids.
         int const slots = std::max(1, params.num_sm * (params.arch == 80
-            ? (params.h == 8 ? 16 : 24) : (work <= 16 ? 8 : 16)));
+            ? (params.h == 8 ? 16 : 24) : (!batched_gather && work <= 16 ? 8 : 16)));
         int const num_n_blocks = (params.seqlen_k + 15) / 16;
         bool const tiny_grid = int64_t(params.total_q) * params.h <= 64;
         int const limit = std::min(tiny_grid && params.arch != 80 ? 64 : 32,
@@ -1741,7 +1753,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         // Large-cache GQA16 batches use the existing four-warp pipeline.
         // Four splits improve sparse-load latency hiding without a large merge.
         if (qsa_sm89_large_decode(params)) { splits = std::min(4, limit); }
-        params.num_splits = splits;
+        // Keep a larger initial partition count for long gathers.
+        params.num_splits = batched_gather ? std::max(params.num_splits, splits) : splits;
     }
 #endif
 

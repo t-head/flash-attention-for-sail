@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include "flash.h"
 
 namespace flash {
@@ -163,10 +164,34 @@ inline bool qsa_sm80_uses_single_tile(Flash_fwd_params const& p) {
 #endif
 }
 
+// Pool capacity estimates gather parallelism. Distinct table rows can still
+// select the same physical tokens, even when the pool fits every row.
+inline bool qsa_batched_gather(Flash_fwd_params const& p) {
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    // With sub-tile pages retain native splits once the unsplit gather fills four waves.
+    return p.arch == 89 && qsa_small_decode_2048(p) && p.h_k > 1
+        && !qsa_sm89_uses_single_tile(p)
+        && (p.page_size == 1 || p.page_size >= 32 || p.total_q * int64_t(p.h_k) <= 4 * p.num_sm)
+        && p.h <= 16 * p.h_k
+        && int64_t(p.total_q) * p.h > 64 && p.b <= 65535
+        && int64_t(p.h_k) * p.num_splits <= 65535
+        && p.page_table_batch_stride && p.seqused_k && !p.seqused_q
+        && p.k_row_stride == p.h_k * 256 && p.v_row_stride == p.k_row_stride
+        && int64_t(p.num_pages) * p.page_size >= int64_t(p.b) * p.seqlen_k;
+#else
+    return false;
+#endif
+}
+
 inline bool qsa_uses_single_tile(Flash_fwd_params const& p) {
+#ifndef FLASHATTENTION_DISABLE_SM90
+    // Varlen SplitKV uses the persistent scheduler and needs its counter.
+    if (p.num_splits > 1) { return false; }
+#endif
     if (p.pack_gqa && (qsa_fp8_uses_tuned_layout(p) || qsa_fp8_uses_low_rows(p))) { return true; }
     return qsa_config_supported(p)
-        && (((p.h == 3 * p.h_k || p.h == 6 * p.h_k || p.h == 12 * p.h_k)
+        && ((p.num_splits > 1 && qsa_batched_gather(p))
+            || ((p.h == 3 * p.h_k || p.h == 6 * p.h_k || p.h == 12 * p.h_k)
              && p.k_row_stride == p.v_row_stride
              && (p.k_row_stride == 256 || (p.h == 12 * p.h_k && p.k_row_stride == 512))
              && p.b <= 65535 && int64_t(p.h_k) * p.num_splits <= 65535)
