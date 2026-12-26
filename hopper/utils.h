@@ -1537,9 +1537,10 @@ CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
 // Ping-pong double-buffered per-N64 FP32 promotion for Fp8MaskedCausalM64 (0 B stack, 0 v.lop3).
 template<int kBlockM, int kBlockN, int kHeadDimV, int kBlockKGmem, int kNWarps,
          bool UseTsmLd, typename SmemLayoutVRaw,
-         typename Tensor0, typename TiledMma>
+         typename Tensor0, typename TiledMma, typename RefillV = cute::tuple<>>
 CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit_fp32(Tensor0 &acc, const void *smem_p, void *smem_v,
-                                                    int stage, int warp_idx, TiledMma tiled_mma) {
+                                                    int stage, int warp_idx, TiledMma tiled_mma,
+                                                    RefillV const& refill_v = {}) {
     static_assert(kBlockM % 16 == 0 && kBlockN % 32 == 0 && kHeadDimV % 32 == 0 && kHeadDimV % kBlockKGmem == 0);
     static_assert(kHeadDimV % kNWarps == 0);
     constexpr int COLS_PER_WARP = kHeadDimV / kNWarps;
@@ -1603,60 +1604,55 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit_fp32(Tensor0 &acc, const void *sm
             : "r"(a1.x),"r"(a1.y),"r"(a1.z),"r"(a1.w),
               "r"(b[0]),"r"(b[1]),"r"(b[2]),"r"(b[3]));
     };
-    auto add_buf = [&](int bi, int pm_idx, int pmn) {
+    auto add_buf = [&](int bi, int m, int n, int i) {
         asm volatile(
-            "ppu.add.rtte.f32 %0,%0,%8;  ppu.add.rtte.f32 %1,%1,%9;\n"
-            "ppu.add.rtte.f32 %2,%2,%10; ppu.add.rtte.f32 %3,%3,%11;\n"
-            "ppu.add.rtte.f32 %4,%4,%12; ppu.add.rtte.f32 %5,%5,%13;\n"
-            "ppu.add.rtte.f32 %6,%6,%14; ppu.add.rtte.f32 %7,%7,%15;\n"
-            : "+f"(acc(0,pm_idx,pmn)),"+f"(acc(1,pm_idx,pmn)),"+f"(acc(2,pm_idx,pmn)),"+f"(acc(3,pm_idx,pmn)),
-              "+f"(acc(4,pm_idx,pmn)),"+f"(acc(5,pm_idx,pmn)),"+f"(acc(6,pm_idx,pmn)),"+f"(acc(7,pm_idx,pmn))
-            : "f"(buf[bi][0]),"f"(buf[bi][1]),"f"(buf[bi][2]),"f"(buf[bi][3]),
-              "f"(buf[bi][4]),"f"(buf[bi][5]),"f"(buf[bi][6]),"f"(buf[bi][7]));
+            "ppu.add.rtte.f32 %0,%0,%4; ppu.add.rtte.f32 %1,%1,%5;\n"
+            "ppu.add.rtte.f32 %2,%2,%6; ppu.add.rtte.f32 %3,%3,%7;\n"
+            : "+f"(acc(i,m,n)), "+f"(acc(i+1,m,n)), "+f"(acc(i+2,m,n)), "+f"(acc(i+3,m,n))
+            : "f"(buf[bi][i]), "f"(buf[bi][i+1]), "f"(buf[bi][i+2]), "f"(buf[bi][i+3]));
     };
     #pragma hggc mmatiestrictly
     {
-    int prev_m = -1, prev_mn = -1;
-    int step = 0;
-    #pragma unroll
-    for (int np = 0; np < MMA_NP; ++np) {
-        void* vp = smem_v;
-        if (np > 0) {
-            asm volatile("" : "+l"(vp) : "f"(buf[(step - 1) & 1][0]), "f"(buf[(step - 1) & 1][7]));
-        }
+    uint32_t b32[MMA_N][MMA_K][4];
+    auto load_v_pair = [&](int np) {
         uint32_t rA[MMA_K][4], rB[MMA_K][4];
-        load_v_np(np, vp, rA, rB);
-        uint32_t b32[2][MMA_K][4];
+        load_v_np(np, smem_v, rA, rB);
         #pragma unroll
         for (int mk = 0; mk < MMA_K; ++mk) {
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                b32[h][mk][0] = __byte_perm(rA[mk][2 * h + 0], rA[mk][2 * h + 1], 0x6420u);
-                b32[h][mk][1] = __byte_perm(rB[mk][2 * h + 0], rB[mk][2 * h + 1], 0x6420u);
-                b32[h][mk][2] = __byte_perm(rA[mk][2 * h + 0], rA[mk][2 * h + 1], 0x7531u);
-                b32[h][mk][3] = __byte_perm(rB[mk][2 * h + 0], rB[mk][2 * h + 1], 0x7531u);
+                int const n = 2 * np + h;
+                b32[n][mk][0] = __byte_perm(rA[mk][2 * h + 0], rA[mk][2 * h + 1], 0x6420u);
+                b32[n][mk][1] = __byte_perm(rB[mk][2 * h + 0], rB[mk][2 * h + 1], 0x6420u);
+                b32[n][mk][2] = __byte_perm(rA[mk][2 * h + 0], rA[mk][2 * h + 1], 0x7531u);
+                b32[n][mk][3] = __byte_perm(rB[mk][2 * h + 0], rB[mk][2 * h + 1], 0x7531u);
             }
         }
+    };
+    static_assert(MMA_NP == 2);
+    load_v_pair(0);
+    int prev_m = -1, prev_mn = -1;
+    int step = 0;
+    #pragma unroll
+    for (int m = 0; m < MMA_M; ++m) {
+        const uint4 a0 = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + 0) * 512 + lane * 16);
+        const uint4 a1 = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + 1) * 512 + lane * 16);
         #pragma unroll
-        for (int m = 0; m < MMA_M; ++m) {
-            const uint4 a0 = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + 0) * 512 + lane * 16);
-            const uint4 a1 = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + 1) * 512 + lane * 16);
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int cur = step & 1;
-                const int prv = cur ^ 1;
-                const int mn = 2 * np + h;
-                issue_k0(cur, a0, b32[h][0]);
-                if (step > 0) {
-                    add_buf(prv, prev_m, prev_mn);
-                }
-                issue_k1(cur, a1, b32[h][1]);
-                prev_m = m; prev_mn = mn;
-                ++step;
-            }
+        for (int n = 0; n < MMA_N; ++n) {
+            const int cur = step & 1;
+            issue_k0(cur, a0, b32[n][0]);
+            if (step > 0) { add_buf(cur ^ 1, prev_m, prev_mn, 0); }
+            issue_k1(cur, a1, b32[n][1]);
+            if (step == 0) {
+                load_v_pair(1);
+                if constexpr (!std::is_same_v<RefillV, cute::tuple<>>) { refill_v(); }
+            } else { add_buf(cur ^ 1, prev_m, prev_mn, 4); }
+            prev_m = m; prev_mn = n;
+            ++step;
         }
     }
-    add_buf((step - 1) & 1, prev_m, prev_mn);
+    add_buf((step - 1) & 1, prev_m, prev_mn, 0);
+    add_buf((step - 1) & 1, prev_m, prev_mn, 4);
     }
 #else
     (void)acc; (void)smem_p; (void)smem_v; (void)stage; (void)warp_idx; (void)tiled_mma; (void)load_v_np; (void)p_base;

@@ -514,6 +514,43 @@ struct Softmax {
 #endif
 
 
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
+    template<bool Check_inf, typename TensorS>
+    __forceinline__ __device__ void prepare_masked_fp8_logits(TensorS &acc_s) {
+        static_assert(Max_offset == 8);
+        Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+        #pragma unroll
+        for (int row = 0; row < kNRows; ++row) {
+            float const max_scaled = Check_inf && row_max(row) == -INFINITY
+                ? 0.f : row_max(row) * softmax_scale_log2 - float(Max_offset);
+            #pragma unroll
+            for (int n = 0; n < size<1>(scores); ++n) {
+                scores(row, n) = scores(row, n) * softmax_scale_log2 - max_scaled;
+            }
+        }
+    }
+
+    template<typename TensorO, typename PackP>
+    __forceinline__ __device__ void masked_fp8_pack_rescale_o_nsplit(
+            TensorO &acc_o, const float* scale_smem, PackP const& pack_p) {
+        Tensor output = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
+        constexpr int OutputRows = decltype(size<0>(output))::value;
+        int const p = (threadIdx.x % 32) / 4;
+        float scales[OutputRows];
+        #pragma unroll
+        for (int row = 0; row < OutputRows; ++row) {
+            scales[row] = scale_smem[16 * (row / 2) + p + 8 * (row % 2)];
+        }
+        __ppu_sched_bound();
+        pack_p();
+        #pragma unroll
+        for (int row = 0; row < OutputRows; ++row) {
+            #pragma unroll
+            for (int n = 0; n < size<1>(output); ++n) { output(row, n) *= scales[row]; }
+        }
+    }
+#endif
+
 #ifdef USE_PPU
     // N-split O warps own column slabs, so their row scales come from
     // the QK warps through shared memory. The caller publishes these scales

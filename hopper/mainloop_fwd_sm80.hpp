@@ -1313,7 +1313,7 @@ struct CollectiveMainloopFwdSm80 {
     // Dedicated FP8 Group4Prefix M64 (4-way N-split, M=64, N=64, W=4, S=2, 64 KB TSM = 4 CTAs/CU):
     // - Streamed Q from smem_q (2-slot ping-pong, frees 32 permanent VRegs -> 0 B stack)
     // - Warp-XOR K-atom rotation + 6-slot K prefetch ring
-    // - Interleaved Softmax (32x SFU exp2f) + O-Rescale (128x VALU mul) + packed f16x2 tree row_sum
+    // - SFU exp2f and packed E4M3 row sums; skip O rescale when all warp scales are one.
     // - Ping-pong buf[2][8] per-N64 FP32 promotion (0 B stack, 0 v.lop3, bit-exact IEEE FP32 add)
     template <typename SharedStorage, typename FrgTensorO, typename Softmax>
     CUTLASS_DEVICE bool
@@ -1338,7 +1338,7 @@ struct CollectiveMainloopFwdSm80 {
         int const n_block_max = (seqlen_k + 63) >> 6;
 
         int const warp_idx = __ppu_read_firstlane(thread_idx >> 5);
-        int const k_xor = __ppu_read_firstlane(warp_idx & 7);
+        int const k_xor = warp_idx & 3;
 
         auto* const sK_raw = shared_storage.tensors.mainloop.smem_k.data();
         auto* const sV_raw = shared_storage.tensors.mainloop.smem_v.data();
@@ -1392,46 +1392,34 @@ struct CollectiveMainloopFwdSm80 {
         uint64_t const k_row_bytes = uint64_t(get<0>(params.stride_K));
         uint64_t const v_row_bytes = uint64_t(get<0>(params.stride_V));
 
-        auto load_tokens = [&](int n_blk, int (&toks)[4], bool mask_tail) {
-            int const row_in_pass = thread_idx >> 3;
-            int const base_row = n_blk * 64 + row_in_pass;
+        int const kv_row = thread_idx >> 2;
+        int const kv_col = thread_idx & 3;
+        int const kv_swz = kv_col ^ (kv_row & 7);
+        auto load_tokens = [&](int n_blk, int (&toks)[2], bool mask_tail) {
+            int const base_row = n_blk * 64 + kv_row;
             #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                int const row = base_row + m * 16;
+            for (int m = 0; m < 2; ++m) {
+                int const row = base_row + m * 32;
                 toks[m] = (!mask_tail || row < seqlen_k) ? __ldg(pt_base + row) : -1;
             }
         };
-        auto issue_kv_masked = [&](uint64_t gmem_base, uint64_t row_bytes, int const (&toks)[4], Element* smem_stage) {
-            int const row_in_pass = thread_idx >> 3;
-            int const col_chunk = thread_idx & 7;
-            int const swz_col_off = col_chunk ^ (row_in_pass & 7);
-            char* const dst_base = reinterpret_cast<char*>(smem_stage) + ((row_in_pass * 8 + swz_col_off) << 4);
+        auto issue_kv = [&](auto masked, uint64_t gmem_base, uint64_t row_bytes, int const (&toks)[2], Element* smem_stage) {
+            char* const dst_base = reinterpret_cast<char*>(smem_stage) + kv_row * 128;
             #pragma unroll
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < 2; ++m) {
                 int const tok = toks[m];
-                bool const valid = (tok != -1);
-                uint64_t const row_ptr = gmem_base + uint64_t(uint32_t(valid ? tok : 0)) * row_bytes + uint64_t(col_chunk << 4);
+                bool const valid = !decltype(masked)::value || tok != -1;
+                uint64_t const row_ptr = gmem_base + uint64_t(uint32_t(valid ? tok : 0)) * row_bytes + uint64_t(kv_col << 4);
                 #pragma unroll
-                for (int k = 0; k < 2; ++k) {
-                    auto const* src = reinterpret_cast<cute::uint128_t const*>(row_ptr + uint64_t(k * 128));
-                    auto& dst = *reinterpret_cast<cute::uint128_t*>(dst_base + m * 2048 + k * 8192);
-                    cute::PPU_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint128_t>::copy(*src, dst, valid);
-                }
-            }
-        };
-        auto issue_kv_unmasked = [&](uint64_t gmem_base, uint64_t row_bytes, int const (&toks)[4], Element* smem_stage) {
-            int const row_in_pass = thread_idx >> 3;
-            int const col_chunk = thread_idx & 7;
-            int const swz_col_off = col_chunk ^ (row_in_pass & 7);
-            char* const dst_base = reinterpret_cast<char*>(smem_stage) + ((row_in_pass * 8 + swz_col_off) << 4);
-            #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                uint64_t const row_ptr = gmem_base + uint64_t(uint32_t(toks[m])) * row_bytes + uint64_t(col_chunk << 4);
-                #pragma unroll
-                for (int k = 0; k < 2; ++k) {
-                    auto const* src = reinterpret_cast<cute::uint128_t const*>(row_ptr + uint64_t(k * 128));
-                    auto& dst = *reinterpret_cast<cute::uint128_t*>(dst_base + m * 2048 + k * 8192);
-                    cute::PPU_CP_ASYNC_CACHEALWAYS<cute::uint128_t>::copy(*src, dst);
+                for (int k = 0; k < 4; ++k) {
+                    int const dst_offset = m * 4096 + (k >> 1) * 8192 + ((kv_swz ^ ((k & 1) * 4)) << 4);
+                    auto const* src = reinterpret_cast<cute::uint128_t const*>(row_ptr + uint64_t(k * 64));
+                    auto& dst = *reinterpret_cast<cute::uint128_t*>(dst_base + dst_offset);
+                    if constexpr (decltype(masked)::value) {
+                        cute::PPU_CP_ASYNC_CACHEALWAYS_ZFILL<cute::uint128_t>::copy(*src, dst, valid);
+                    } else {
+                        cute::PPU_CP_ASYNC_CACHEALWAYS<cute::uint128_t>::copy(*src, dst);
+                    }
                 }
             }
         };
@@ -1467,19 +1455,18 @@ struct CollectiveMainloopFwdSm80 {
             }
             cute::cp_async_fence();
         }
-        int tok_next[4];
+        int tok_next[2];
         load_tokens(n_block_max - 1, tok_next, !use_union_bitmask);
-        issue_kv_masked(k_gmem_base, k_row_bytes, tok_next, sK_raw);
+        issue_kv(cute::true_type{}, k_gmem_base, k_row_bytes, tok_next, sK_raw);
         cute::cp_async_fence();
 
-        flash::cp_async_wait<0>();
-        __ppu_barrier_sync(0, 128, 1u);
-
-        issue_kv_masked(v_gmem_base, v_row_bytes, tok_next, sV_raw);
+        issue_kv(cute::true_type{}, v_gmem_base, v_row_bytes, tok_next, sV_raw);
         cute::cp_async_fence();
+        flash::cp_async_wait<1>();
+        __syncthreads();
         if (n_block_max - 2 >= 0) {
             load_tokens(n_block_max - 2, tok_next, false);
-            issue_kv_unmasked(k_gmem_base, k_row_bytes, tok_next, sK_raw + 16384);
+            issue_kv(cute::false_type{}, k_gmem_base, k_row_bytes, tok_next, sK_raw + 16384);
         }
         cute::cp_async_fence();
 
@@ -1489,56 +1476,77 @@ struct CollectiveMainloopFwdSm80 {
         int const v_cube = __ppu_read_firstlane((warp_idx * 64) >> 7);
         int const v_w0_16 = __ppu_read_firstlane(((warp_idx * 64) & 127) >> 4);
         float const scale = softmax.softmax_scale_log2;
-        int const mask_thresh = __ppu_read_firstlane(union_mask_base != nullptr ? partial_n64 : n_block_max);
-
-        auto apply_mask_n64 = [&](float (&s_reg)[4][8], int n_block) {
-            int const q_lane = thread_idx & 3;
-            uint32_t m_lo0, m_hi0, m_lo1, m_hi1;
-            if (union_mask_base != nullptr) {
-                uint32_t const* const bm_lo = union_mask_base + int64_t(2 * n_block) * mask_group_words;
-                uint32_t const* const bm_hi = bm_lo + mask_group_words;
-                m_lo0 = (r0_valid >= 0) ? __ldg(bm_lo + r0_valid) : 0u;
-                m_hi0 = (r0_valid >= 0) ? __ldg(bm_hi + r0_valid) : 0u;
-                m_lo1 = (r1_valid >= 0) ? __ldg(bm_lo + r1_valid) : 0u;
-                m_hi1 = (r1_valid >= 0) ? __ldg(bm_hi + r1_valid) : 0u;
+        bool const uniform_q = gqa == 16;
+        bool const two_q = gqa == 12;
+        // For GQA12 the 16 packed rows always span q_a and q_a + 1.
+        int const q_a = __ppu_read_firstlane(two_q ? warp_idx * 4 / 3 : 0);
+        int const q_b = __ppu_read_firstlane(q_a + 1);
+        // Padded QK rows are not stored, but every warp still participates in N-split PV.
+        bool const warp_has_q = warp_idx * 16 < seqlen_q * gqa;
+        int len0 = 0, len1 = 0;
+        int prefix_full_n64 = 0;
+        if (union_mask_base == nullptr && warp_has_q) {
+            if (uniform_q) {
+                len0 = len1 = __ppu_read_firstlane(__ldg(prefix_selected + offset_q + warp_idx));
+                prefix_full_n64 = len0 >> 6;
             } else {
-                int const len0 = (r0_valid >= 0) ? __ldg(prefix_selected + offset_q + r0_valid) : 0;
-                int const len1 = (r1_valid >= 0) ? __ldg(prefix_selected + offset_q + r1_valid) : 0;
-                int const base_col = n_block * 64;
-                int const d0 = max(0, min(64, len0 - base_col));
-                int const d1 = max(0, min(64, len1 - base_col));
-                uint64_t const mk0 = (d0 >= 64) ? ~0ULL : ((1ULL << d0) - 1ULL);
-                uint64_t const mk1 = (d1 >= 64) ? ~0ULL : ((1ULL << d1) - 1ULL);
-                m_lo0 = uint32_t(mk0); m_hi0 = uint32_t(mk0 >> 32);
-                m_lo1 = uint32_t(mk1); m_hi1 = uint32_t(mk1 >> 32);
+                len0 = r0_valid >= 0 ? __ldg(prefix_selected + offset_q + r0_valid) : 0;
+                len1 = r1_valid >= 0 ? __ldg(prefix_selected + offset_q + r1_valid) : 0;
+                // The four adjacent lanes for each pair of rows have identical lengths.
+                int min_len = min(len0, len1);
+                min_len = min(min_len, __shfl_xor_sync(0xffffffffu, min_len, 4));
+                min_len = min(min_len, __shfl_xor_sync(0xffffffffu, min_len, 8));
+                min_len = min(min_len, __shfl_xor_sync(0xffffffffu, min_len, 16));
+                prefix_full_n64 = __ppu_read_firstlane(min_len) >> 6;
             }
-            int const col_shift = q_lane * 2;
-            uint32_t const s0_lo = m_lo0 >> col_shift;
-            uint32_t const s0_hi = m_hi0 >> col_shift;
-            uint32_t const s1_lo = m_lo1 >> col_shift;
-            uint32_t const s1_hi = m_hi1 >> col_shift;
+        }
+
+        auto apply_mask_n32 = [&](float (&s_reg)[4][8], auto half, uint32_t m0, uint32_t m1) {
+            int const col_shift = (thread_idx & 3) * 2;
+            uint32_t const s0 = m0 >> col_shift;
+            uint32_t const s1 = m1 >> col_shift;
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 int const b0 = nt * 16;
                 int const b1 = b0 + 8;
-                s_reg[nt][0] = (s0_lo & (1u << (b0 + 0))) ? s_reg[nt][0] : -INFINITY;
-                s_reg[nt][1] = (s0_lo & (1u << (b0 + 1))) ? s_reg[nt][1] : -INFINITY;
-                s_reg[nt][4] = (s0_lo & (1u << (b1 + 0))) ? s_reg[nt][4] : -INFINITY;
-                s_reg[nt][5] = (s0_lo & (1u << (b1 + 1))) ? s_reg[nt][5] : -INFINITY;
-                s_reg[nt][2] = (s1_lo & (1u << (b0 + 0))) ? s_reg[nt][2] : -INFINITY;
-                s_reg[nt][3] = (s1_lo & (1u << (b0 + 1))) ? s_reg[nt][3] : -INFINITY;
-                s_reg[nt][6] = (s1_lo & (1u << (b1 + 0))) ? s_reg[nt][6] : -INFINITY;
-                s_reg[nt][7] = (s1_lo & (1u << (b1 + 1))) ? s_reg[nt][7] : -INFINITY;
-
-                s_reg[nt + 2][0] = (s0_hi & (1u << (b0 + 0))) ? s_reg[nt + 2][0] : -INFINITY;
-                s_reg[nt + 2][1] = (s0_hi & (1u << (b0 + 1))) ? s_reg[nt + 2][1] : -INFINITY;
-                s_reg[nt + 2][4] = (s0_hi & (1u << (b1 + 0))) ? s_reg[nt + 2][4] : -INFINITY;
-                s_reg[nt + 2][5] = (s0_hi & (1u << (b1 + 1))) ? s_reg[nt + 2][5] : -INFINITY;
-                s_reg[nt + 2][2] = (s1_hi & (1u << (b0 + 0))) ? s_reg[nt + 2][2] : -INFINITY;
-                s_reg[nt + 2][3] = (s1_hi & (1u << (b0 + 1))) ? s_reg[nt + 2][3] : -INFINITY;
-                s_reg[nt + 2][6] = (s1_hi & (1u << (b1 + 0))) ? s_reg[nt + 2][6] : -INFINITY;
-                s_reg[nt + 2][7] = (s1_hi & (1u << (b1 + 1))) ? s_reg[nt + 2][7] : -INFINITY;
+                auto& s = s_reg[decltype(half)::value * 2 + nt];
+                s[0] = (s0 & (1u << (b0 + 0))) ? s[0] : -INFINITY;
+                s[1] = (s0 & (1u << (b0 + 1))) ? s[1] : -INFINITY;
+                s[4] = (s0 & (1u << (b1 + 0))) ? s[4] : -INFINITY;
+                s[5] = (s0 & (1u << (b1 + 1))) ? s[5] : -INFINITY;
+                s[2] = (s1 & (1u << (b0 + 0))) ? s[2] : -INFINITY;
+                s[3] = (s1 & (1u << (b0 + 1))) ? s[3] : -INFINITY;
+                s[6] = (s1 & (1u << (b1 + 0))) ? s[6] : -INFINITY;
+                s[7] = (s1 & (1u << (b1 + 1))) ? s[7] : -INFINITY;
             }
+        };
+        auto quad_uniform = [](uint32_t mask) {
+            // The union bitmap can also contain arbitrary per-token masks.
+            return mask == ((mask & 0x11111111u) * 15u);
+        };
+        auto apply_quad_mask_n32 = [](float (&s_reg)[4][8], auto half, uint32_t m0, uint32_t m1, int q_lane) {
+            int const shift = 2 * (q_lane & 2);
+            uint32_t const bits0 = m0 >> shift;
+            uint32_t const bits1 = m1 >> shift;
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                auto& s = s_reg[decltype(half)::value * 2 + nt];
+                bool const b00 = bits0 & (1u << (16 * nt));
+                bool const b10 = bits1 & (1u << (16 * nt));
+                bool const b08 = bits0 & (1u << (16 * nt + 8));
+                bool const b18 = bits1 & (1u << (16 * nt + 8));
+                s[0] = b00 ? s[0] : -INFINITY;
+                s[1] = b00 ? s[1] : -INFINITY;
+                s[2] = b10 ? s[2] : -INFINITY;
+                s[3] = b10 ? s[3] : -INFINITY;
+                s[4] = b08 ? s[4] : -INFINITY;
+                s[5] = b08 ? s[5] : -INFINITY;
+                s[6] = b18 ? s[6] : -INFINITY;
+                s[7] = b18 ? s[7] : -INFINITY;
+            }
+        };
+        auto prefix_mask_n32 = [](int d) -> uint32_t {
+            return d <= 0 ? 0u : ~0u >> max(0, 32 - d);
         };
 
         int n_block = n_block_max - 1;
@@ -1550,29 +1558,53 @@ struct CollectiveMainloopFwdSm80 {
             int const lane = thread_idx & 31;
             int const p = lane >> 2;
             int const q = lane & 3;
+            bool const needs_mask = warp_has_q && (union_mask_base == nullptr ? n_block >= prefix_full_n64
+                : n_block < partial_n64 || (first_needs_umask && n_block == n_block_max - 1));
+            // Keep scalar words separate from lane-varying words so scalar waits can follow QK.
+            uint32_t lo = 0, hi = 0, lo_b = 0, hi_b = 0;
+            uint32_t m_lo0 = 0, m_hi0 = 0, m_lo1 = 0, m_hi1 = 0;
+            if (union_mask_base != nullptr && needs_mask) {
+                uint32_t const* const bm_lo = union_mask_base + int64_t(2 * n_block) * mask_group_words;
+                uint32_t const* const bm_hi = bm_lo + mask_group_words;
+                if (uniform_q) {
+                    lo = __ppu_read_firstlane(__ldg(bm_lo + warp_idx));
+                    hi = __ppu_read_firstlane(__ldg(bm_hi + warp_idx));
+                } else if (two_q) {
+                    lo = __ppu_read_firstlane(__ldg(bm_lo + q_a));
+                    hi = __ppu_read_firstlane(__ldg(bm_hi + q_a));
+                    if (q_b < seqlen_q) {
+                        lo_b = __ppu_read_firstlane(__ldg(bm_lo + q_b));
+                        hi_b = __ppu_read_firstlane(__ldg(bm_hi + q_b));
+                    }
+                } else {
+                    m_lo0 = r0_valid >= 0 ? __ldg(bm_lo + r0_valid) : 0u;
+                    m_hi0 = r0_valid >= 0 ? __ldg(bm_hi + r0_valid) : 0u;
+                    m_lo1 = r1_valid >= 0 ? __ldg(bm_lo + r1_valid) : 0u;
+                    m_hi1 = r1_valid >= 0 ? __ldg(bm_hi + r1_valid) : 0u;
+                }
+            }
 
             // 1) QK GEMM: streamed Q (2-slot ping-pong) + warp-XOR K-atom rotation + 6-slot K ring.
             float s_reg[4][8];
             int const k_st_16 = __ppu_read_firstlane(k_cur_16 + st * 1024);
             {
+                constexpr int k_slots = 4;
                 uint32_t q_buf[2][4];
-                uint32_t k_ring[6][4];
+                uint32_t k_ring[k_slots][4];
                 auto load_q_step = [&](int step) {
-                    int const k_rot = step ^ k_xor;
-                    int const addr = __ppu_read_firstlane(q_base_16 + (k_rot >> 2) * 512 + (k_rot & 3) * 2);
+                    int const addr = __ppu_read_firstlane(q_base_16 + (step >> 2) * 512 + ((step & 3) ^ k_xor) * 2);
                     cute::PPU0015_TSM_LD_SWZL_IMPL<Element, false>()(reinterpret_cast<int*>(q_buf[step & 1]), addr, 1, 64, 0);
                 };
                 auto load_k = [&](int idx) {
                     int const step = idx >> 2;
                     int const nt = idx & 3;
-                    int const k_rot = step ^ k_xor;
-                    int const addr = __ppu_read_firstlane(k_st_16 + (k_rot >> 2) * 512 + (k_rot & 3) * 2 + nt * 128);
-                    cute::PPU0015_TSM_LD_SWZL_IMPL<Element, false>()(reinterpret_cast<int*>(k_ring[idx % 6]), addr, 64, 1, 0);
+                    int const addr = __ppu_read_firstlane(k_st_16 + (step >> 2) * 512 + ((step & 3) ^ k_xor) * 2 + nt * 128);
+                    cute::PPU0015_TSM_LD_SWZL_IMPL<Element, false>()(reinterpret_cast<int*>(k_ring[idx % k_slots]), addr, 64, 1, 0);
                 };
                 #pragma hggc mmatiestrictly
                 {
                     load_q_step(0);
-                    cute::for_each(cute::make_int_sequence<6>{}, [&](auto i_c) { load_k(decltype(i_c)::value); });
+                    cute::for_each(cute::make_int_sequence<k_slots>{}, [&](auto i_c) { load_k(decltype(i_c)::value); });
                     __ppu_sched_bound();
                     cute::for_each(cute::make_int_sequence<32>{}, [&](auto idx_c) {
                         constexpr int idx = decltype(idx_c)::value;
@@ -1580,18 +1612,57 @@ struct CollectiveMainloopFwdSm80 {
                         constexpr int nt = idx & 3;
                         if constexpr (nt == 0 && step + 1 < 8) { load_q_step(step + 1); }
                         if constexpr (step == 0) {
-                            flash::qsa_fp8_qk_mma_zero(s_reg[nt], q_buf[0], k_ring[idx % 6]);
+                            flash::qsa_fp8_qk_mma_zero(s_reg[nt], q_buf[0], k_ring[idx % k_slots]);
                         } else {
-                            flash::qsa_fp8_qk_mma_acc(s_reg[nt], q_buf[step & 1], k_ring[idx % 6]);
+                            flash::qsa_fp8_qk_mma_acc(s_reg[nt], q_buf[step & 1], k_ring[idx % k_slots]);
                         }
-                        if constexpr (idx + 6 < 32) { load_k(idx + 6); }
+                        if constexpr (idx + k_slots < 32) { load_k(idx + k_slots); }
                     });
                 }
             }
 
-            // 2) Scalar-guarded branchless masking + Online Softmax + packed f16x2 tree row_sum.
-            if (n_block < mask_thresh || (first_needs_umask && n_block == n_block_max - 1)) {
-                apply_mask_n64(s_reg, n_block);
+            // 2) Score masking + online softmax + packed f16x2 tree row_sum.
+            if (needs_mask) {
+                if (uniform_q && union_mask_base != nullptr) {
+                    if (lo != ~0u) {
+                        if (quad_uniform(lo)) { apply_quad_mask_n32(s_reg, Int<0>{}, lo, lo, q); }
+                        else { apply_mask_n32(s_reg, Int<0>{}, lo, lo); }
+                    }
+                    if (hi != ~0u) {
+                        if (quad_uniform(hi)) { apply_quad_mask_n32(s_reg, Int<1>{}, hi, hi, q); }
+                        else { apply_mask_n32(s_reg, Int<1>{}, hi, hi); }
+                    }
+                } else if (two_q && union_mask_base != nullptr) {
+                    bool const a0 = r0_valid == q_a;
+                    bool const a1 = r1_valid == q_a;
+                    if ((lo & lo_b) != ~0u) {
+                        uint32_t const m0 = a0 ? lo : lo_b, m1 = a1 ? lo : lo_b;
+                        if (quad_uniform(lo) && quad_uniform(lo_b)) {
+                            apply_quad_mask_n32(s_reg, Int<0>{}, m0, m1, q);
+                        } else { apply_mask_n32(s_reg, Int<0>{}, m0, m1); }
+                    }
+                    if ((hi & hi_b) != ~0u) {
+                        uint32_t const m0 = a0 ? hi : hi_b, m1 = a1 ? hi : hi_b;
+                        if (quad_uniform(hi) && quad_uniform(hi_b)) {
+                            apply_quad_mask_n32(s_reg, Int<1>{}, m0, m1, q);
+                        } else { apply_mask_n32(s_reg, Int<1>{}, m0, m1); }
+                    }
+                } else {
+                    if (union_mask_base == nullptr) {
+                        int const d0 = len0 - n_block * 64;
+                        int const d1 = len1 - n_block * 64;
+                        m_lo0 = prefix_mask_n32(d0);
+                        m_hi0 = prefix_mask_n32(d0 - 32);
+                        m_lo1 = prefix_mask_n32(d1);
+                        m_hi1 = prefix_mask_n32(d1 - 32);
+                    }
+                    if (!__all_sync(0xffffffffu, (m_lo0 & m_lo1) == ~0u)) {
+                        apply_mask_n32(s_reg, Int<0>{}, m_lo0, m_lo1);
+                    }
+                    if (!__all_sync(0xffffffffu, (m_hi0 & m_hi1) == ~0u)) {
+                        apply_mask_n32(s_reg, Int<1>{}, m_hi0, m_hi1);
+                    }
+                }
             }
 
             float mx0 = fmaxf(fmaxf(s_reg[0][0], s_reg[0][1]), fmaxf(s_reg[0][4], s_reg[0][5]));
@@ -1627,24 +1698,6 @@ struct CollectiveMainloopFwdSm80 {
             float const max_sc0 = (new0 == -INFINITY) ? 0.f : (new0 * scale - 8.f);
             float const max_sc1 = (new1 == -INFINITY) ? 0.f : (new1 * scale - 8.f);
 
-            __syncthreads();
-            char* const bcast = reinterpret_cast<char*>(sK_raw) + st * 16384;
-            if (q == 0) {
-                float* const sc_ptr = reinterpret_cast<float*>(bcast + 4096);
-                sc_ptr[warp_idx * 16 + p] = sc0;
-                sc_ptr[warp_idx * 16 + p + 8] = sc1;
-            }
-            __syncthreads();
-
-            float const* const sc_smem = reinterpret_cast<float const*>(bcast + 4096);
-            float sc_even[4], sc_odd[4];
-            #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                sc_even[m] = sc_smem[16 * m + p];
-                sc_odd[m]  = sc_smem[16 * m + p + 8];
-            }
-            __ppu_sched_bound();
-
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 s_reg[nt][0] = s_reg[nt][0] * scale - max_sc0;
@@ -1656,23 +1709,6 @@ struct CollectiveMainloopFwdSm80 {
                 s_reg[nt][6] = s_reg[nt][6] * scale - max_sc1;
                 s_reg[nt][7] = s_reg[nt][7] * scale - max_sc1;
             }
-            #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) { s_reg[nt][c] = exp2f(s_reg[nt][c]); }
-            }
-            #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                #pragma unroll
-                for (int mn = 0; mn < 4; ++mn) {
-                    tOrO(0, m, mn) *= sc_even[m]; tOrO(1, m, mn) *= sc_even[m];
-                    tOrO(2, m, mn) *= sc_odd[m];  tOrO(3, m, mn) *= sc_odd[m];
-                    tOrO(4, m, mn) *= sc_even[m]; tOrO(5, m, mn) *= sc_even[m];
-                    tOrO(6, m, mn) *= sc_odd[m];  tOrO(7, m, mn) *= sc_odd[m];
-                }
-            }
-            __ppu_sched_bound();
-
             uint4 p_pack[2];
             __half2 ps0[4], ps1[4];
             #pragma unroll
@@ -1682,9 +1718,11 @@ struct CollectiveMainloopFwdSm80 {
                 for (int sub = 0; sub < 2; ++sub) {
                     int const nt = 2 * mk + sub;
                     u[2 * sub + 0] = flash::qsa_fp8_cvt_e4m3x4_f16sum(
-                        s_reg[nt][0], s_reg[nt][1], s_reg[nt][4], s_reg[nt][5], ps0[nt]);
+                        exp2f(s_reg[nt][0]), exp2f(s_reg[nt][1]),
+                        exp2f(s_reg[nt][4]), exp2f(s_reg[nt][5]), ps0[nt]);
                     u[2 * sub + 1] = flash::qsa_fp8_cvt_e4m3x4_f16sum(
-                        s_reg[nt][2], s_reg[nt][3], s_reg[nt][6], s_reg[nt][7], ps1[nt]);
+                        exp2f(s_reg[nt][2]), exp2f(s_reg[nt][3]),
+                        exp2f(s_reg[nt][6]), exp2f(s_reg[nt][7]), ps1[nt]);
                 }
                 p_pack[mk] = make_uint4(u[0], u[1], u[2], u[3]);
             }
@@ -1697,25 +1735,61 @@ struct CollectiveMainloopFwdSm80 {
                 softmax.row_sum(1) = softmax.row_sum(1) * sc1 + (f1.x + f1.y);
             }
 
+            // Retire QK reads before reusing this K stage for P and scales.
+            char* const bcast = reinterpret_cast<char*>(sK_raw) + st * 16384;
+            __syncthreads();
+            float* const scales = reinterpret_cast<float*>(bcast + 4096);
+            int* const scale_flags = reinterpret_cast<int*>(scales + 64);
+            bool const warp_rescale = __any_sync(0xffffffffu, sc0 != 1.f || sc1 != 1.f);
+            if (lane == 0) { scale_flags[warp_idx] = warp_rescale; }
+            if (warp_rescale && q == 0) {
+                scales[warp_idx * 16 + p] = sc0;
+                scales[warp_idx * 16 + p + 8] = sc1;
+            }
             *reinterpret_cast<uint4*>(bcast + (warp_idx * 2 + 0) * 512 + lane * 16) = p_pack[0];
             *reinterpret_cast<uint4*>(bcast + (warp_idx * 2 + 1) * 512 + lane * 16) = p_pack[1];
             flash::cp_async_wait<1>();
             __syncthreads();
 
-            // 3) Branch-free PV GEMM: scalar BB fence + ping-pong buf[2][8] (0 B stack, 0 v.lop3).
+            if (__any_sync(0xffffffffu, scale_flags[q] != 0)) {
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (scale_flags[m] == 0) { continue; }
+                    float const ev = scales[16 * m + p];
+                    float const od = scales[16 * m + p + 8];
+                    #pragma unroll
+                    for (int mn = 0; mn < 4; ++mn) {
+                        tOrO(0, m, mn) *= ev; tOrO(1, m, mn) *= ev;
+                        tOrO(2, m, mn) *= od; tOrO(3, m, mn) *= od;
+                        tOrO(4, m, mn) *= ev; tOrO(5, m, mn) *= ev;
+                        tOrO(6, m, mn) *= od; tOrO(7, m, mn) *= od;
+                    }
+                }
+            }
+            int tok_k2[2];
+            bool const has_k2 = n_block >= 2;
+            if (has_k2) {
+                load_tokens(n_block - 2, tok_k2, false);
+            }
+            auto refill_v = [&] {
+                flash::cp_async_wait<0>();
+                __syncthreads();
+                if (n_block > 0) {
+                    issue_kv(cute::false_type{}, v_gmem_base, v_row_bytes, tok_next, sV_raw);
+                }
+                cute::cp_async_fence();
+            };
             if (__builtin_expect(get<1>(params.shape_rotary) == 0, 1)) {
                 int const v_col0_16 = __ppu_read_firstlane(v_cur_16 + v_cube * 512 + v_w0_16);
-                flash::qsa_fp8_pv_pp_inter_0stack(tOrO, bcast, v_col0_16, lane);
+                flash::qsa_fp8_pv_pp_inter_0stack(tOrO, bcast, v_col0_16, lane, refill_v);
+            } else {
+                refill_v();
             }
-            flash::cp_async_wait<0>();
             __syncthreads();
-            if (n_block - 1 >= 0) {
-                issue_kv_unmasked(v_gmem_base, v_row_bytes, tok_next, sV_raw);
-            }
-            cute::cp_async_fence();
-            if (n_block - 2 >= 0) {
-                load_tokens(n_block - 2, tok_next, false);
-                issue_kv_unmasked(k_gmem_base, k_row_bytes, tok_next, sK_raw + st * 16384);
+            if (has_k2) {
+                issue_kv(cute::false_type{}, k_gmem_base, k_row_bytes, tok_k2, sK_raw + st * 16384);
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) { tok_next[m] = tok_k2[m]; }
             }
             cute::cp_async_fence();
             st = nst;
@@ -2073,14 +2147,17 @@ struct CollectiveMainloopFwdSm80 {
         int bm_off0 = -1;
         int bm_off1 = -1;
         bool warp_any_bm = false;
+        bool scalar_bm = false;
         if constexpr (QsaConfig::Bitmask) {
             auto const* rows = reinterpret_cast<int32_t const*>(params.ptr_rotary_cos);
             if constexpr (Fp8MaskedM64) {
                 if (params.ptr_K_new != nullptr) {
                     int const gqa = params.qhead_per_khead_divmod.divisor;
-                    if (gqa >= 8) {
+                    // GQA12 warp starts are aligned to four packed rows, so 16 heads span at most two tokens.
+                    scalar_bm = (gqa & 7) == 0 || gqa == 12;
+                    if (scalar_bm) {
                         int const m_base = m_block * kBlockM + (thread_idx >> 5) * 16;
-                        int const r0 = params.qhead_per_khead_divmod.divide(m_base);
+                        int const r0 = gqa == 16 ? m_base >> 4 : params.qhead_per_khead_divmod.divide(m_base);
                         int const r1 = r0 + 1;
                         int const split = r1 * gqa - m_base;
                         sreg_bm_offset = __ppu_read_firstlane(r0 < seqlen_q
@@ -2088,6 +2165,7 @@ struct CollectiveMainloopFwdSm80 {
                         sreg_bm_offset1 = __ppu_read_firstlane((split < 16 && r1 < seqlen_q)
                             ? __ldg(rows + seqlen_info.offset_q + r1) : -1);
                         sreg_bm_split = __ppu_read_firstlane(split);
+                        warp_any_bm = sreg_bm_offset >= 0 || sreg_bm_offset1 >= 0;
                     } else {
                         int const m0 = m_block * kBlockM + (thread_idx >> 5) * 16 + ((thread_idx & 31) >> 2);
                         int const r0 = params.qhead_per_khead_divmod.divide(m0);
@@ -2245,10 +2323,14 @@ struct CollectiveMainloopFwdSm80 {
         struct Fp8MaskedActiveState {
             uint64_t rem_lo, rem_hi;
             int next_blk, k_next_blk;
+            int dense_next;
         };
         std::conditional_t<Fp8MaskedM64, Fp8MaskedActiveState, EmptyActiveState> active_state{};
         auto pop_next_active = [&]() -> int {
             if constexpr (Fp8MaskedM64) {
+                if (params.ptr_K_new == nullptr) {
+                    return active_state.dense_next >= n_block_min ? active_state.dense_next-- : -1;
+                }
                 int res = -1;
                 if (active_state.rem_hi) {
                     int const p = 127 - __clzll(active_state.rem_hi);
@@ -2297,17 +2379,7 @@ struct CollectiveMainloopFwdSm80 {
                 active_state.rem_hi = (uint64_t(w3) << 32) | uint64_t(w2);
                 __ppu_barrier_sync(0, 128, 1u);
             } else {
-                // Dense causal mode (ptr_K_new == nullptr, n_block_max <= 128):
-                // seed rem_lo/rem_hi directly with [n_block_min, n_block_max) so the
-                // hot loop carries zero extra live state (0 B stack).
-                uint64_t const lo_all = (n_block_max >= 64) ? ~0ULL : ((1ULL << n_block_max) - 1ULL);
-                uint64_t const lo_cut = (n_block_min >= 64) ? ~0ULL : ((1ULL << n_block_min) - 1ULL);
-                active_state.rem_lo = lo_all & ~lo_cut;
-                int const hi_max = max(0, n_block_max - 64);
-                int const hi_min = max(0, n_block_min - 64);
-                uint64_t const hi_all = (hi_max >= 64) ? ~0ULL : ((1ULL << hi_max) - 1ULL);
-                uint64_t const hi_cut = (hi_min >= 64) ? ~0ULL : ((1ULL << hi_min) - 1ULL);
-                active_state.rem_hi = hi_all & ~hi_cut;
+                active_state.dense_next = n_block_max - 1;
             }
             n_block = pop_next_active();
             if (n_block < n_block_min) {
@@ -2802,7 +2874,6 @@ struct CollectiveMainloopFwdSm80 {
         auto load_K_next = [&] {
             int const k_next_blk = [&] {
                 if constexpr (Fp8MaskedM64) {
-                    active_state.k_next_blk = pop_next_active();
                     return active_state.k_next_blk;
                 } else {
                     return n_block - kStages;
@@ -3047,23 +3118,25 @@ struct CollectiveMainloopFwdSm80 {
             if constexpr (Is_QSA_FP8 && !Share_KV_Smem && !Fp8PvNsplit) { load_V_next(); }
             if constexpr (Is_QSA_FP8) { clear(tSrS); }
             auto qk_prefetch = [&] {
-                if constexpr (!Is_QSA_FP8) { load_V_next(); }
+                if constexpr (!Is_QSA_FP8 && (!Fp8MaskedM64 || Is_first_iter)) { load_V_next(); }
             };
             if constexpr (QsaConfig::Bitmask) {
                 auto const* masks = reinterpret_cast<uint16_t const*>(params.ptr_K_new);
                 if constexpr (Fp8MaskedM64) {
                     prefetched_bm_bits = 0xFFFFu;
                     prefetched_bm_bits1 = 0xFFFFu;
-                    if (params.qhead_per_khead_divmod.divisor >= 8) {
-                        if (sreg_bm_offset >= 0) {
-                            prefetched_bm_bits = __ppu_read_firstlane(uint32_t(__ldg(masks + sreg_bm_offset + n_block)));
+                    if (warp_any_bm) {
+                        if (scalar_bm) {
+                            if (sreg_bm_offset >= 0) {
+                                prefetched_bm_bits = __ppu_read_firstlane(uint32_t(__ldg(masks + sreg_bm_offset + n_block)));
+                            }
+                            if (sreg_bm_offset1 >= 0) {
+                                prefetched_bm_bits1 = __ppu_read_firstlane(uint32_t(__ldg(masks + sreg_bm_offset1 + n_block)));
+                            }
+                        } else {
+                            if (bm_off0 >= 0) { prefetched_bm_bits = uint32_t(__ldg(masks + bm_off0 + n_block)); }
+                            if (bm_off1 >= 0) { prefetched_bm_bits1 = uint32_t(__ldg(masks + bm_off1 + n_block)); }
                         }
-                        if (sreg_bm_offset1 >= 0) {
-                            prefetched_bm_bits1 = __ppu_read_firstlane(uint32_t(__ldg(masks + sreg_bm_offset1 + n_block)));
-                        }
-                    } else if (warp_any_bm) {
-                        if (bm_off0 >= 0) { prefetched_bm_bits = uint32_t(__ldg(masks + bm_off0 + n_block)); }
-                        if (bm_off1 >= 0) { prefetched_bm_bits1 = uint32_t(__ldg(masks + bm_off1 + n_block)); }
                     }
                 } else if constexpr (kBlockN == 32) {
                     if (sreg_bm_offset >= 0) {
@@ -3484,7 +3557,9 @@ struct CollectiveMainloopFwdSm80 {
             }();
 #endif
 #if defined(USE_PPU) && USE_AIU
-            if constexpr (Fp8PvNsplit && !Is_first_iter && !Is_QSA_FP8) {
+            if constexpr (Fp8MaskedM64) {
+                // Masked FP8 forms probabilities directly in the packed P path below.
+            } else if constexpr (Fp8PvNsplit && !Is_first_iter && !Is_QSA_FP8) {
                 char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data())
                                  + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
                 const float* scale_ptr = reinterpret_cast<const float*>(bcast_base + kBlockM * kBlockN);
@@ -3524,7 +3599,7 @@ struct CollectiveMainloopFwdSm80 {
                 }
             }
 #endif
-            if constexpr (Fp8VDirect && !Is_QSA_FP8) {
+            if constexpr (Fp8VDirect && !Is_QSA_FP8 && !Fp8MaskedM64) {
                 // perform a swap about R1/R2
                 flash::permute_Cregs_fp8(tSrS);
             }
@@ -3551,6 +3626,38 @@ struct CollectiveMainloopFwdSm80 {
                     return make_tensor(tOrP_acc.data(), make_layout(get<0>(tSrQ.layout()), get<1>(tSrS.layout()), get<2>(tSrS.layout())));
                 }
             }();
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
+            if constexpr (Fp8MaskedM64) {
+                auto pack_p = [&] {
+                    softmax.template prepare_masked_fp8_logits<Check_inf>(tSrS);
+                    flash::permute_Cregs_fp8(tSrS);
+                    Tensor packed = recast<uint32_t>(tOrP);
+                    static_assert(decltype(size(packed))::value == 8);
+                    #pragma unroll
+                    for (int row = 0; row < 2; ++row) {
+                        __half2 pairs[4];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            int const w = row + 2 * j;
+                            packed(w) = flash::qsa_fp8_cvt_e4m3x4_f16sum(
+                                exp2f(tOrP_acc(4 * w + 0)), exp2f(tOrP_acc(4 * w + 1)),
+                                exp2f(tOrP_acc(4 * w + 2)), exp2f(tOrP_acc(4 * w + 3)), pairs[j]);
+                        }
+                        auto const sum = __half22float2(__hadd2(__hadd2(pairs[0], pairs[1]), __hadd2(pairs[2], pairs[3])));
+                        if constexpr (Is_first_iter) { softmax.row_sum(row) = sum.x + sum.y; }
+                        else { softmax.row_sum(row) += sum.x + sum.y; }
+                    }
+                };
+                if constexpr (Is_first_iter) {
+                    pack_p();
+                } else {
+                    const char* bcast_base = reinterpret_cast<const char*>(shared_storage.tensors.mainloop.smem_k.data())
+                                         + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
+                    const float* scale_ptr = reinterpret_cast<const float*>(bcast_base + kBlockM * kBlockN);
+                    softmax.masked_fp8_pack_rescale_o_nsplit(tOrO, scale_ptr, pack_p);
+                }
+            } else
+#endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             if constexpr (ArchTag::kMinComputeCapability >= 89 && !Is_QSA_FP8 && !UseScheduledPv && !OverlapSoftmaxPV) { convert_type_out(tOrP_acc, tOrP); }
             // FIXME: Revisit the first-iteration rowsum dependency for D192/V192.
@@ -3694,7 +3801,7 @@ struct CollectiveMainloopFwdSm80 {
                 // from packed tOrP in the cp_async_wait shadow before the P/V barrier.
                 flash::write_P_to_smem<kBlockM, kBlockN>(bcast_base, tOrP, warp_idx);
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
-                if constexpr (Fp8UnionQsa) {
+                if constexpr (Fp8UnionQsa && !Fp8MaskedM64) {
                     softmax.template add_row_sum_from_tOrP<Is_first_iter>(tOrP);
                 }
 #endif
@@ -3705,15 +3812,38 @@ struct CollectiveMainloopFwdSm80 {
                 // slab { w*COLS + 16*ni + [0,16) | ni in [0, COLS/16) } with
                 // COLS = kHeadDimV/kNWarps (the gemm's B smem reads select
                 // this slab via j0 = warp_idx*COLS_PER_WARP + 32*np).
+                auto issue_v_refill = [&] {
+                    if constexpr (Fp8MaskedM64) {
+                        static_assert(!PagedKV && kStages == 2);
+                        active_state.k_next_blk = pop_next_active();
+                        if (active_state.k_next_blk >= n_block_min) {
+                            load_V(active_state.k_next_blk, smem_pipe_read, cute::false_type{});
+                        }
+                        cute::cp_async_fence();
+                    }
+                };
                 if constexpr (Fp8UnionQsa && !Is_first_iter) {
                     // Uniform scalar BB fence: guarantees all O-rescale FMULs and
                     // scale VRegs finish and die before ping-pong PV allocates its
                     // 16 double-buffered tile-accumulator VRegs (0 B stack).
                     if (__builtin_expect(get<1>(params.shape_rotary) == 0, 1)) {
-                        flash::gemm_rs_sm80_pv_fp8_nsplit_fp32<kBlockM, kBlockN, kHeadDimV, kBlockKGmem, kNWarps,
-                                                               (!PagedKV || PagedKVAiu), SmemLayoutV>(
-                            tOrO, bcast_base, shared_storage.tensors.mainloop.smem_v.data(),
-                            kStages > 1 ? smem_pipe_read : 0, warp_idx, tiled_mma);
+                        if constexpr (Fp8MaskedM64) {
+                            flash::gemm_rs_sm80_pv_fp8_nsplit_fp32<kBlockM, kBlockN, kHeadDimV, kBlockKGmem, kNWarps,
+                                                                   (!PagedKV || PagedKVAiu), SmemLayoutV>(
+                                tOrO, bcast_base, shared_storage.tensors.mainloop.smem_v.data(),
+                                smem_pipe_read, warp_idx, tiled_mma, [&] {
+                                    flash::cp_async_wait<0>();
+                                    sync_threads();
+                                    issue_v_refill();
+                                });
+                        } else {
+                            flash::gemm_rs_sm80_pv_fp8_nsplit_fp32<kBlockM, kBlockN, kHeadDimV, kBlockKGmem, kNWarps,
+                                                                   (!PagedKV || PagedKVAiu), SmemLayoutV>(
+                                tOrO, bcast_base, shared_storage.tensors.mainloop.smem_v.data(),
+                                kStages > 1 ? smem_pipe_read : 0, warp_idx, tiled_mma);
+                        }
+                    } else if constexpr (Fp8MaskedM64) {
+                        issue_v_refill();
                     }
                 } else {
                     flash::gemm_rs_sm80_pv_fp8_nsplit<kBlockM, kBlockN, kHeadDimV, kBlockKGmem, kNWarps,
@@ -3722,6 +3852,7 @@ struct CollectiveMainloopFwdSm80 {
                         kStages > 1 ? smem_pipe_read : 0, warp_idx, tiled_mma);
                 }
                 sync_threads();  // barrier C: all P reads done, safe for load_K_next to refill this K stage
+                if constexpr (Fp8MaskedM64 && Is_first_iter) { issue_v_refill(); }
             } else
 #endif
             if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
@@ -3807,12 +3938,13 @@ struct CollectiveMainloopFwdSm80 {
         auto apply_bitmask = [&](auto& scores, int const block) {
             if constexpr (QsaConfig::Bitmask) {
                 if constexpr (Fp8MaskedM64) {
+                    if (!warp_any_bm) { return; }
                     uint32_t const b0 = prefetched_bm_bits;
                     uint32_t const b1 = prefetched_bm_bits1;
                     if (__all_sync(0xffffffffu, (b0 & b1) == 0xFFFFu)) { return; }
                     uint32_t const shift = (thread_idx & 2) >> 1;
                     uint32_t lb0, lb1;
-                    if (params.qhead_per_khead_divmod.divisor >= 8) {
+                    if (scalar_bm) {
                         int const local_m0 = (thread_idx & 31) >> 2;
                         lb0 = ((local_m0 < sreg_bm_split) ? b0 : b1) >> shift;
                         lb1 = ((local_m0 + 8 < sreg_bm_split) ? b0 : b1) >> shift;

@@ -359,7 +359,13 @@ __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc
                 bool const diff_prev = row > 0 && descale_diff_req(p, row_to_req(row - 1), req);
                 w.descale_same[row] = diff_prev ? 1 : 0;
                 if (diff_prev) { my_descale_bits |= 1; }
-                if (loc) {
+                if (p.is_e4m3) {
+                    // A request is nonuniform iff one of its interior adjacent pairs differs.
+                    if (diff_prev && (!loc || row > location(loc,
+                        requests == 1 ? 0 : request_for_row(loc, requests, row, p.total_q), p.total_q))) {
+                        my_descale_bits |= 2;
+                    }
+                } else if (loc) {
                     int const r_loc = requests == 1 ? 0 : request_for_row(loc, requests, row, p.total_q);
                     int const ref_row = location(loc, r_loc, p.total_q);
                     if (row > ref_row && descale_diff_req(p, row_to_req(ref_row), req)) { my_descale_bits |= 2; }
@@ -1844,11 +1850,27 @@ __device__ __forceinline__ void compact_masked_segments(unsigned address) {
     }
 }
 
+constexpr int Fp8SplitFirst = 2304;
+constexpr int Fp8SplitStep = 56;
+
 __device__ __forceinline__ int compute_req_limit(
     MaskedParams const& p, int requests, int visible0, int64_t max_vis, bool high_overlap, bool med_overlap, int limit,
     bool request_suffixes = false
 ) {
-    if (p.is_e4m3) { return limit; }
+    if (p.is_e4m3) {
+        if (p.h < 12 * p.h_k) { return limit; }
+        int cutoff;
+        if (p.h == 16 * p.h_k) {
+            cutoff = p.total_q >= 4096
+                ? (high_overlap ? 2048 : (request_suffixes || med_overlap) ? 2560 : 2816)
+                : (high_overlap ? 2816 : (request_suffixes || med_overlap) ? 3328 : 3584);
+        } else if (p.h == 12 * p.h_k) {
+            cutoff = p.total_q >= 4096
+                ? (high_overlap ? 2560 : 3072)
+                : (high_overlap ? 3072 : (request_suffixes || med_overlap) ? 3840 : 4096);
+        } else { return limit; }
+        return max_vis - cutoff < 256 ? limit : min(limit, cutoff);
+    }
     // Split only after the multi-request probe, leaving other routes unchanged.
     if (request_suffixes) {
         bool const long_gqa16_suffix = p.h == 16 * p.h_k && requests > 1
@@ -1970,15 +1992,22 @@ __device__ __forceinline__ void masked_anchors_and_guard(unsigned address, bool 
         }
         int const visible0 = visible;
         int64_t const max_vis = int64_t(visible0) + (end - begin - 1);
+        bool const request_suffixes = requests > 1 && load(w.flags + 75) == 1;
         int const req_limit = compute_req_limit(p, requests, visible0, max_vis,
-            load(w.flags + 79) != 0, load(w.flags + 77) != 0, limit, requests > 1 && load(w.flags + 75) == 1);
+            load(w.flags + 79) != 0, load(w.flags + 77) != 0, limit, request_suffixes);
         if (early && eligible && max_vis > req_limit) { atomicOr(w.flags + 15, 1); }
         bool const gqa16_short = w.loc && requests == 1
             && (p.is_e4m3 ? (p.total_q >= 256)
                 : (((p.h == 16 * p.h_k && p.total_q >= (p.h_k >= 2 ? 768 : 1024))
                     || (p.h == 12 * p.h_k && p.total_q >= 768))
                    && int64_t(p.num_pages) * p.page_size <= 3584));
-        if (eligible && visible >= 2048) { eligible = (gqa16_short || p.total_q >= 2048) && max_vis <= req_limit; }
+        if (eligible && visible >= 2048) {
+            // A split request still needs its anchor to verify the masked prefix.
+            bool const fp8_prefix = p.is_e4m3 && (request_suffixes && p.h >= 12 * p.h_k
+                ? visible <= Fp8SplitFirst + 31 * Fp8SplitStep
+                : req_limit < limit && visible <= req_limit && max_vis <= limit);
+            eligible = (gqa16_short || p.total_q >= 2048) && (max_vis <= req_limit || fp8_prefix);
+        }
         bool const worth_dense = max_vis > 512 || (max_vis >= 64 && short_dense_work(p.total_q, p.h, p.h_k));
         if (p.total_q < 2048 && p.h >= 12 * p.h_k) { eligible &= worth_dense; }
         if (eligible && worth_dense) { atomicOr(w.flags + 13, 1); }
@@ -2045,48 +2074,47 @@ __device__ __forceinline__ void guard_masked(unsigned address) {
         // prefixes with the number of waves of Group4Prefix CTAs. Each
         // group needs a separate main-kernel CTA for each KV head.
         if (requests > 1 && w.loc && load(w.flags + 75) == 1) {
-            if (p.is_e4m3) {
+            if (p.is_e4m3 && p.h < 12 * p.h_k) {
                 if (!lane) { w.flags[74] = w.mask_stride * 64; }
             } else {
-            bool const paired_gqa16 = w.union_max_group == 8 && p.h == 16 * p.h_k;
-            constexpr int FirstLimit = 2560;
-            int const Step = paired_gqa16 ? 24 : 32;
-            int const cap = min(w.mask_stride * 64, FirstLimit + lane * Step);
-            int const wave = max(1, (((w.union_max_group == 4 && p.h == 16 * p.h_k) || (w.union_max_group == 5 && p.h == 12 * p.h_k)) ? 4 : 2) * int(gridDim.x) / p.h_k);
-            bool const eight = w.union_max_group == 8;
-            bool const four = w.union_max_group == 4;
-            int count = 0, work = 0;
-            for (int r = 0; r < requests; ++r) {
-                int const visible = load(mw.used_k_masked + r);
-                int const rows = load(w.loc + r + 1) - load(w.loc + r);
-                int const prefix = paired_gqa16
-                    ? masked_prefix_rows_gqa16(rows, visible, cap, w.mask_stride * 64)
-                    : visible > 0 ? min(rows, max(0, cap + 1 - visible)) : 0;
-                int const n = rows - prefix;
-                count += four ? (n + 3) / 4 : eight ? (n + 7) / 8 : (n + 4) / 5;
-                if (paired_gqa16) {
-                    // Number of causal N64 steps for full 16-query tiles. The last
-                    // tile ends at the last real query, including a partial tail.
-                    auto causal_steps = [](int z) { return ((z >> 2) + 1) * ((z >> 2) * 2 + (z & 3)); };
-                    int const first_tile = (visible + 14) >> 4;
-                    int const full_tiles = max(0, prefix - 1) >> 4;
-                    int const last_steps = prefix ? (visible + prefix + 62) >> 6 : 0;
-                    work += 1024 * (causal_steps(first_tile + full_tiles) - causal_steps(first_tile) + last_steps);
-                } else { work += prefix * (2 * visible + prefix - 1) / 2; }
-            }
-            int const target = ((count + wave - 1) / wave) * wave;
-            // Weight the last wave separately from the number of active groups.
-            float const score = four
-                ? float(work) / (p.h == 16 * p.h_k ? 2900.f : 2600.f) + 3.6f * target + 0.4f * count
-                : eight
-                ? paired_gqa16 ? float(work) / float(3340 - 112 * min(4, p.h_k)) + 6.40f * target + 1.60f * count
-                         : float(work) / 3024.f + 7.2f * target + 0.8f * count
-                : float(work) / 3232.f + 4.5f * target + 0.5f * count;
-            int winner = min(int(score), INT_MAX / 32) * 32 + lane;
-            for (int d = 16; d; d >>= 1) { winner = min(winner, __shfl_xor_sync(0xffffffffu, winner, d)); }
-            // Single-request full union and the later tile scheduler reuse
-            // this word outside the multi-request verification stage.
-            if (!lane) { w.flags[74] = min(w.mask_stride * 64, FirstLimit + (winner & 31) * Step); }
+                bool const paired_gqa16 = w.union_max_group == 8 && p.h == 16 * p.h_k;
+                int const first_limit = p.is_e4m3 ? Fp8SplitFirst : 2560;
+                int const step = p.is_e4m3 ? Fp8SplitStep : paired_gqa16 ? 24 : 32;
+                int const cap = min(w.mask_stride * 64, first_limit + lane * step);
+                bool const eight = w.union_max_group == 8;
+                bool const four = w.union_max_group == 4;
+                int count = 0, work = 0;
+                for (int r = 0; r < requests; ++r) {
+                    int const visible = load(mw.used_k_masked + r);
+                    int const rows = load(w.loc + r + 1) - load(w.loc + r);
+                    int const prefix = paired_gqa16
+                        ? masked_prefix_rows_gqa16(rows, visible, cap, w.mask_stride * 64)
+                        : visible > 0 ? min(rows, max(0, cap + 1 - visible)) : 0;
+                    int const n = rows - prefix;
+                    count += four ? (n + 3) / 4 : eight ? (n + 7) / 8 : (n + 4) / 5;
+                    if (paired_gqa16) {
+                        // Price the causal N64 steps, including the partial tail tile.
+                        auto causal_steps = [](int z) { return ((z >> 2) + 1) * ((z >> 2) * 2 + (z & 3)); };
+                        int const first_tile = (visible + 14) >> 4;
+                        int const full_tiles = max(0, prefix - 1) >> 4;
+                        int const last_steps = prefix ? (visible + prefix + 62) >> 6 : 0;
+                        work += 1024 * (causal_steps(first_tile + full_tiles) - causal_steps(first_tile) + last_steps);
+                    } else { work += prefix * (2 * visible + prefix - 1) / 2; }
+                }
+                bool const wide_wave = !p.is_e4m3 && ((four && p.h == 16 * p.h_k) || (w.union_max_group == 5 && p.h == 12 * p.h_k));
+                int const wave = max(1, (wide_wave ? 4 : 2) * int(gridDim.x) / p.h_k);
+                int const target = ((count + wave - 1) / wave) * wave;
+                // Weight the last wave separately from the number of active groups.
+                float const score = four
+                    ? float(work) / (p.is_e4m3 ? 3000.f : p.h == 16 * p.h_k ? 2900.f : 2600.f) + 3.6f * target + 0.4f * count
+                    : eight
+                    ? paired_gqa16 ? float(work) / float(3340 - 112 * min(4, p.h_k)) + 6.40f * target + 1.60f * count
+                                   : float(work) / 3024.f + 7.2f * target + 0.8f * count
+                    : float(work) / (p.is_e4m3 ? 3900.f : 3232.f) + 4.5f * target + 0.5f * count;
+                int winner = min(int(score), INT_MAX / 32) * 32 + lane;
+                for (int d = 16; d; d >>= 1) { winner = min(winner, __shfl_xor_sync(0xffffffffu, winner, d)); }
+                // Later schedulers reuse this word outside multi-request verification.
+                if (!lane) { w.flags[74] = min(w.mask_stride * 64, first_limit + (winner & 31) * step); }
             }
         }
         if (lane == 0) {
@@ -2774,7 +2802,8 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
     bool const union_window = !w.descale_grp && w.loc && w.requests == 1 && rows >= 64
         && (gqa12 || gqa16 || (w.union_max_group >= 8 && capacity > w.mask_stride * 64))
         && w.micro_mask && w.max_micro_slots >= (rows + w.union_max_group - 1) / w.union_max_group
-        && count0 >= 2048 && count0 <= 2051 && capacity > (w.params.is_e4m3 ? int64_t(w.mask_stride) * 64 : 6144LL)
+        && count0 >= 2048 && count0 <= 2051
+        && capacity > (w.params.is_e4m3 && !(gqa16 || gqa12) ? int64_t(w.mask_stride) * 64 : 6144LL)
         && capacity <= int64_t(UnionMicroSmem::BitmapWords) * 32 * 4;
     // A masked causal prefix can precede a sparse suffix in each request.
     // Probe a full pair within each request. This is only a routing hint:
@@ -2803,7 +2832,8 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
         grid.sync();
         if (load(w.flags + 75)) { return false; }
     }
-    if (union_window
+    // The newly admitted FP8 windows can still start with a dense row.
+    if (union_window && (!w.params.is_e4m3 || count0 > 2048 || capacity > int64_t(w.mask_stride) * 64)
         && load(w.selected + 1) >= 2048 && load(w.selected + rows - 1) >= 2048
         && ((count0 | load(w.selected + 1) | load(w.selected + 2) | load(w.selected + 3)) & 3)) {
         if (blockIdx.x == 0) {
@@ -3177,7 +3207,9 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         if (!load(w.flags + 11)) { w.flags[14] = 1; }
         w.flags[8] = w.flags[9] = w.flags[10] = w.flags[18] = w.flags[19] = w.flags[20] = w.flags[21] = w.flags[71] = w.flags[72] = w.flags[73] = 0;
-        w.flags[68] = 0; w.flags[69] = w.params.total_q;
+        w.flags[68] = 0;
+        // The FP8 suffix route already published this bound and can verify without another barrier.
+        if (!w.params.is_e4m3 || load(w.flags + 75) != 3) { w.flags[69] = w.params.total_q; }
         if (!keep_early) { w.flags[11] = w.flags[16] = 0; }
     }
     if (!skip_end_sync) { grid.sync(); }
@@ -5931,7 +5963,14 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
         masked.window_size_left = -1; masked.window_size_right = 0;
         if (p.is_e4m3) {
             if (has_batch_descale) { masked.seqlens_rotary = w.row_req; }
-            if (int64_t(p.num_pages) * p.page_size > 2048) {
+            if (cap > 2048 && cap <= 4096 && p.total_q <= 2048 && p.h_k == 1) {
+                // The bitmask kernel also handles dense rows (offset -1).
+                masked.qsa_any_fallback_ptr = w.flags + 8;
+                launch_masked_fp8(masked, stream);
+                CHECK_CUDA_KERNEL_LAUNCH();
+                return;
+            }
+            if (cap > 2048) {
                 launch_masked_fp8(masked, stream);
             }
             auto dense_c = masked;

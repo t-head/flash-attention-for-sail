@@ -158,10 +158,10 @@ CUTLASS_DEVICE void qsa_fp8_qk_mma_acc(
 
 // Ping-pong double-buffered per-N64 FP32 promotion for Fp8Group4PrefixM64
 // (0 B stack, 0 v.lop3, bit-exact cross-tile IEEE FP32 accumulation).
-// buf[2][8] (16 temp VRegs) ping-pongs across all 16 (np, m, h) atoms, hiding 15/16 adds.
-template <typename TensorO>
+// buf[2][8] (16 temp VRegs) ping-pongs across all 16 (m, np, h) atoms, hiding 15/16 adds.
+template <typename TensorO, typename RefillV>
 CUTLASS_DEVICE void qsa_fp8_pv_pp_inter_0stack(
-    TensorO &tOrO, char const* bcast, int v_col0_16, int lane) {
+    TensorO &tOrO, char const* bcast, int v_col0_16, int lane, RefillV&& refill_v) {
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
     auto load_v_np = [&](int vc, uint32_t (&b0)[2][4], uint32_t (&b1)[2][4]) {
         vc = __ppu_read_firstlane(vc);
@@ -202,49 +202,46 @@ CUTLASS_DEVICE void qsa_fp8_pv_pp_inter_0stack(
             : "r"(a1.x),"r"(a1.y),"r"(a1.z),"r"(a1.w),
               "r"(b[0]),"r"(b[1]),"r"(b[2]),"r"(b[3]));
     };
-    auto add_buf = [&](int bi, int pm_idx, int pmn) {
+    auto add_half = [&](int i, int bi, int pm_idx, int pmn) {
         asm volatile(
-            "ppu.add.rtte.f32 %0,%0,%8;  ppu.add.rtte.f32 %1,%1,%9;\n"
-            "ppu.add.rtte.f32 %2,%2,%10; ppu.add.rtte.f32 %3,%3,%11;\n"
-            "ppu.add.rtte.f32 %4,%4,%12; ppu.add.rtte.f32 %5,%5,%13;\n"
-            "ppu.add.rtte.f32 %6,%6,%14; ppu.add.rtte.f32 %7,%7,%15;\n"
-            : "+f"(tOrO(0,pm_idx,pmn)),"+f"(tOrO(1,pm_idx,pmn)),"+f"(tOrO(2,pm_idx,pmn)),"+f"(tOrO(3,pm_idx,pmn)),
-              "+f"(tOrO(4,pm_idx,pmn)),"+f"(tOrO(5,pm_idx,pmn)),"+f"(tOrO(6,pm_idx,pmn)),"+f"(tOrO(7,pm_idx,pmn))
-            : "f"(buf[bi][0]),"f"(buf[bi][1]),"f"(buf[bi][2]),"f"(buf[bi][3]),
-              "f"(buf[bi][4]),"f"(buf[bi][5]),"f"(buf[bi][6]),"f"(buf[bi][7]));
+            "ppu.add.rtte.f32 %0,%0,%4; ppu.add.rtte.f32 %1,%1,%5;\n"
+            "ppu.add.rtte.f32 %2,%2,%6; ppu.add.rtte.f32 %3,%3,%7;\n"
+            : "+f"(tOrO(i+0,pm_idx,pmn)),"+f"(tOrO(i+1,pm_idx,pmn)),
+              "+f"(tOrO(i+2,pm_idx,pmn)),"+f"(tOrO(i+3,pm_idx,pmn))
+            : "f"(buf[bi][i+0]),"f"(buf[bi][i+1]),"f"(buf[bi][i+2]),"f"(buf[bi][i+3]));
     };
     #pragma hggc mmatiestrictly
     {
     int prev_m = 0, prev_mn = 0;
     int step = 0;
+    uint32_t b0[2][2][4], b1[2][2][4];
+    load_v_np(v_col0_16, b0[0], b1[0]);
     #pragma unroll
-    for (int np = 0; np < 2; ++np) {
-        int vc = v_col0_16 + 2 * np;
-        if (np > 0) {
-            asm volatile("" : "+r"(vc) : "f"(buf[(step - 1) & 1][0]), "f"(buf[(step - 1) & 1][7]));
-        }
-        uint32_t b0[2][4], b1[2][4];
-        load_v_np(vc, b0, b1);
+    for (int m = 0; m < 4; ++m) {
+        uint4 const a0 = *reinterpret_cast<uint4 const*>(bcast + (m * 2 + 0) * 512 + lane * 16);
+        uint4 const a1 = *reinterpret_cast<uint4 const*>(bcast + (m * 2 + 1) * 512 + lane * 16);
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            uint4 const a0 = *reinterpret_cast<uint4 const*>(bcast + (m * 2 + 0) * 512 + lane * 16);
-            uint4 const a1 = *reinterpret_cast<uint4 const*>(bcast + (m * 2 + 1) * 512 + lane * 16);
+        for (int np = 0; np < 2; ++np) {
             #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 int const cur = step & 1;
                 int const prv = cur ^ 1;
                 int const mn = 2 * np + h;
-                issue_k0(cur, a0, b0[h]);
-                if (step > 0) {
-                    add_buf(prv, prev_m, prev_mn);
+                issue_k0(cur, a0, b0[np][h]);
+                if (step > 0) { add_half(0, prv, prev_m, prev_mn); }
+                issue_k1(cur, a1, b1[np][h]);
+                if (step > 0) { add_half(4, prv, prev_m, prev_mn); }
+                if (m == 0 && np == 0 && h == 0) {
+                    load_v_np(v_col0_16 + 2, b0[1], b1[1]);
+                    refill_v();
                 }
-                issue_k1(cur, a1, b1[h]);
                 prev_m = m; prev_mn = mn;
                 ++step;
             }
         }
     }
-    add_buf((step - 1) & 1, prev_m, prev_mn);
+    add_half(0, (step - 1) & 1, prev_m, prev_mn);
+    add_half(4, (step - 1) & 1, prev_m, prev_mn);
     }
 #else
     assert(false && "QSA FP8 MMA requires PPU0015");
