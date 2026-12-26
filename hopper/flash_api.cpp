@@ -2568,7 +2568,22 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     // use_cvt_tiles above): with a mismatched headdim the kernel falls back to a CVT-off tile,
     // which has a proper boundary desc and needs no padding.
 #if defined(USE_PPU) && USE_AIU
-    bool const enable_bwd_seqlen_padding = (arch == 89) && use_cvt_tiles && (head_size_rounded == 256);
+    // The packed kernel bounds every AIU request and zero-fills the tail in
+    // shared memory. Select it before allocating the generic padded inputs.
+    bool packed_hd256 = false;
+#if defined(FLASHATTENTION_ENABLE_PACKED_HD256_BWD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+    auto aligned = [](at::Tensor const& t) {
+        return t.is_contiguous() && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+    };
+    packed_hd256 = arch == 89 && q_type == torch::kBFloat16 && head_size == 256 && head_size_v == 256
+        && num_heads == 8 && num_heads_k == 1 && is_causal && !deterministic && softcap == 0
+        && is_varlen_q && is_varlen_k && !seqused_q_.has_value() && !seqused_k_.has_value()
+        && total_q > 0 && total_q == total_k && int64_t(total_q) + 63 <= (INT32_MAX - 255) / 2048
+        && dprops->sharedMemPerBlockOptin >= 256 * 1024
+        && aligned(q) && aligned(k) && aligned(v) && aligned(out) && aligned(dout)
+        && q.stride(0) == 2048 && dout.stride(0) == 2048 && k.stride(0) == 256 && v.stride(0) == 256;
+#endif
+    bool const enable_bwd_seqlen_padding = !packed_hd256 && arch == 89 && use_cvt_tiles && head_size_rounded == 256;
     if (enable_bwd_seqlen_padding && total_q > 0) {
         if (is_varlen_q) {
             int const total_q_padded = total_q + kBlockM;
@@ -2673,6 +2688,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
                      softcap,
                      deterministic,
                      sm_margin);
+#if defined(USE_PPU) && USE_AIU
+    params.packed_hd256 = packed_hd256;
+#endif
     params.total_q = total_q;
     params.total_k = total_k;
     params.softmax_lse_log2_ptr = softmax_lse_log2.data_ptr();

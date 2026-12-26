@@ -18,7 +18,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false>
+template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, bool Clear_dQaccum, bool Varlen, bool HeadMajorDqFlags = false, bool Dense256 = false>
 class FlashAttnBwdPreprocess {
 
 public:
@@ -139,6 +139,49 @@ public:
         };
     }
 
+#if defined(USE_PPU) && USE_AIU
+    // One warp reduces eight rows. Each lane reads eight contiguous BF16
+    // values, then clears its part of the padded FP32 dQ accumulator.
+    template<class Info>
+    CUTLASS_DEVICE static void packed_rows(Params const& p, Info const& info, int block, int head) {
+        static_assert(kHeadDim == 256 && kBlockM == 64 && MaxThreadsPerBlock == 256);
+        int const tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+        int const start = info.offset + block * kBlockM;
+        int const padded = info.offset_padded + block * kBlockM;
+        int const left = info.seqlen - block * kBlockM;
+        uint4 o[8], d[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            int row = warp * 8 + i;
+            int offset = ((start + row) * 8 + head) * kHeadDim + lane * 8;
+            o[i] = row < left ? *reinterpret_cast<uint4 const*>(p.ptr_O + offset) : make_uint4(0,0,0,0);
+            d[i] = row < left ? *reinterpret_cast<uint4 const*>(p.ptr_dO + offset) : make_uint4(0,0,0,0);
+        }
+        float lse = tid < left && tid < kBlockM ? p.ptr_LSE[head * get<1>(p.stride_LSE) + start + tid] : INFINITY;
+        auto* dq = reinterpret_cast<float4*>(p.ptr_dQaccum + head * get<1>(p.stride_dQaccum) + padded * kHeadDim);
+        #pragma unroll
+        for (int i = 0; i < kBlockM * kHeadDim / 4 / MaxThreadsPerBlock; ++i)
+            dq[i * MaxThreadsPerBlock + tid] = make_float4(0.f, 0.f, 0.f, 0.f);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float sum = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 x = __bfloat1622float2(reinterpret_cast<__ppu_bfloat162 const*>(&o[i])[j]);
+                float2 y = __bfloat1622float2(reinterpret_cast<__ppu_bfloat162 const*>(&d[i])[j]);
+                sum += x.x * y.x + x.y * y.y;
+            }
+            flash::SumOp<float> op;
+            sum = flash::Allreduce<32>::run(sum, op);
+            if (lane == 0) p.ptr_dPsum[head * get<1>(p.stride_dPsum) + padded + warp * 8 + i] = sum;
+        }
+        if (tid < kBlockM)
+            p.ptr_LSE_log2[head * get<1>(p.stride_LSE_log2) + padded + tid] = lse == -INFINITY ? 0.f : lse * float(M_LOG2E);
+        if (tid == 0 && p.dq_semaphore)
+            p.dq_semaphore[(block * p.num_batch + blockIdx.z) * 8 + head] = 0;
+    }
+#endif
+
     CUTLASS_DEVICE
     void
     operator()(Params const& params, [[maybe_unused]] char* smem_buf) {
@@ -146,14 +189,21 @@ public:
         static constexpr int kBlockM = get<0>(TileShape_MK{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
+        int const linear = blockIdx.x + blockIdx.y * gridDim.x;
+        int const m_block = Dense256 ? linear / 8 : blockIdx.x;
+        int const bidh = Dense256 ? linear % 8 : blockIdx.y;
         int const bidb = blockIdx.z;
 
         flash::SeqlenInfo<Varlen, kBlockM> seqlen_info(bidb, size<0>(params.shape_O), params.cu_seqlens, params.seqused);
         bool const is_varlen = Varlen && params.cu_seqlens;
         int const seqlen_o = seqlen_info.seqlen;
         if (is_varlen && m_block * kBlockM >= seqlen_o) { return; }
+#if defined(USE_PPU) && USE_AIU
+        if constexpr (Dense256) {
+            packed_rows(params, seqlen_info, m_block, bidh);
+            return;
+        }
+#endif
 
         Tensor mO = make_tensor(make_gmem_ptr(params.ptr_O), params.shape_O, params.stride_O)(_, _, bidh, !is_varlen ? bidb : 0);
         Tensor gO = local_tile(cute::domain_offset(make_coord(seqlen_info.offset, _0{}), mO), TileShape_MK{}, make_coord(m_block, _0{}));  // (M, K)

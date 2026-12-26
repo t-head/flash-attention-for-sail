@@ -423,7 +423,7 @@ struct CollectiveEpilogueBwd {
 };
 
 template <class TileShape_MNK_, class ElementAccum, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool Deterministic>
+          int NumEpilogueThreads_, bool Varlen_, bool Deterministic, bool Dense256=false>
 struct CollectiveEpilogueBwdGQA {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -443,8 +443,8 @@ struct CollectiveEpilogueBwdGQA {
     // (baseline layout) r2g partitioning is used to write dKaccum / dVaccum.
     // Also requires kBlockN >= 128 (the CVT register permutation assumes 64 accum elements/thread).
 #if defined(USE_PPU) && USE_AIU
-    // Must stay in sync with CollectiveMainloopBwdSm80::Use_CVT_SWZL_LD (kHeadDim == 256 excluded there).
-    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128) && (kBlockN >= 128);
+    // Match the selected mainloop CVT layout.
+    static constexpr bool Use_CVT_SWZL_LD = ArchTag::kMinComputeCapability >= 89 && (kHeadDim == 128 || Dense256) && (kBlockN >= 128);
 #else
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif

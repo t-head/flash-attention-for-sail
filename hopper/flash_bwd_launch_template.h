@@ -23,6 +23,11 @@
 #include "mainloop_bwd_sm90_tma_gmma_ws.hpp"
 #endif
 #include "mainloop_bwd_sm80.hpp"
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_ENABLE_PACKED_HD256_BWD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#include "mainloop_bwd_hd256.hpp"
+#else
+namespace flash::hd256 { struct Mainloop; struct Scheduler; }
+#endif
 #include "epilogue_bwd.hpp"
 #ifndef FLASHATTENTION_DISABLE_SM90
 #include "flash_bwd_kernel_sm90.h"
@@ -36,7 +41,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-          bool V_in_regs=false>
+          bool V_in_regs=false, bool Dense256=false>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     using ElementAccum = float;
@@ -63,7 +68,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static constexpr int Stages = Arch >= 90 ? 2 : Stages_dS_or_QSm80;
     static constexpr int Stages_dS = Arch >= 90 ? Stages_dS_or_QSm80 : 1;
 #ifndef FLASHATTENTION_DISABLE_SM90
-    using CollectiveMainloop = std::conditional_t<
+    using DefaultMainloop = std::conditional_t<
         Arch >= 90,
         flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::PPU0015,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
@@ -73,14 +78,15 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
     >;
 #else
-    using CollectiveMainloop =
+    using DefaultMainloop =
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
 #endif
+    using CollectiveMainloop = std::conditional_t<Dense256, flash::hd256::Mainloop, DefaultMainloop>;
     constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
-    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags>;
+    using PreprocessKernel = flash::FlashAttnBwdPreprocess<TileShape_MK, Element, ElementAccum, ArchTag, /*Clear_dQaccum=*/true, Varlen, HeadMajorDqFlags, Dense256>;
     typename PreprocessKernel::Arguments preprocess_args {
         static_cast<Element const*>(params.o_ptr),
         {seqlen_q, params.dv, params.h, batch_q},  // shape_O
@@ -111,7 +117,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
         flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
-        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
+        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic, Dense256>
     >;
 #ifdef USE_PPU
     // Schedule independent heads on the inner grid axis for SM80 HD128 non-softcap tiles
@@ -122,11 +128,12 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     constexpr bool HeadInner = false;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen;
 #endif
-    using DefaultScheduler = std::conditional_t<
+    using StandardScheduler = std::conditional_t<
         UseLPTScheduler,
         flash::SingleTileBwdLPTScheduler,
         flash::SingleTileScheduler<Varlen, false /*Split*/, false /*PackGQA*/, kBlockN, HeadInner>
     >;
+    using DefaultScheduler = std::conditional_t<Dense256, flash::hd256::Scheduler, StandardScheduler>;
     using Scheduler = std::conditional_t<
         Deterministic && Is_causal && !Is_local && (GQA || !Varlen) && Arch == 89 && kHeadDim == 256
         && kBlockM == 64 && kBlockN == 128 && std::is_same_v<Element, cutlass::bfloat16_t>,
@@ -280,7 +287,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using PostprocessKernel = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
         AttnKernel::CollectiveMainloop::NumMmaThreads,
         typename AttnKernel::CollectiveMainloop::TiledMmadQ,
-        AttnKernel::CollectiveMainloop::dQ_swapAB
+        AttnKernel::CollectiveMainloop::dQ_swapAB, false, Dense256
         >;
     typename PostprocessKernel::Arguments postprocess_args {
         static_cast<ElementAccum const*>(params.dq_accum_ptr),
@@ -311,7 +318,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             AttnKernel::CollectiveMainloop::dKV_swapAB,
             // The GQA epilogue leaves the headdim bit3<->bit6 CVT permutation in dKaccum/dVaccum for
             // hdim256; undo it here, on the read side.
-            AttnKernel::CollectiveEpilogue::Use_CVT_SWZL_LD && kHeadDim == 256
+            AttnKernel::CollectiveEpilogue::Use_CVT_SWZL_LD && kHeadDim == 256, Dense256
             >;
         typename PostprocessKerneldKV::Arguments postprocess_dK_args {
             static_cast<ElementAccum const*>(params.dk_accum_ptr),
@@ -491,6 +498,15 @@ void run_mha_bwd_hdim192(Flash_bwd_params &params, hggcStream_t stream) {
 
 template<int Arch, typename T, bool Has_softcap>
 void run_mha_bwd_hdim256(Flash_bwd_params &params, hggcStream_t stream) {
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_ENABLE_PACKED_HD256_BWD) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+    if constexpr (Arch == 89 && !Has_softcap && std::is_same_v<T, cutlass::bfloat16_t>) {
+        if (params.packed_hd256) {
+            run_flash_bwd<89, 256, 64, 128, T, true, false, false, true, false, true,
+                          1, 2, false, false, false, 4, 4, 2, 2, false, true>(params, stream);
+            return;
+        }
+    }
+#endif
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
 #ifdef USE_PPU
         if constexpr (Arch == 80) {
