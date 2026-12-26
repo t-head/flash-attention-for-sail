@@ -8,6 +8,7 @@
 #endif // FA3_HLLM_BUILD
 
 #include <cmath>
+#include <ATen/Context.h>
 #include <ATen/EmptyTensor.h>
 
 #include <torch/nn/functional/padding.h>
@@ -30,6 +31,13 @@
 #include "cuda_check.h"
 #ifdef USE_PPU
 #include "fmha_profiling_interface.hpp"
+
+namespace flash {
+// Read the current policy at launch, keeping ATen out of the kernel headers.
+bool bf16_skip_rescale_disabled() {
+    return at::globalContext().deterministicAlgorithms();
+}
+} // namespace flash
 #endif
 
 #ifndef FA3_HLLM_BUILD

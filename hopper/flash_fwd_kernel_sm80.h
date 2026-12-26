@@ -27,6 +27,13 @@ public:
 
     // Type Aliases
     using CollectiveMainloop = CollectiveMainloop_;
+#ifdef USE_PPU
+    struct RescaleMainloop : CollectiveMainloop {
+        static constexpr bool FA4SkipRescaleO = false;
+        static constexpr bool CompensatePV = CollectiveMainloop::CanCompensatePV;
+    };
+    using WithRescale = FlashAttnFwdSm80<RescaleMainloop, CollectiveEpilogue_, TileScheduler_, TeamPingPong>;
+#endif
     using CollectiveEpilogue = CollectiveEpilogue_;
     static constexpr bool Is_causal = CollectiveMainloop::Is_causal;
     static constexpr bool Is_local = CollectiveMainloop::Is_local;
@@ -99,6 +106,11 @@ public:
     using TensorStorage = std::conditional_t<(mainloop_smem_padding > 0), TensorStorageWPadding, TensorStorageWoPadding>;
 
     struct SharedStorage {    // smem_scheduler can be overlap with tensors
+#ifdef USE_PPU
+        // Carry the selected policy into mma without allocating shared memory.
+        static constexpr bool FA4SkipRescaleO = CollectiveMainloop::FA4SkipRescaleO;
+        static constexpr bool CompensatePV = CollectiveMainloop::CompensatePV;
+#endif
         union {
             TensorStorage tensors;
             alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
@@ -457,6 +469,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
 template <class Mainloop, class Epilogue, class Scheduler, bool SingleKV>
 struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     using Base = FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler>;
+    using WithRescale = FlashAttnFwdD256Team<typename Base::RescaleMainloop, Epilogue, Scheduler, SingleKV>;
     using Params = typename Base::Params;
     using SharedStorage = typename Base::SharedStorage;
     using TileShape = typename Mainloop::TileShape_MNK;
@@ -760,8 +773,13 @@ private:
             constexpr bool CheckInf = decltype(check_inf)::value;
             if constexpr (Mode == 1) { mask.template apply<true, Mainloop::Is_causal>(rS, m_block, key_block); }
             if constexpr (Mode == 2) { mask.template apply<false, true>(rS, m_block, key_block); }
-            auto scale = softmax.template max_get_scale_skip<First, CheckInf>(rS);
-            if constexpr (!First) { if (softmax.need_rescale) { softmax.rescale_o(output, scale); } }
+            if constexpr (Mainloop::FA4SkipRescaleO) {
+                auto scale = softmax.template max_get_scale_skip<First, CheckInf>(rS);
+                if constexpr (!First) { if (softmax.need_rescale) { softmax.rescale_o(output, scale); } }
+            } else {
+                auto scale = softmax.template max_get_scale<First, CheckInf>(rS);
+                if constexpr (!First) { softmax.rescale_o(output, scale); }
+            }
             auto scores = make_tensor(rS.data(), flash::convert_layout_acc_rowcol(rS.layout()));
             constexpr int rows = decltype(size<0>(scores))::value;
             constexpr int cols = decltype(size<1>(scores))::value;
