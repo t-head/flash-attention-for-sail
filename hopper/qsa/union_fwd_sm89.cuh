@@ -11,7 +11,7 @@
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FA3_HLLM_BUILD)
 namespace qsa_pipeline {
 
-constexpr int Threads = 512;
+constexpr int Threads = qsa::UnionThreads;
 constexpr int PrefixRows = 64;
 constexpr int Warps = Threads / 32;
 constexpr int SetWarps = Warps;
@@ -24,6 +24,12 @@ __host__ __device__ __forceinline__ bool short_dense_work(int total_q, int h, in
     return h == 16 * h_k ? total_q >= 256
         : h <= 12 * h_k && int64_t(total_q) * (h / h_k) >= 256 * 24;
 }
+
+constexpr int CompactHash = flash::QsaUnionWorkspaceLayout::compact_hash;
+constexpr int FlagWords = flash::QsaUnionWorkspaceLayout::flag_words;
+constexpr int UseCompact = FlagWords - 1;
+static_assert(UseCompact >= flash::QsaUnionWorkspaceLayout::native_flags && FlagWords <= Threads);
+static_assert(qsa::CompactHeader + qsa::CompactN <= flash::QsaUnionWorkspaceLayout::compact_alignment);
 
 struct MaskedParams {
     int total_q, num_pages, page_size, h, h_k;
@@ -110,6 +116,14 @@ struct SharedStorage {
 };
 
 struct Workspace {
+    // Reused by compact_tiles only after validation and any fallback decision.
+    struct ValidationPlan {
+        unsigned shift, pages, prefix, rejected;
+    };
+    __device__ __forceinline__ ValidationPlan& validation() const {
+        return *static_cast<ValidationPlan*>(k);
+    }
+
     int *flags, *fallback, *routes, *private_counts, *chunks;
     int *cu_q, *cu_k, *used_q, *used_k, *sources, *tiles;
     int *micro_start, *micro_len, *micro_lead, *micro_max, *cand_start, *cand_len;
@@ -120,6 +134,7 @@ struct Workspace {
     int mask_stride, max_mask_words;
     int micro_pt_stride, max_micro_slots, union_max_group;
     int mask_group_words, mask_row_u32;
+    int compact_rows;
     int64_t avail_mask_bytes;
     Workspace(void* buffer, flash::QsaUnionWorkspaceLayout const& l, Flash_fwd_params const& params, int segments, bool long_gqa16) {
         auto* p = static_cast<int*>(buffer);
@@ -183,6 +198,10 @@ struct Workspace {
             ? reinterpret_cast<uint32_t*>(static_cast<char*>(k) + pt_bytes)
             : nullptr;
         avail_mask_bytes = max_micro_slots > 0 ? total_kv_bytes - pt_bytes : 0;
+        // Respect the native bitmap capacity for this group and this request.
+        bool const fits_mask = int64_t(params.num_pages) * params.page_size == params.total_q
+            && params.total_q <= mask_stride * 64;
+        compact_rows = fits_mask ? 0 : l.compact_rows;
     }
 };
 
@@ -320,7 +339,7 @@ __device__ __forceinline__ int lookup(int const* keys, int token) {
     }
 }
 
-template<int HashSize>
+template<int HashSize, bool AllowPadding = false>
 __device__ __forceinline__ bool build_hash(PrefixParams const& p, int begin, int count, int* keys) {
     for (int i = threadIdx.x; i < HashSize; i += Threads) { keys[i] = -1; }
     __syncthreads();
@@ -328,6 +347,7 @@ __device__ __forceinline__ bool build_hash(PrefixParams const& p, int begin, int
     int64_t const capacity = int64_t(p.num_pages) * p.page_size;
     for (int index = threadIdx.x; index < count; index += Threads) {
         int const token = __ldg(p.page_table + int64_t(begin) * p.page_table_batch_stride + index);
+        if (AllowPadding && p.seqlen_q > 1 && token < 0) { continue; }
         if (token < 0 || int64_t(token) >= capacity) { invalid = true; continue; }
         unsigned slot = (unsigned(token) * 2654435761u) & (HashSize - 1);
         int previous = atomicCAS(keys + slot, -1, token);
@@ -4927,6 +4947,331 @@ __device__ __forceinline__ void init_masked(Flash_fwd_params const& p, int const
     m.avail_mask_bytes = w.avail_mask_bytes;
 }
 
+constexpr int ValidationBits = sizeof(unsigned) * 8;
+constexpr int ValidationLogBits = 5;
+constexpr int MinRegionLog = 6;  // At least 64 tokens per region.
+constexpr int WarpWidth = 32;
+constexpr int Bf16PerVector = sizeof(uint4) / sizeof(cutlass::bfloat16_t);
+static_assert(ValidationBits == (1 << ValidationLogBits));
+
+// Keep a conservative physical-page bitmap in registers. Coarsen 64-token
+// pages just enough to cover the entire pool with one word.
+__device__ __forceinline__ int validation_shift(int pool) {
+    return max(MinRegionLog, ValidationBits - ValidationLogBits - __clz(unsigned(pool - 1)));
+}
+
+__device__ __forceinline__ unsigned warp_union(unsigned bits) {
+    #pragma unroll
+    for (int d = WarpWidth / 2; d; d >>= 1) bits |= __shfl_down_sync(0xffffffff, bits, d);
+    return bits;
+}
+
+// Use the sample only to rule out unprofitable scans. Every selected ID is
+// examined when building the actual bitmap, including rows in later chunks.
+__device__ __forceinline__ bool plan_validation(Flash_fwd_params const& p, Workspace w, int& sample) {
+    int const pool = p.num_pages * p.page_size;
+    int const shift = validation_shift(pool);
+    int const row = int(int64_t(threadIdx.x) * p.total_q / Threads);
+    int const count = row_selected_count(p, row);
+    // Repeated causal prefixes favor native Union when they cover at least
+    // as many sampled rows as the sparse tails. Ignore the ragged final tile.
+    int const full = p.seqlen_k / qsa::CompactN * qsa::CompactN;
+    if (__syncthreads_count(count < full) * 2 >= Threads) {
+        int const prev = int(int64_t(max(0, int(threadIdx.x) - 1)) * p.total_q / Threads);
+        if (__syncthreads_or(count < full && row_selected_count(p, prev) >= full)) return false;
+    }
+    unsigned bits = 1;  // Compact padding uses physical slot 0.
+    if (count) {
+        auto const* ids = p.page_table + row * p.page_table_batch_stride;
+        bits |= 1u << (unsigned(__ldg(ids + count - 1)) >> shift & (ValidationBits - 1));
+        bits |= 1u << (unsigned(__ldg(ids + threadIdx.x % count)) >> shift & (ValidationBits - 1));
+    }
+    if (!threadIdx.x) sample = 0;
+    __syncthreads();
+    bits = warp_union(bits);
+    if (!(threadIdx.x % WarpWidth)) atomicOr(&sample, int(bits));
+    __syncthreads();
+    if (!threadIdx.x) {
+        int64_t const unused = int64_t(pool) - (int64_t(__popc(sample)) << shift);
+        // Estimate scalar index reads vs. skipped vector reads for both K and V.
+        // The last region can extend past the pool, so unused can be negative.
+        int64_t const saved = unused * p.k_row_stride * 2 / Bf16PerVector;
+        auto& plan = w.validation();
+        plan.shift = int64_t(p.total_q) * p.seqlen_k < saved ? shift : 0;
+        plan.pages = 1;  // Always validate the padding slot.
+    }
+    return true;
+}
+
+__device__ __forceinline__ void mark_compact_pages(Flash_fwd_params const& p, Workspace w, int shift) {
+    unsigned bits = 0;
+    unsigned const pool = p.num_pages * p.page_size;
+    for (int row = blockIdx.x; row < p.total_q; row += gridDim.x) {
+        auto const* ids = p.page_table + row * p.page_table_batch_stride;
+        int const n = w.selected[row];
+        for (int i = threadIdx.x; i < n; i += Threads) {
+            unsigned const id = __ldg(ids + i);
+            if (id < pool) bits |= 1u << (id >> shift);
+        }
+    }
+    bits = warp_union(bits);
+    if (!(threadIdx.x % WarpWidth)) atomicOr(&w.validation().pages, bits);
+}
+
+// Compact gathers from the contiguous KV pool before applying its row mask.
+// An unselected NaN or infinity can contaminate PV even with zero weight.
+// Restore the indexed route for the whole batch if any vector is unsafe.
+__device__ __forceinline__ void validate_compact_kv(Flash_fwd_params const& p, int* fallback, int shift, unsigned pages) {
+    int const vectors = p.num_pages * p.page_size * p.k_row_stride / Bf16PerVector;
+    auto nonfinite = [] __device__(uint4 v) {
+        auto bad = [] __device__(unsigned x) {
+            return (x & 0x7f80u) == 0x7f80u || (x & 0x7f800000u) == 0x7f800000u;
+        };
+        return bad(v.x) | bad(v.y) | bad(v.z) | bad(v.w);
+    };
+    bool invalid = false;
+    auto check = [&](int i) {
+        return nonfinite(static_cast<uint4 const*>(p.k_ptr)[i])
+             | nonfinite(static_cast<uint4 const*>(p.v_ptr)[i]);
+    };
+    int const span = shift ? (p.k_row_stride / Bf16PerVector) << shift : vectors;
+    while (pages) {
+        int const start = (__ffs(pages) - 1) * span;
+        int const end = min(vectors, start + span);
+        for (int i = start + blockIdx.x * Threads + threadIdx.x; i < end; i += gridDim.x * Threads) {
+            invalid |= check(i);
+        }
+        pages &= pages - 1;
+    }
+    if (__syncthreads_or(invalid) && !threadIdx.x) { atomicExch(fallback, 1); }
+}
+
+// A single run can use Union's shared attention and private merge without
+// chunk discovery. The sample is a hint only: verify every row before use.
+template<int HashSize>
+__device__ __forceinline__ bool try_shared_prefix(Flash_fwd_params const& p, Workspace w,
+        SharedStorage<HashSize>& s, int prefix, int width, int slots, int private_width) {
+    auto grid = cooperative_groups::this_grid();
+    int const lane = threadIdx.x % 32;
+    int const tail = p.seqlen_k - prefix;
+    auto const* anchor = p.page_table;
+    bool invalid = false;
+    for (int row = blockIdx.x * Warps + threadIdx.x / 32; row < p.total_q; row += gridDim.x * Warps) {
+        auto const* ids = anchor + row * p.page_table_batch_stride;
+        if (load(w.selected + row) != p.seqlen_k || __ldg(p.cu_seqlens_q + row) != row
+            || __ldg(p.cu_seqlens_q + row + 1) != row + 1) { invalid = true; continue; }
+        for (int i = lane; i < prefix / 4; i += 32) {
+            uint4 const a = __ldg(reinterpret_cast<uint4 const*>(anchor) + i);
+            uint4 const b = __ldg(reinterpret_cast<uint4 const*>(ids) + i);
+            invalid |= a.x != b.x || a.y != b.y || a.z != b.z || a.w != b.w;
+        }
+        for (int i = prefix / 4 * 4 + lane; i < prefix; i += 32)
+            invalid |= __ldg(anchor + i) != __ldg(ids + i);
+        if (lane < tail) invalid |= unsigned(__ldg(ids + prefix + lane)) >= unsigned(p.num_pages * p.page_size);
+    }
+    auto* rejected = &w.validation().rejected;
+    if (__syncthreads_or(invalid) && !threadIdx.x) atomicExch(rejected, 1u);
+    grid.sync();
+    if (*static_cast<volatile unsigned*>(rejected)) return false;
+    if (!blockIdx.x) {
+        if (!threadIdx.x) {
+            w.flags[UseCompact] = 0;
+            int* d = w.chunks;
+            d[0] = 0; d[1] = p.total_q; d[2] = prefix; d[3] = d[4] = d[5] = 0; d[6] = 2;
+        }
+        __syncthreads();
+        coalesce_finalize<HashSize>(w, p.total_q, width, p.h / p.h_k, 1, slots, s);
+    }
+    grid.sync();
+    for (int row = blockIdx.x * Warps + threadIdx.x / 32; row < p.total_q; row += gridDim.x * Warps) {
+        if (!lane) { w.routes[row] = 2; w.private_counts[row] = tail; }
+        auto const* ids = anchor + row * p.page_table_batch_stride + prefix;
+        int* dst = w.private_table + int64_t(row) * private_width;
+        // Pad with a selected ID so an unrelated nonfinite V cannot leak into PV.
+        dst[lane + 32] = dst[lane] = __ldg(ids + min(lane, tail - 1));
+    }
+    for (int i = blockIdx.x; i < width / 32 * p.h_k; i += gridDim.x)
+        gather(p, w, width, 0, i / (width / 32), i % (width / 32));
+    return true;
+}
+
+// Probe the middle of each third. A prefix or a request boundary can
+// otherwise hide substantial reuse in the other parts of a long batch.
+// Stop at the first decisive pair to bound preparation work. Full matches
+// prefer native Union, so mixed batches can be sensitive to request order.
+template<int HashSize>
+__device__ __forceinline__ void select_compact(Flash_fwd_params const& p, Workspace w,
+        int const* loc, int requests, SharedStorage<HashSize>& s) {
+    PrefixParams const pp{p.total_q, p.seqlen_q, p.seqlen_k, p.num_pages, p.page_size,
+                          p.page_table_batch_stride, p.page_table, p.cu_seqlens_q};
+    for (int sample = 1; sample < 6; sample += 2) {
+        int const row = int(int64_t(p.total_q) * sample / 6 / w.compact_rows) * w.compact_rows;
+        // Do not estimate reuse from a pair spanning two requests.
+        if (loc && requests > 1) {
+            int const r = request_for_row(loc, requests, row, p.total_q);
+            if (row + 1 >= location(loc, r + 1, p.total_q)) continue;
+        }
+        int const a = row_selected_count(p, row), b = row_selected_count(p, row + 1);
+        // Small physical pages with a varying selected length are handled by
+        // Union's micro-block path. Adjacent rows within a block overestimate
+        // the reuse available to the entire packed tile.
+        if (p.page_size > 1 && p.page_size < qsa::CompactN
+            && (a != b || a != p.seqlen_k)) return;
+        // Leave identical rows to Union without clearing a hash table.
+        if (a == b && a) {
+            auto const* ids = p.page_table + row * p.page_table_batch_stride;
+            bool different = false;
+            for (int i = threadIdx.x; i < a; i += Threads) {
+                different |= __ldg(ids + i) != __ldg(ids + p.page_table_batch_stride + i);
+            }
+            if (!__syncthreads_or(different)) return;
+        }
+        // build_hash synchronizes the CTA before probing.
+        if (!threadIdx.x) { s.shared_count = 0; }
+        if (!a || !b || !build_hash<HashSize, true>(pp, row, a, s.hash.keys)) { continue; }
+        int hits = 0;
+        auto const* next = p.page_table + (row + 1) * p.page_table_batch_stride;
+        for (int i = threadIdx.x; i < b; i += Threads) {
+            hits += lookup<HashSize>(s.hash.keys, __ldg(next + i)) >= 0;
+        }
+        atomicAdd(&s.shared_count, hits);
+        __syncthreads();
+        // Fully shared rows already have a dedicated Union route. For a
+        // partial match, require at least one row of reuse per M64 tile.
+        int const shared = s.shared_count;
+        __syncthreads();
+        if (shared == a && a == b) { return; }
+        if (a == p.seqlen_k && a == b && p.page_table_batch_stride % 4 == 0
+            && a - shared >= qsa::CompactN && shared >= (a * 7 + 9) / 10) {
+            bool mismatch = false;
+            for (int i = threadIdx.x; i < shared; i += Threads)
+                mismatch |= __ldg(next + i) != __ldg(next - p.page_table_batch_stride + i);
+            if (!__syncthreads_or(mismatch)) return;
+        }
+        if (shared * w.compact_rows > max(a, b)) {
+            if (!plan_validation(p, w, s.shared_count)) return;
+            if (!threadIdx.x) {
+                w.flags[UseCompact] = 1;
+                auto& plan = w.validation();
+                // The private tails of a packed group fit in a single N tile.
+                plan.prefix = a == p.seqlen_k && a == b && shared < a
+                    && (a - shared) * w.compact_rows <= qsa::CompactN ? shared : 0;
+                plan.rejected = 0;
+            }
+            return;
+        }
+    }
+}
+
+__device__ __forceinline__ void append_token(int* task, int* count, unsigned entry) {
+    unsigned active = __ballot_sync(0xffffffff, entry != 0);
+    if (!active) return;
+    int lane = threadIdx.x % 32;
+    int start = lane ? 0 : atomicAdd(count, __popc(active));
+    start = __shfl_sync(0xffffffff, start, 0);
+    if (entry) task[qsa::CompactHeader + start + __popc(active & ((1u << lane) - 1))] = entry;
+}
+
+// Merge equal physical tokens across rows. Duplicate occurrences within
+// a row and hash collisions are emitted separately to preserve softmax.
+__global__ void compact_tiles(Flash_fwd_params p, int* flags, int const* selected, int* cu, int* table,
+                              int start, int rows, int queries, int pitch) {
+    int const t = threadIdx.x;
+    // Other CTAs may reject this chunk. All threads in a CTA must agree.
+    if (!__syncthreads_or(!t && atomicAdd(flags + UseCompact, 0))) { return; }
+    if (!blockIdx.x && !t) { cu[0] = start; }
+    constexpr int capacity = qsa::CompactSlots;
+    static_assert((capacity & (capacity - 1)) == 0);
+    __shared__ unsigned entries[capacity];
+    __shared__ int count;
+    unsigned signs = 0;
+    for (int tile = blockIdx.x; tile * queries < rows; tile += gridDim.x) {
+        int const first = tile * queries;
+        int const end = min(rows, first + queries);
+        if (!t) { cu[tile + 1] = start + end; }
+        int const pool = p.num_pages * p.page_size;
+        int* task = table + tile * pitch;
+        for (int i = t; i < capacity; i += blockDim.x) entries[i] = 0;
+        if (!t) count = 0;
+        __syncthreads();
+        for (int row = first; row < end; ++row) {
+            // Union Prepare already clipped this row to its request's causal bound.
+            int const n = selected[start + row];
+            unsigned bit = 1u << (row - first);
+            auto const* source = p.page_table + (start + row) * p.page_table_batch_stride;
+            unsigned next = t < n ? __ldg(source + t) : unsigned(pool);
+            for (int base = 0; base < n; base += blockDim.x) {
+                unsigned slot = next;
+                // A selected negative ID contributes a zero K/V column.
+                // Keep its multiplicity, including padding in a varlen tail.
+                signs |= slot;
+                int const col = base + t + blockDim.x;
+                next = col < n ? __ldg(source + col) : unsigned(pool);
+                unsigned spill = int(slot) < 0 ? (~0u << qsa::CompactMaskBits) | bit : 0;
+                if (slot < unsigned(pool)) {
+                    unsigned value = (slot << qsa::CompactMaskBits) | bit;
+                    auto ptr = entries + (slot & (capacity - 1));
+                    unsigned prev = atomicCAS(ptr, 0u, value);
+                    // Collisions and repeated indices within one query must
+                    // contribute separately, even for a completely full table.
+                    if (prev && ((prev >> qsa::CompactMaskBits) != slot || (atomicOr(ptr, bit) & bit))) spill = value;
+                }
+                append_token(task, &count, spill);
+            }
+        }
+        __syncthreads();
+        for (int i = t; i < capacity; i += blockDim.x) append_token(task, &count, entries[i]);
+        __syncthreads();
+        // Keep even an empty tile on the packed epilogue (zero O, -inf LSE).
+        if (!t) task[0] = max(1, (count + qsa::CompactN - 1) / qsa::CompactN);
+        if (t < qsa::CompactN) task[qsa::CompactHeader + count + t] = 0;
+        __syncthreads();
+    }
+    // Preserve the existing batch-wide fallback for explicit single-row inputs.
+    if (p.seqlen_q == 1 && __syncthreads_or(int(signs) < 0) && !t) {
+        atomicExch(flags + UseCompact, 0);
+        atomicExch(flags + 1, 1);
+    }
+}
+
+template<bool ZeroFill>
+struct GqaCompactN32 : flash::QsaConfig {
+    static constexpr bool ZeroKV = ZeroFill;
+    static constexpr int M = qsa::CompactM, N = qsa::CompactN, Warps = M / 16, Stages = 1;
+    static constexpr int MaskWidth = qsa::CompactMaskBits;
+    static constexpr bool CompactPages = true, TsmQ = true, TsmKV = true;
+};
+
+inline void launch_compact(Flash_fwd_params const& p, Workspace w,
+                           flash::QsaUnionWorkspaceLayout const& l, hggcStream_t stream) {
+    int const rows = w.compact_rows;
+    int const pitch = l.compact_pitch(rows, p.seqlen_k);
+    // Reserve one query boundary per table plus the initial offset. Keep
+    // row_cu intact for indexed fallback if a later chunk is rejected.
+    int64_t const words = 2 * l.kv_bytes / sizeof(int);
+    int const tiles_per_chunk = std::min<int64_t>(65535, (words - 1) / (pitch + 1));
+    auto packed = p;
+    packed.seqlen_q = rows;
+    packed.seqused_k = nullptr;
+    packed.is_causal = false;
+    packed.window_size_left = packed.window_size_right = -1;
+    packed.page_table = static_cast<int*>(w.k);
+    packed.page_table_batch_stride = pitch;
+    packed.qsa_any_fallback_ptr = w.flags + UseCompact;
+    for (int start = 0; start < p.total_q; start += tiles_per_chunk * rows) {
+        int const count = std::min(p.total_q - start, tiles_per_chunk * rows);
+        packed.b = (count + rows - 1) / rows;
+        packed.cu_seqlens_q = packed.page_table + packed.b * pitch;
+        // Bound inactive launches on replays that select native Union.
+        int const blocks = std::min(packed.b, std::max(1, p.num_sm) * 4);
+        compact_tiles<<<blocks, Threads, 0, stream>>>(p, w.flags, w.selected, packed.cu_seqlens_q,
+                                                       packed.page_table, start, count, rows, pitch);
+        CHECK_CUDA_KERNEL_LAUNCH();
+        if (p.seqlen_q > 1) { qsa::launch<GqaCompactN32<true>, false, false>(packed, stream); }
+        else { qsa::launch<GqaCompactN32<false>, false, false>(packed, stream); }
+    }
+}
+
 template<int HashSize>
 __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_params p, int const* loc,
     int requests, Workspace w, int chunks, int set_chunks, int width, int slots, int private_width, bool allow_partial) {
@@ -4940,7 +5285,30 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
         && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
     init_validate(p, loc, requests, w);
+    if (HashSize == CompactHash && w.compact_rows && !blockIdx.x) {
+        if (!threadIdx.x) { w.flags[UseCompact] = 0; }
+        __syncthreads();
+        if (load(w.flags)) { select_compact<HashSize>(p, w, loc, requests, s); }
+    }
     grid.sync();
+    if (HashSize == CompactHash && w.compact_rows && load(w.flags + UseCompact)) {
+        auto const& plan = w.validation();
+        int const shift = plan.shift;
+        if (plan.prefix && allow_partial && !loc && !(p.page_table_batch_stride % 4)
+            && !(uintptr_t(p.page_table) & 15)
+            && try_shared_prefix<HashSize>(p, w, s, plan.prefix, width, slots, private_width)) return;
+        if (shift) {
+            mark_compact_pages(p, w, shift);
+            grid.sync();
+        }
+        validate_compact_kv(p, w.flags + 1, shift, shift ? plan.pages : 1u);
+        grid.sync();
+        if (load(w.flags + 1) && !blockIdx.x && !threadIdx.x) {
+            w.flags[UseCompact] = 0;
+            w.tiles[0] = 0;
+        }
+        return;
+    }
     if (can_early && load(w.flags)) {
         init_masked(p, loc, requests, w, width, slots, s.masked);
         __syncthreads();
@@ -5163,7 +5531,8 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
     bool const long_gqa16 = p.h_k > 0 && p.h == 16 * p.h_k && !(short_multi || short_single);
     Workspace w(buffer, l, p, max_segments, long_gqa16);
     if (l.hash_size == 4096) { launch_prepare<4096>(p, loc, requests, w, l, stream); }
-    else { launch_prepare<16384>(p, loc, requests, w, l, stream); }
+    else { launch_prepare<CompactHash>(p, loc, requests, w, l, stream); }
+    if (w.compact_rows) { launch_compact(p, w, l, stream); }
     auto fallback = p;
     fallback.b = p.total_q; fallback.seqlen_q = 1; fallback.cu_seqlens_q = w.row_cu;
     fallback.num_splits_dynamic_ptr = nullptr; fallback.tile_count_semaphore = w.flags + 6;

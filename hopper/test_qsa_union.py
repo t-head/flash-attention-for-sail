@@ -387,6 +387,33 @@ def test_qwen38_standard_varlen_multiple_requests():
     qwen38_check(inputs, qwen38_forward(inputs, loc=inputs["cu_seqlens_q"]))
 
 
+@pytest.mark.parametrize("heads,page", [(16, 1), (24, 64)])
+@torch.no_grad()
+def test_qwen38_varlen_compact_replay(heads, page):
+    rows = 2053
+    inputs = qwen38_inputs(rows=rows, heads=heads, kv_heads=2, width=2051, page=page,
+                           lengths=[1, 2048, 4], cache=[0, 8192, 4])
+    qwen38_select(inputs, "scattered", 90)
+    table = inputs["page_table"][:, 0]
+    # Negative columns inside the causal bound have zero K/V. Let the
+    # PyTorch reference gather these via its ordinary -1 indexing.
+    for key in ("k_cache", "v_cache"):
+        inputs[key][-1, -1].zero_()
+    table[:, -3:] = -1
+    table[2, 1] = table[2, 0]
+    qwen38_forward(inputs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = qwen38_forward(inputs)
+    # Change request boundaries within a tile and replay a cached chunk.
+    for ends, cache in [([1, 2049], [0, 8192, 4]), ([341, 1027], [341, 0, 32768]),
+                        ([2, 2050], [2, 6144, 2])]:
+        inputs["cu_seqlens_q"][1:3].copy_(table.new_tensor(ends))
+        inputs["cache_seqlens"].copy_(table.new_tensor(cache))
+        graph.replay()
+        qwen38_check(inputs, result)
+
+
 @pytest.mark.parametrize("prefill,decodes", [(8192, 512), (2048, 600)])
 @torch.no_grad()
 def test_qwen38_pnd_mixed_batch(prefill, decodes):
@@ -408,22 +435,111 @@ def test_qwen38_padded_kv_pages(page, dtype, width):
     qwen38_check(inputs, qwen38_forward(inputs))
 
 
+@pytest.mark.parametrize("capacity", [65535, 65536, 65537])
 @torch.no_grad()
-def test_qwen38_single_graph_dynamic_routes():
-    inputs = qwen38_inputs(rows=512, width=2051)
-    locations = torch.tensor([0, 512], device="cuda", dtype=torch.int32)
+def test_qsa_shared_prefix_replay(capacity):
+    inputs = qwen38_inputs(rows=4096, heads=8, width=1024, page=1)
+    for key in ("k_cache", "v_cache"):
+        inputs[key] = inputs[key][:capacity]
+    table = inputs["page_table"][:, 0]
+    table.add_(capacity - 4096 - table.shape[1])
+    table[:, -1] += torch.arange(len(table), device="cuda", dtype=table.dtype) + 1
+    qwen38_forward(inputs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = qwen38_forward(inputs)
+    # A late mismatch outside the sampled pair must invalidate the entire run.
+    for delta in (0, 1, 0):
+        table[-1, 0] = table[0, 0] - delta
+        graph.replay()
+        qwen38_check(inputs, actual, reference=False)
+
+
+@torch.no_grad()
+def test_qwen38_compact_chunks():
+    # Even the full 256 MiB KV workspace cannot hold all padded tile tables.
+    inputs = qwen38_inputs(rows=32771, heads=8, width=2051, page=1)
+    table = inputs["page_table"]
+    # Slots 0 and 8192 collide. Repeat the latter in the last partial tile.
+    table[:, 0, -1] += torch.arange(table.shape[0], device="cuda", dtype=table.dtype) + 8192
+    table[:, :, -2] = 8192
+    # A short final row makes dropping either copy visible above BF16 noise.
+    inputs["cache_seqlens"][-1] = 3
+    table[-1, 0, 1:3] = 8192
+    qwen38_check(inputs, qwen38_forward(inputs), reference=False)
+    # The builder must also reject a negative ID in a later chunk.
+    table[-1, 0, 1] = -1
+    qwen38_check(inputs, qwen38_forward(inputs), reference=False)
+
+
+@pytest.mark.parametrize("rows,heads,width,page", [
+    (512, 12, 2051, 16), (2053, 8, 513, 16), (2053, 12, 513, 16),
+    (2053, 8, 513, 64), (2053, 12, 513, 64), (2053, 10, 2049, 1), (2053, 16, 2049, 1),
+])
+@torch.no_grad()
+def test_qwen38_single_graph_dynamic_routes(rows, heads, width, page):
+    inputs = qwen38_inputs(rows=rows, heads=heads, width=width, page=page)
+    locations = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     qwen38_forward(inputs, loc=locations)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = qwen38_forward(inputs, loc=locations)
-    for mode, overlap in [("prefix", 100), ("permuted", 100), ("suffix", 85), ("scattered", 90),
-                          ("prefix", 0), ("duplicate", 100), ("invalid", 100), ("prefix", 100)]:
-        qwen38_select(inputs, "prefix" if mode in ("duplicate", "invalid") else mode, overlap)
+    routes = [("prefix", 100), ("permuted", 100), ("suffix", 85), ("scattered", 90)]
+    if width in (513, 2049):
+        routes.append(("nonfinite", None))
+        if page == 1 or page == 64:
+            routes.append(("negative", None))
+    routes.extend([("prefix", 0), ("duplicate", 100), ("invalid", 100), ("prefix", 100)])
+
+    table = inputs["page_table"]
+    counts = inputs["cache_seqlens"]
+    for mode, overlap in routes:
         locations[0] = 1 if mode == "invalid" else 0
-        if mode == "duplicate":
-            inputs["page_table"][:, :, 1] = inputs["page_table"][:, :, 0]
+        counts.fill_(width)
+        if mode in ("negative", "nonfinite"):
+            # Keep one private token per query after a shared prefix.
+            table.copy_(torch.arange(1, width + 1, device=table.device, dtype=table.dtype))
+            table[:, 0, -1] += torch.arange(rows, device=table.device, dtype=table.dtype)
+            if mode == "negative":
+                # Only the first -1 in this unsampled row is selected.
+                table[-1, 0, 1:] = -1
+                counts[-1] = 2
+            else:
+                # N32 padding reads slot zero. A masked 0 * NaN must not leak into PV.
+                slot_zero = inputs["v_cache"][0, 0]
+                saved = slot_zero.clone()
+                slot_zero.fill_(float("nan"))
+        else:
+            qwen38_select(inputs, "prefix" if mode in ("duplicate", "invalid") else mode, overlap)
+            if mode == "duplicate":
+                table[:, :, 1] = table[:, :, 0]
+            elif mode == "scattered":
+                # Keep multiplicities and empty rows even on a partial final tile.
+                table[-1, :, 1] = table[-1, :, 0]
+                counts[:2] = 0
+
         graph.replay()
+        if mode == "negative":
+            # A selected negative ID represents a zero K/V column. Use an
+            # explicit zero slot in the reference, independent of its loader.
+            inputs["k_cache"][0, 0].zero_()
+            inputs["v_cache"][0, 0].zero_()
+            table[-1, 0, 1] = 0
         qwen38_check(inputs, captured, reference=False)
+        if mode == "nonfinite":
+            slot_zero.copy_(saved)
+            # Only the last query selects the final physical slot. Its tile
+            # neighbors must stay finite even if the sample missed this page.
+            v = inputs["v_cache"].flatten(0, 1)
+            table[-1, 0, -1] = len(v) - 1
+            saved = v[-1].clone()
+            v[-1].fill_(float("nan"))
+            graph.replay()
+            native = qwen38_forward(inputs, native=True)
+            torch.testing.assert_close(captured[0], native[0], equal_nan=True, atol=2e-2, rtol=8e-3)
+            torch.testing.assert_close(captured[1], native[1], atol=1e-3, rtol=1e-4)
+            assert torch.isfinite(captured[0][:-1]).all()
+            v[-1].copy_(saved)
 
 
 @torch.no_grad()

@@ -207,7 +207,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #else
     static constexpr bool DenseCausalM64 = false;
 #endif
-    static_assert(!QsaConfig::M || ((Is_QSA || DenseCausalM64) && kHeadDim == 256
+    static_assert(!QsaConfig::M || ((Is_QSA || DenseCausalM64 || QsaConfig::CompactPages) && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
                   "Explicit tiles require packed hdim256 QSA or contiguous causal M64");
 #endif
@@ -357,6 +357,9 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #else
 #ifdef USE_PPU
     static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || Is_causal);
+    using DefaultScheduler = std::conditional_t<QsaConfig::CompactPages,
+        flash::QsaCompactTileScheduler,
+        std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>;
     using Scheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
         flash::QsaPrefixTileScheduler,
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
@@ -364,7 +367,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                 QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
             std::conditional_t<(UseDecoupled || DenseCausalM64) && QsaConfig::SingleTile && Varlen,
                 flash::QsaRunTileScheduler<kBlockM, Is_causal, true>,
-                std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>;
+                DefaultScheduler>>>;
     using RegularAttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,
@@ -433,7 +436,9 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         params.page_table,
         // if page_size is not set, avoid dividing by zero
 #ifdef USE_PPU
-        {Is_QSA ? seqlen_q : (params.kv_batch_idx ? params.b_k : params.b), !params.page_table ? 0 : (Is_QSA ? params.seqlen_k : params.seqlen_k / params.page_size)}, // shape_page_table
+        {Is_QSA ? seqlen_q : (params.kv_batch_idx ? params.b_k : params.b),
+         QsaConfig::CompactPages ? int(params.page_table_batch_stride)
+             : !params.page_table ? 0 : (Is_QSA ? params.seqlen_k : params.seqlen_k / params.page_size)}, // shape_page_table
 #else
         {params.kv_batch_idx ? params.b_k : params.b, !params.page_table ? 0 : params.seqlen_k / params.page_size}, // shape_page_table
 #endif

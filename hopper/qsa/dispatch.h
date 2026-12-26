@@ -7,6 +7,7 @@ struct QsaConfig {
     static constexpr int M = 0, N = 0, Warps = 0, Stages = 0, Group = 1;
     static constexpr int RowBytes = 0, KVStride = 0, VParts = 1;
     static constexpr int PrefetchB = 1;
+    static constexpr bool CompactPages = false;
     static constexpr bool AdaptiveVWait = false;
     static constexpr bool CacheKVInL1 = false;
     static constexpr bool QRegs = false, TsmQ = false, TsmKV = false;
@@ -23,6 +24,14 @@ struct QsaConfig {
 }
 
 namespace qsa {
+constexpr int CompactM = 64, CompactN = 32, CompactMaskBits = 8;
+constexpr int CompactSlots = 8192;  // Shared hash entries per builder CTA.
+constexpr int CompactHeader = 4;  // Number of int32 words preceding the entries.
+constexpr int UnionThreads = 512;
+
+template<class Config, bool Split, bool Causal = true, int Arch = 89>
+void launch(Flash_fwd_params& p, hggcStream_t stream);
+
 hggcError_t cached_occupancy(int device, int* result, const void* function,
                            int block, size_t smem, unsigned flags);
 }
@@ -99,6 +108,36 @@ inline bool qsa_config_supported(Flash_fwd_params const& p) {
 #else
     return false;
 #endif
+}
+
+// Called after run_qsa_union_supported. Only contiguous pools can be
+// indexed with 24-bit physical token IDs and signed 32-bit element offsets.
+inline int qsa_compact_rows(Flash_fwd_params const& p) {
+    int const group = p.h / p.h_k;
+    int const rows = qsa::CompactM / group;
+    if (rows < 2 || rows > qsa::CompactMaskBits || !p.page_table_batch_stride
+        || p.total_q > INT32_MAX / group || p.k_head_stride != 256 || p.v_head_stride != 256
+        || p.k_row_stride != p.h_k * 256 || p.v_row_stride != p.k_row_stride
+        || p.k_batch_stride != int64_t(p.page_size) * p.k_row_stride || p.v_batch_stride != p.k_batch_stride)
+        return 0;
+    int64_t const pool = int64_t(p.num_pages) * p.page_size;
+    if (pool > (1LL << (32 - qsa::CompactMaskBits)) || pool > INT32_MAX / p.k_row_stride) return 0;
+
+    // A ragged selector on sub-tile pages needs both scalar lookups and
+    // repacking. Keep native Union for dense pools, or when one KV head
+    // bears all setup work. Compare K+V vector reads with index reads.
+    if (p.page_size > 1 && p.page_size < qsa::CompactN && p.page_table_batch_stride % 4) {
+        int64_t const indices = int64_t(p.total_q) * p.seqlen_k;
+        if (p.h_k == 1 || p.num_pages < p.total_q || pool * p.k_row_stride / 4 > indices) return 0;
+    }
+    // For sub-tile pages, amortize the hash clear across the rows and
+    // KV heads that consume this table. Require a full CTA of IDs per row.
+    if (p.page_size < qsa::CompactN && int64_t(rows) * p.seqlen_k * p.h_k < qsa::CompactSlots) return 0;
+    if (p.seqlen_q > 1 && p.seqlen_q < rows) return 0;
+    if (p.seqlen_k < qsa::UnionThreads
+        || p.total_q / rows < p.num_sm || pool > int64_t(p.total_q) * p.seqlen_k / rows)
+        return 0;
+    return rows;
 }
 
 inline bool qsa_sm89_small_cache_wave(Flash_fwd_params const& p) {
