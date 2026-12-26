@@ -711,6 +711,10 @@ inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, 
                 splits = (tiles == 65 && params.h == 6 && params.h_k == 1 && params.page_size == 64
                           && blocks <= 3 * params.num_sm) ? 3 : 4;
             }
+            if (tiles == 65 && params.num_sm == 39) {
+                if (splits == 10 && params.h_k == 1 && params.h == 16) { splits = 8; }
+                else if (splits == 4 && params.h_k == 2 && params.h == 24) { splits = 3; }
+            }
         }
         return splits;
     }

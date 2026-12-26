@@ -352,10 +352,12 @@ bool run_qsa_decode_combine(Flash_fwd_params const& p, hggcStream_t stream) {
         && !p.seqused_q && (work <= 256 || p.num_splits >= 16);
     // Merge independent query/head rows only when they fill the device.
     bool const row_parallel = p.arch == 89 && p.seqlen_q == 1 && p.total_q == p.b
-        && p.is_bf16 && !p.is_e4m3 && !p.is_fp32
+        && p.is_bf16 && !p.is_fp32
         && p.cu_seqlens_q && !p.seqused_q && !p.num_splits_dynamic_ptr
         && p.num_splits >= 2 && work >= p.num_sm
-        && (p.num_splits <= 4 || (qsa_batched_gather(p) && p.num_splits == 8))
+        && (p.is_e4m3
+            ? (!fp8_decode && qsa_fp8_config_supported(p) && p.num_splits <= 8)
+            : (p.num_splits <= 4 || (qsa_batched_gather(p) && p.num_splits == 8)))
         && work <= INT32_MAX / (64 * p.num_splits) && !(uintptr_t(p.o_ptr) & 7)
         && p.o_row_stride == p.h * 256
         && p.lseaccum_head_stride == p.total_q && p.lseaccum_split_stride == work
