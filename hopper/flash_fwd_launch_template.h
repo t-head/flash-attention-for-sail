@@ -200,9 +200,16 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                 Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, true>(params, stream);
         }
     }
-    static_assert(!QsaConfig::M || (Is_QSA && kHeadDim == 256
+#if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_DISABLE_SM90)
+    static constexpr bool DenseCausalM64 = !Is_QSA && !UseDecoupled && Arch == 89 && Is_causal && Varlen
+        && !PagedKVNonTMA && !PagedKVAiu && !Split && QsaConfig::SingleTile
+        && QsaConfig::M == 64 && QsaConfig::N == 32 && QsaConfig::TsmQ && QsaConfig::TsmKV;
+#else
+    static constexpr bool DenseCausalM64 = false;
+#endif
+    static_assert(!QsaConfig::M || ((Is_QSA || DenseCausalM64) && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
-                  "QSA configurations require packed hdim256 QSA");
+                  "Explicit tiles require packed hdim256 QSA or contiguous causal M64");
 #endif
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
@@ -355,8 +362,8 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
             flash::QsaSingleTileScheduler<Varlen, Split,
                 QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
-            std::conditional_t<UseDecoupled && QsaConfig::SingleTile && Varlen,
-                flash::QsaRunTileScheduler<kBlockM, Is_causal>,
+            std::conditional_t<(UseDecoupled || DenseCausalM64) && QsaConfig::SingleTile && Varlen,
+                flash::QsaRunTileScheduler<kBlockM, Is_causal, true>,
                 std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>;
     using RegularAttnKernel = std::conditional_t<
         Arch >= 89,
@@ -583,16 +590,22 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         }
 #ifdef USE_PPU
-        int blocks_per_sm;
-        if constexpr (QsaConfig::DirectIndex && (QsaConfig::KVStride == 512
-                      || (Arch == 89 && QsaConfig::KVStride == 0))) {
-            qsa::cached_occupancy(device, &blocks_per_sm, reinterpret_cast<const void*>(kernel),
-                                  block_dims.x * block_dims.y * block_dims.z, smem_size, 0);
+        if constexpr (DenseCausalM64) {
+            // The scheduler applies its own four-CTA cap to the raw SM count.
+            static_assert(AttnKernel::MaxThreadsPerBlock == 128 && AttnKernel::SharedStorageSize == 64 * 1024);
+            grid_dims = Scheduler::get_grid_shape(kernel_params.scheduler, kernel_params.hw_info.cu_count);
         } else {
-            hggcError_t status_ = hggcOccupancyMaxActiveBlocksPerMultiprocessor(
-                &blocks_per_sm, kernel, block_dims.x * block_dims.y * block_dims.z, smem_size);
+            int blocks_per_sm;
+            if constexpr (QsaConfig::DirectIndex && (QsaConfig::KVStride == 512
+                          || (Arch == 89 && QsaConfig::KVStride == 0))) {
+                qsa::cached_occupancy(device, &blocks_per_sm, reinterpret_cast<const void*>(kernel),
+                                      block_dims.x * block_dims.y * block_dims.z, smem_size, 0);
+            } else {
+                hggcError_t status_ = hggcOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &blocks_per_sm, kernel, block_dims.x * block_dims.y * block_dims.z, smem_size);
+            }
+            grid_dims = AttnKernel::get_grid_shape(kernel_params, blocks_per_sm);
         }
-        grid_dims = AttnKernel::get_grid_shape(kernel_params, blocks_per_sm);
 
         // hggcFuncAttributes attr;
         // hggcFuncGetAttributes(&attr, kernel);
