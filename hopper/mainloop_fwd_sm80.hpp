@@ -503,9 +503,11 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool Has_softcap = Has_softcap_;
     static constexpr bool Varlen = Varlen_;
     static constexpr bool PagedKV = PagedKV_;
-    // Keep the opt-in softmax kernel and its existing tile schedule together.
-#if defined(USE_PPU) && USE_AIU && !defined(FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP)
+#if defined(USE_PPU) && USE_AIU
     static constexpr bool ShareTeamKV = ArchTag::kMinComputeCapability == 89
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+        && !Varlen && !Is_causal && !Is_local
+#endif
         && !PagedKV && !Has_softcap && !Is_FP8 && (!Is_local || Varlen)
         && get<2>(TileShape_MNK{}) == 128 && kHeadDimV == 128;
 #else
@@ -4838,6 +4840,78 @@ struct CollectiveMainloopFwdSm80 {
             #pragma unroll
             for (int row = 0; row < Rows; ++row) { softmax.row_sum(row) += sums[row]; }
         };
+        // In-place probabilities keep raw logits and the converted P fragment
+        // from being live together. Preserve the opt-in per-part sum tree.
+        auto shared_softmax = [&](auto speculate) {
+            auto x = make_tensor(scores.data(), convert_layout_acc_rowcol(scores.layout()));
+            constexpr int Rows = decltype(size<0>(x))::value, Cols = decltype(size<1>(x))::value;
+            constexpr int Parts = decltype(size<2>(p_frag))::value, Width = Cols / Parts;
+            static_assert(Cols % Parts == 0);
+            float const scale = softmax.softmax_scale_log2;
+            float offsets[Rows], shifted[Rows] = {};
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                offsets[row] = softmax.row_max(row) == -INFINITY ? 0.f : softmax.row_max(row) * scale;
+            }
+            if constexpr (!decltype(speculate)::value) {
+                // With positive scale the local maximum commutes with the
+                // affine transform. Keep the maxima in log2 units for the
+                // same shift and reciprocal-scale rounding as the opt-in path.
+                float tops[Rows];
+                bool check = false;
+                #pragma unroll
+                for (int row = 0; row < Rows; ++row) {
+                    float top = hd128_reduce<Cols>([&](int col) { return x(row, col); }, MaxOp<float>{});
+                    tops[row] = __fmaf_rn(top, scale, -offsets[row]);
+                    check |= !(tops[row] <= 8.f) || softmax.row_max(row) == -INFINITY;
+                }
+                if (__builtin_expect(__ballot_sync(0xffffffff, check) != 0, 0)) {
+                    __ppu_sched_bound();
+                    MaxOp<float> max_op;
+                    bool need = false;
+                    #pragma unroll
+                    for (int row = 0; row < Rows; ++row) {
+                        tops[row] = Allreduce<4>::run(tops[row], max_op);
+                        need |= tops[row] > 8.f || softmax.row_max(row) == -INFINITY;
+                    }
+                    if (need) {
+                        typename Softmax::TensorT scales;
+                        #pragma unroll
+                        for (int row = 0; row < Rows; ++row) {
+                            float const prev = softmax.row_max(row);
+                            float const next = prev == -INFINITY ? tops[row] / scale
+                                : fmaxf(prev, (tops[row] + offsets[row]) / scale);
+                            float const safe = next == -INFINITY ? 0.f : next;
+                            scales(row) = prev == -INFINITY ? 0.f : (next > prev ? exp2f((prev - safe) * scale) : 1.f);
+                            shifted[row] = next > prev ? safe * scale - offsets[row] : 0.f;
+                            softmax.row_max(row) = next;
+                            softmax.row_sum(row) = __fmul_rn(softmax.row_sum(row), scales(row));
+                        }
+                        softmax.rescale_o(output, scales);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                #pragma unroll
+                for (int col = 0; col < Cols; ++col) {
+                    float z = __fmaf_rn(x(row, col), scale, -offsets[row]);
+                    x(row, col) = exp2f(z - shifted[row]);
+                }
+            }
+            bool retry = false;
+            #pragma unroll
+            for (int row = 0; row < Rows; ++row) {
+                float sum = 0.f;
+                #pragma unroll
+                for (int k = 0; k < Parts; ++k) {
+                    sum += hd128_reduce<Width>([&](int j) { return x(row, k * Width + j); }, SumOp<float>{});
+                }
+                retry |= !(sum <= 256.f) || softmax.row_max(row) == -INFINITY;
+                softmax.row_sum(row) += sum;
+            }
+            return retry;
+        };
 #endif
         // Teams t and t^2 share tensor units. Their MMA and softmax phases alternate.
         auto sync = [&] { __ppu_barrier_sync(4 + team, NumMmaThreads, 1); };
@@ -4902,7 +4976,70 @@ struct CollectiveMainloopFwdSm80 {
         int const masked_left = !Is_local ? n_min : BlockMN_t::get_n_block_min_before_local_mask(
             lengths, m, n_min, params.window_size_left, params.attention_chunk_divmod, params.qhead_per_khead_divmod);
         if constexpr (share_tiles) {
-            auto step = [&](int n, auto local_edge) {
+            // A warp can retry after the partner has already started the next
+            // prefetch. K in shared memory is then no longer ours to read.
+            // Rebuild these unmasked scores from the immutable K input and
+            // this team's Q, with the same MMA layout and K reduction order.
+            auto replay_qk = [&](int n) {
+                Tensor keys = make_tensor(make_gmem_ptr(params.ptr_K + lengths.offset_k * get<0>(params.stride_K)),
+                                          params.shape_K, params.stride_K)(_, _, kv_head, batch_k);
+                Tensor tile = local_tile(keys, select<1, 2>(TileShape_MNK{}), make_coord(n, _0{}));
+                Tensor src = thr.partition_B(tile);
+                auto dst = q_slice.retile_D(q_frag);
+                clear(scores);
+                #pragma unroll
+                for (int i = 0; i < size<2>(q_frag); ++i) {
+                    Tensor from = src(_, _, i);
+                    Tensor to = k_frag(_, _, i);
+                    #pragma unroll
+                    for (int j = 0; j < size(to); ++j) { to(j) = from(j); }
+                    cute::copy(q_copy, tQsQ(_, _, i), dst(_, _, i));
+                    cute::gemm(tiled_mma, q_frag(_, _, i), k_frag(_, _, i), scores);
+                    __ppu_sched_bound();
+                }
+            };
+
+            bool use_max = false;
+            auto speculative_softmax = [&](int n) {
+                auto prev = make_fragment_like(softmax.row_sum);
+                cute::copy(softmax.row_sum, prev);
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                bool retry = shared_softmax(cute::true_type{});
+#else
+                // Keep the default sum order. A rescale would require some
+                // score to exceed the old scaled maximum by more than 8.
+                // Under these bounds the rounded exponent then exceeds 7.9,
+                // so one nonnegative contribution alone exceeds 238. With
+                // 16 adds per lane and sum <= 2^20, a rise <= 192 rules it out.
+                // Retry outside these bounds instead of relying on cancellation.
+                static_assert(decltype(size(scores))::value == 64);
+                softmax.template online_softmax<false, true>(scores);
+                float const scale = softmax.softmax_scale_log2;
+                bool retry = !(scale > 0.f && scale <= 1.f);
+                #pragma unroll
+                for (int i = 0; i < size(prev); ++i) {
+                    retry |= !(softmax.row_sum(i) <= prev(i) + 192.f && prev(i) <= 1048576.f
+                               && fabsf(softmax.row_max(i)) <= 65536.f);
+                }
+#endif
+                convert_p();
+                if (__builtin_expect(__ballot_sync(0xffffffff, retry) != 0, 0)) {
+                    __ppu_sched_bound();
+                    use_max = true;
+                    cute::copy(prev, softmax.row_sum);
+                    replay_qk(n);
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    shared_softmax(cute::false_type{});
+                    convert_p();
+#else
+                    auto scales = softmax.template max_get_scale_skip<false, true>(scores);
+                    if (softmax.need_rescale) { softmax.rescale_o(output, scales); }
+                    softmax.template online_softmax<false, true>(scores);
+                    convert_p();
+#endif
+                }
+            };
+            auto run_step = [&](int n, auto local_edge, auto speculate) {
                 int const phase = n_max - 1 - n;
                 // begin waits for the partner to finish using the old tiles.
                 // Prefetch into the free buffers during PV(n+1) and QK(n).
@@ -4926,9 +5063,19 @@ struct CollectiveMainloopFwdSm80 {
                         return;
                     }
                 }
-                update_dense_scores(scores, softmax, output);
-                convert_p();
+                if constexpr (decltype(speculate)::value) {
+                    speculative_softmax(n);
+                } else {
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    shared_softmax(cute::false_type{});
+                    convert_p();
+#else
+                    update_dense_scores(scores, softmax, output);
+                    convert_p();
+#endif
+                }
             };
+            auto step = [&](int n, auto local_edge) { run_step(n, local_edge, cute::false_type{}); };
             --n;
             if constexpr (Is_local) {
                 // Both partners visit the same descending K tiles. Keep
@@ -4943,12 +5090,33 @@ struct CollectiveMainloopFwdSm80 {
                 CUTLASS_PRAGMA_NO_UNROLL
                 for (; n >= n_min; --n) { step(n, cute::false_type{}); }
             } else {
-                CUTLASS_PRAGMA_NO_UNROLL
-                for (; n >= n_min + 3; n -= 4) {
-                    step(n - 0, cute::false_type{});
-                    step(n - 1, cute::false_type{});
-                    step(n - 2, cute::false_type{});
-                    step(n - 3, cute::false_type{});
+                if constexpr (!Varlen) {
+#ifndef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    // Large initial logits predict frequent rescaling. Avoid replaying
+                    // QK for these warps and go directly to the regular loop.
+                    bool high = false;
+                    #pragma unroll
+                    for (int i = 0; i < size(softmax.row_max); ++i) {
+                        high |= !(fabsf(softmax.row_max(i)) * softmax.softmax_scale_log2 < 8.f);
+                    }
+                    use_max = __ballot_sync(0xffffffff, high) != 0;
+#endif
+                    // Switch back to the standard max check after the first
+                    // group of tiles that needs to replay. Each warp keeps
+                    // exactly the same tile order and barrier count.
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; n >= n_min + 1 && !use_max; n -= 2) {
+                        run_step(n - 0, cute::false_type{}, cute::true_type{});
+                        run_step(n - 1, cute::false_type{}, cute::true_type{});
+                    }
+                } else {
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; n >= n_min + 3; n -= 4) {
+                        step(n - 0, cute::false_type{});
+                        step(n - 1, cute::false_type{});
+                        step(n - 2, cute::false_type{});
+                        step(n - 3, cute::false_type{});
+                    }
                 }
                 CUTLASS_PRAGMA_NO_UNROLL
                 for (; n >= n_min; --n) { step(n, cute::false_type{}); }

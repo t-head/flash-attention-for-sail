@@ -1515,6 +1515,49 @@ def test_flash_attn_hd128_dense_v_completion(dtype):
         )
 
 
+@pytest.mark.skipif(
+    not getattr(torch.version, "sail", None) or cuda_cap != 89
+    or 128 not in COMPILED_HDIMS
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
+    reason="requires SM89 HD128 and packed attention",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("heads", [7, 8])
+def test_flash_attn_hd128_shared_softmax_replay(heads, dtype):
+    # A single packed sequence takes the original team path in either build.
+    # Compare identical inputs, including the odd final query tile.
+    torch.manual_seed(613)
+    sq, sk = 8193, 8192
+    q = torch.randn(1, sq, heads, 128, device="cuda", dtype=dtype)
+    k = torch.randn(1, sk, heads, 128, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    # Head 0 starts at max 0. A later tile reaches 8 and both sides of
+    # the rescale threshold in log2 units. Keep the perturbation in a
+    # different column so it survives BF16 and FP16 input rounding.
+    q[:, :, 0] = 0
+    q[:, :, 0, :2] = 1
+    q[:, 1::3, 0, 2] = 2 ** -17
+    q[:, 2::3, 0, 2] = -(2 ** -17)
+    k[:, :, 0] = 0
+    k[:, :, 0, 0] = -4096
+    k[:, -1, 0, 0] = 0
+    k[:, sk // 2, 0, 0] = 0
+    k[:, sk // 2, 0, 1] = 64
+    k[:, sk // 2, 0, 2] = 1
+    opts = dict(softmax_scale=math.log(2) / 8, num_splits=1, return_attn_probs=True)
+    cu_q = torch.tensor([0, sq], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, sk], device="cuda", dtype=torch.int32)
+    ref, ref_lse = flash_attn_varlen_func(
+        q[0], k[0], v[0], cu_q, cu_k, sq, sk, **opts
+    )[:2]
+    for _ in range(2):
+        out, lse = flash_attn_func(q, k, v, **opts)[:2]
+        assert torch.equal(out[0].view(torch.int16), ref.view(torch.int16))
+        assert torch.equal(lse[0].view(torch.int32), ref_lse.view(torch.int32))
+
+
 @pytest.mark.skipif(128 not in COMPILED_HDIMS, reason="requires HD128")
 @pytest.mark.parametrize(
     "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
