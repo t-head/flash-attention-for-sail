@@ -5,6 +5,8 @@
 #include "flash_fwd_launch_template.h"
 
 #ifdef FLASHATTENTION_QSA_FP8
+#include "qsa/fp8_warp_layout.h"
+#include "qsa/fp8_warps.h"
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && !defined(PPU_FP8_CVT_ENABLED)
 #error "QSA FP8 requires ACTLIZE hardware FP8 conversion support"
 #endif
@@ -47,12 +49,46 @@ void launch_fp8(Flash_fwd_params &p, hggcStream_t stream) {
                   true, false, true, Config>(p, stream);
 }
 
+template<int Heads>
+static void launch_compact_grid(Flash_fwd_params& p, hggcStream_t stream) {
+    using qsa::warp_detail::fp8_qsa_warp_forward;
+    dim3 grid(1, p.total_q, p.num_splits);
+    if (p.num_splits > 1) {
+        if (p.total_q <= p.num_sm)
+            fp8_qsa_warp_forward<Heads, true, 8, 128, 3><<<grid, 256, 0, stream>>>(p);
+        else
+            fp8_qsa_warp_forward<Heads, true, 4, 64, 3><<<grid, 128, 0, stream>>>(p);
+    } else if (p.total_q <= 2 * p.num_sm)
+        fp8_qsa_warp_forward<Heads, false, 8, 128, 3><<<grid, 256, 0, stream>>>(p);
+    else if (p.total_q <= 3 * p.num_sm)
+        fp8_qsa_warp_forward<Heads, false, 8, 128, 2><<<grid, 256, 0, stream>>>(p);
+    else if (p.total_q > 4 * p.num_sm && p.total_q <= 6 * p.num_sm)
+        fp8_qsa_warp_forward<Heads, false, 4, 64, 2><<<grid, 128, 0, stream>>>(p);
+    else
+        fp8_qsa_warp_forward<Heads, false, 4, 64, 3><<<grid, 128, 0, stream>>>(p);
+}
+
 }  // namespace qsa
 
 bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
     using namespace qsa;
     if (!qsa_fp8_config_supported(p) || !p.pack_gqa) {
         return false;
+    }
+    // With enough H8 rows to hide latency and a K or V pool over
+    // 2 GiB, keep the direct gather for the large address range.
+    bool const wide_pool = p.h == 8 && p.num_splits == 1 && p.num_pages > (1 << 17) &&
+                           p.total_q >= 12 * p.num_sm;
+    if (!wide_pool && qsa_fp8_compact_grid(p) && !p.num_splits_dynamic_ptr && !p.tile_count_semaphore) {
+        if (p.h == 8) launch_compact_grid<8>(p, stream);
+        else launch_compact_grid<12>(p, stream);
+        return true;
+    }
+    if (qsa_fp8_uses_warp_layout(p) && p.num_splits >= 1 && !qsa_fp8_union_shape(p)) {
+        // One query per CTA, with FA3's existing split workspace.
+        if (p.h == 6) launch_fp8_warps_for<6>(p, stream);
+        else launch_fp8_warps_for<24>(p, stream);
+        return true;
     }
     if (qsa_fp8_uses_query_first(p)) {
         if (p.h / p.h_k <= 8) { launch_fp8<false, Fp8TunedDirectH8>(p, stream); }
@@ -71,6 +107,14 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
     }
     // flash_api.cpp invokes the existing combine dispatch after forward.
     return true;
+}
+
+bool run_qsa_fp8_warp_merge(Flash_fwd_params const& p, hggcStream_t stream) {
+    if (p.num_splits <= 1 || !p.is_bf16 || !p.pack_gqa ||
+        p.num_splits_dynamic_ptr || p.tile_count_semaphore || !p.oaccum_ptr ||
+        !p.softmax_lseaccum_ptr || !qsa_fp8_short_selector(p) ||
+        (!qsa_fp8_uses_warp_layout(p) && !qsa_fp8_compact_grid(p))) return false;
+    return qsa::warp_detail::launch_merge(p, stream);
 }
 
 #endif  // FLASHATTENTION_QSA_FP8

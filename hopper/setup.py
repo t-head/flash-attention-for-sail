@@ -201,7 +201,7 @@ if not SKIP_CUDA_BUILD:
     if ENABLE_QSA:
         sources += ["qsa/dispatch.cu"]
         if ENABLE_QSA_FP8:
-            sources += ["qsa/fp8.cu"]
+            sources += ["qsa/fp8.cu", "qsa/fp8_union.cu", "qsa/fp8_verify.cu"]
         if not DISABLE_BACKWARD and not DISABLE_HDIM256 and not DISABLE_SM8x and not FA3_HLLM_BUILD:
             sources += ["qsa/backward.cu"]
 

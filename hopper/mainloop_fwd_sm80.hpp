@@ -527,6 +527,7 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool LegacyQsaFp8 = false;
     static constexpr bool Fp8UnionQsa = false;
 #endif
+    static constexpr bool Fp8RowDescale = Fp8GroupPrefix || (Fp8UnionQsa && QsaConfig::Bitmask);
     // QSA topk lists are pre-filtered for causality, and their column indices are positions within
     // the sparse topk list rather than absolute token positions. Treat causal masking as a no-op.
     static constexpr bool Effective_Is_causal = Is_causal && !Is_QSA;
@@ -1332,6 +1333,15 @@ struct CollectiveMainloopFwdSm80 {
     }
 
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
+    // A Union tile can span original requests. The row map is indexed by
+    // query, before packing GQA heads. Padding lanes have no source row.
+    CUTLASS_DEVICE static float union_q_descale(Params const& params, int offset, int row, int head) {
+        if (row < 0 || !params.ptr_q_descale) { return 1.f; }
+        int const batch = params.seqlens_rotary ? __ldg(params.seqlens_rotary + offset + row) : 0;
+        return __ldg(params.ptr_q_descale + int64_t(batch) * get<0>(params.stride_q_descale)
+                     + int64_t(head) * get<1>(params.stride_q_descale));
+    }
+
     // Dedicated FP8 Group4Prefix M64 (4-way N-split, M=64, N=64, W=4, S=2, 64 KB TSM = 4 CTAs/CU):
     // - Streamed Q from smem_q (2-slot ping-pong, frees 32 permanent VRegs -> 0 B stack)
     // - Warp-XOR K-atom rotation + 6-slot K prefetch ring
@@ -1409,6 +1419,8 @@ struct CollectiveMainloopFwdSm80 {
             return (q1 < seqlen_q) ? q1 : -1;
         }();
 
+        float const q0_scale = union_q_descale(params, offset_q, r0_valid, bidh_kv);
+        float const q1_scale = union_q_descale(params, offset_q, r1_valid, bidh_kv);
         uint64_t const k_gmem_base = reinterpret_cast<uint64_t>(params.ptr_K + int64_t(bidh_kv) * get<2>(params.stride_K));
         uint64_t const v_gmem_base = reinterpret_cast<uint64_t>(params.ptr_V + int64_t(bidh_kv) * get<2>(params.stride_V));
         uint64_t const k_row_bytes = uint64_t(get<0>(params.stride_K));
@@ -1497,7 +1509,10 @@ struct CollectiveMainloopFwdSm80 {
         int const v_cur_16 = __ppu_read_firstlane(int(cute::cast_smem_ptr_to_uint(sV_raw) >> 4));
         int const v_cube = __ppu_read_firstlane((warp_idx * 64) >> 7);
         int const v_w0_16 = __ppu_read_firstlane(((warp_idx * 64) & 127) >> 4);
-        float const scale = softmax.softmax_scale_log2;
+        // Merge the per-query factor with the existing log2 multiplier.
+        // The running maximum stays in raw QK units until LSE finalization.
+        float const scale0 = softmax.softmax_scale_log2 * q0_scale;
+        float const scale1 = softmax.softmax_scale_log2 * q1_scale;
         bool const uniform_q = gqa == 16;
         bool const two_q = gqa == 12;
         // For GQA12 the 16 packed rows always span q_a and q_a + 1.
@@ -1719,30 +1734,30 @@ struct CollectiveMainloopFwdSm80 {
             float sc0 = 1.f;
             float sc1 = 1.f;
             if (prev0 != -INFINITY && new0 > prev0) {
-                float const diff0 = (prev0 - new0) * scale;
+                float const diff0 = (prev0 - new0) * scale0;
                 if (diff0 < -0.75f) { sc0 = exp2f(diff0); }
                 else { new0 = prev0; }
             }
             if (prev1 != -INFINITY && new1 > prev1) {
-                float const diff1 = (prev1 - new1) * scale;
+                float const diff1 = (prev1 - new1) * scale1;
                 if (diff1 < -0.75f) { sc1 = exp2f(diff1); }
                 else { new1 = prev1; }
             }
             softmax.row_max(0) = new0;
             softmax.row_max(1) = new1;
-            float const max_sc0 = (new0 == -INFINITY) ? 0.f : (new0 * scale - 8.f);
-            float const max_sc1 = (new1 == -INFINITY) ? 0.f : (new1 * scale - 8.f);
+            float const max_sc0 = (new0 == -INFINITY) ? 0.f : (new0 * scale0 - 8.f);
+            float const max_sc1 = (new1 == -INFINITY) ? 0.f : (new1 * scale1 - 8.f);
 
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
-                s_reg[nt][0] = s_reg[nt][0] * scale - max_sc0;
-                s_reg[nt][1] = s_reg[nt][1] * scale - max_sc0;
-                s_reg[nt][4] = s_reg[nt][4] * scale - max_sc0;
-                s_reg[nt][5] = s_reg[nt][5] * scale - max_sc0;
-                s_reg[nt][2] = s_reg[nt][2] * scale - max_sc1;
-                s_reg[nt][3] = s_reg[nt][3] * scale - max_sc1;
-                s_reg[nt][6] = s_reg[nt][6] * scale - max_sc1;
-                s_reg[nt][7] = s_reg[nt][7] * scale - max_sc1;
+                s_reg[nt][0] = s_reg[nt][0] * scale0 - max_sc0;
+                s_reg[nt][1] = s_reg[nt][1] * scale0 - max_sc0;
+                s_reg[nt][4] = s_reg[nt][4] * scale0 - max_sc0;
+                s_reg[nt][5] = s_reg[nt][5] * scale0 - max_sc0;
+                s_reg[nt][2] = s_reg[nt][2] * scale1 - max_sc1;
+                s_reg[nt][3] = s_reg[nt][3] * scale1 - max_sc1;
+                s_reg[nt][6] = s_reg[nt][6] * scale1 - max_sc1;
+                s_reg[nt][7] = s_reg[nt][7] * scale1 - max_sc1;
             }
             uint4 p_pack[2];
             __half2 ps0[4], ps1[4];
@@ -1826,6 +1841,8 @@ struct CollectiveMainloopFwdSm80 {
         } while (--n_block >= 0);
 
         flash::cp_async_wait<0>();
+        softmax.row_max(0) *= q0_scale;
+        softmax.row_max(1) *= q1_scale;
         } // if (n_block_max > 0)
 
         int const descale_bidb = params.seqlens_rotary != nullptr
@@ -2173,6 +2190,18 @@ struct CollectiveMainloopFwdSm80 {
             && QsaConfig::SingleTile && PackGQA && Is_causal && !Is_local && !Is_QSA && !PagedKV && !Split;
         static constexpr bool Fp8MaskedM64 = Fp8UnionQsa && QsaConfig::Bitmask
             && kBlockM == 64 && kBlockN == 64 && kStages == 2 && kNWarps == 4 && Share_QV_Smem;
+        float q_scale[2] = {1.f, 1.f};
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
+        if constexpr (Fp8RowDescale) {
+            static_assert(Fp8MaskedM64);
+            int const row = m_block * kBlockM + (thread_idx >> 5) * 16 + ((thread_idx & 31) >> 2);
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                int const q = params.qhead_per_khead_divmod.divide(row + 8 * i);
+                q_scale[i] = union_q_descale(params, seqlen_info.offset_q, q < seqlen_q ? q : -1, bidh_kv);
+            }
+        }
+#endif
         bool const all_dense_tile = DenseM64Paired && QsaConfig::Bitmask && n_block_max <= 64;
         int sreg_bm_offset = -1;
         int sreg_bm_offset1 = -1;
@@ -3495,7 +3524,9 @@ struct CollectiveMainloopFwdSm80 {
             }
 #ifdef USE_PPU
             auto scores_scale = [&]() {
-                if constexpr (Is_QSA_FP8 || Fp8UnionQsa) {
+                if constexpr (Fp8MaskedM64) {
+                    return softmax.template max_get_scale<Is_first_iter, Check_inf, true>(tSrS, q_scale);
+                } else if constexpr (Is_QSA_FP8 || Fp8UnionQsa) {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf, true, TrimHighRows>(tSrS);
                 } else if constexpr (FA4SkipRescaleO) {
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
@@ -3691,7 +3722,7 @@ struct CollectiveMainloopFwdSm80 {
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
             if constexpr (Fp8MaskedM64) {
                 auto pack_p = [&] {
-                    softmax.template prepare_masked_fp8_logits<Check_inf>(tSrS);
+                    softmax.template prepare_masked_fp8_logits<Check_inf>(tSrS, q_scale);
                     flash::permute_Cregs_fp8(tSrS);
                     Tensor packed = recast<uint32_t>(tOrP);
                     static_assert(decltype(size(packed))::value == 8);
@@ -4444,6 +4475,10 @@ struct CollectiveMainloopFwdSm80 {
             }
         }
         float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[descale_bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
+        if constexpr (Fp8MaskedM64) {
+            softmax.row_max(0) *= q_scale[0];
+            softmax.row_max(1) *= q_scale[1];
+        }
         Tensor scores_scale = softmax_finalize_dispatch(v_descale);
 #if defined(USE_PPU) && USE_AIU
         if constexpr (Fp8PvNsplit) {

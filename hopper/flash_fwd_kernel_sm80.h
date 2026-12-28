@@ -339,7 +339,9 @@ public:
                         descale_bidb = __ldg(params.mainloop.seqlens_rotary + row0);
                     }
                 }
-                float const q_descale = params.mainloop.ptr_q_descale == nullptr ? 1.0f : params.mainloop.ptr_q_descale[descale_bidb * get<0>(params.mainloop.stride_q_descale) + bidh_kv * get<1>(params.mainloop.stride_q_descale)];
+                // The Union mainloop applies Q separately to each packed MMA row.
+                float const q_descale = CollectiveMainloop::Fp8RowDescale || params.mainloop.ptr_q_descale == nullptr
+                    ? 1.0f : params.mainloop.ptr_q_descale[descale_bidb * get<0>(params.mainloop.stride_q_descale) + bidh_kv * get<1>(params.mainloop.stride_q_descale)];
                 float const k_descale = params.mainloop.ptr_k_descale == nullptr ? 1.0f : params.mainloop.ptr_k_descale[descale_bidb * get<0>(params.mainloop.stride_k_descale) + bidh_kv * get<1>(params.mainloop.stride_k_descale)];
                 softmax_scale_log2 *= q_descale * k_descale;
             }

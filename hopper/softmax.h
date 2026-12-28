@@ -248,7 +248,7 @@ struct Softmax {
     };
 
     template<bool Is_first, bool Check_inf=false, bool QsaFp8=false, bool HalfM=false, typename Tensor0>
-    __forceinline__ __device__ TensorT max_get_scale(Tensor0 &acc_s) {
+    __forceinline__ __device__ TensorT max_get_scale(Tensor0 &acc_s, float const* q_scale = nullptr) {
         // Reshape acc_s from ((2, 2, V), MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, V, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
         static_assert(CUTE_STATIC_V(size<0>(scores)) == kNRows);
@@ -295,7 +295,8 @@ struct Softmax {
                     : (row_max(mi) == -INFINITY ? 0.0f : row_max(mi));
 #ifdef FLASHATTENTION_QSA_FP8
                 if constexpr (QsaFp8) {
-                    scores_scale(mi) = scores_max_prev(mi) == scores_max_cur ? 1.f : exp2f((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
+                    float const scale = q_scale ? softmax_scale_log2 * q_scale[mi] : softmax_scale_log2;
+                    scores_scale(mi) = scores_max_prev(mi) == scores_max_cur ? 1.f : exp2f((scores_max_prev(mi) - scores_max_cur) * scale);
                 } else
 #endif
                 {
@@ -516,16 +517,17 @@ struct Softmax {
 
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
     template<bool Check_inf, typename TensorS>
-    __forceinline__ __device__ void prepare_masked_fp8_logits(TensorS &acc_s) {
+    __forceinline__ __device__ void prepare_masked_fp8_logits(TensorS &acc_s, float const (&q_scale)[2]) {
         static_assert(Max_offset == 8);
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
         #pragma unroll
         for (int row = 0; row < kNRows; ++row) {
+            float const scale = softmax_scale_log2 * q_scale[row];
             float const max_scaled = Check_inf && row_max(row) == -INFINITY
-                ? 0.f : row_max(row) * softmax_scale_log2 - float(Max_offset);
+                ? 0.f : row_max(row) * scale - float(Max_offset);
             #pragma unroll
             for (int n = 0; n < size<1>(scores); ++n) {
-                scores(row, n) = scores(row, n) * softmax_scale_log2 - max_scaled;
+                scores(row, n) = scores(row, n) * scale - max_scaled;
             }
         }
     }
