@@ -694,29 +694,36 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
 #ifdef USE_PPU
 inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, int occ) {
     if (qsa_fp8_uses_tuned_layout(params)) {
-        int const blocks = params.total_q * params.h_k * (params.h_k == 2 ? 2 : 1);
+        int64_t const blocks = std::max<int64_t>(1, int64_t(params.total_q) * params.h_k);
         int const tiles = (params.seqlen_k + 31) / 32;
-        bool const short_selector = params.seqlen_k >= 2048 && params.seqlen_k <= 2051;
-        if (short_selector && params.h_k == 2 && params.total_q == 1) { return 64; }
-        if (short_selector && params.h_k == 1) {
-            // Small batches benefit from finer KV partitions and fixed-count merges.
-            if (params.total_q <= 2) { return 128; }
-            if (params.total_q <= 8) { return 64; }
-            // The one-warp H6 kernel fits 16 CTAs per CU. Split an underfilled
-            // second wave, leaving one CU of slack for irregular query lengths.
-            int const wave = 16 * params.num_sm;
-            if (params.total_q >= wave + 16 && 2 * params.total_q <= 3 * wave) {
-                return 4 * params.total_q <= 5 * wave ? 4 : 2;
+        int const slots = params.num_sm * 16;
+        // For blocks >= 8 with wide head count (total_q*h >= 96), cap splits at 32 so
+        // head-parallel combine stays in the fast 32-split regime.
+        int const split_cap = (blocks >= 8 && int64_t(params.total_q) * params.h >= 96) ? 32 : 128;
+        int const max_splits = int(std::min<int64_t>({split_cap, std::max(1, tiles), 65535 / params.h_k}));
+        int splits = int(std::max<int64_t>(1, std::min<int64_t>(max_splits, slots / blocks)));
+        // Snap 65-tile QSA split counts (e.g. 2051 selected tokens) to clean combine/wave sizes:
+        // 65 -> 64 hits FixedSplits=64; 33..63 -> 32 keeps 2 tiles/split; 5 -> 4 avoids 5-split tail.
+        if (tiles <= 65) {
+            if (splits == 65) { splits = 64; }
+            else if (splits > 32 && splits < 64) { splits = 32; }
+            else if (splits == 5 && blocks >= 100) {
+                splits = (tiles == 65 && params.h == 6 && params.h_k == 1 && params.page_size == 64
+                          && blocks <= 3 * params.num_sm) ? 3 : 4;
+            }
+            if (tiles == 65 && params.num_sm == 39) {
+                if (splits == 10 && params.h_k == 1 && params.h == 16) { splits = 8; }
+                else if (splits == 4 && params.h_k == 2 && params.h == 24) { splits = 3; }
             }
         }
-        return std::max(1,std::min({32, std::max(1,tiles/2), (13*params.num_sm + blocks/2)/blocks}));
+        return splits;
     }
     if (qsa_fp8_config_supported(params)) {
         int64_t const blocks = std::max<int64_t>(1, int64_t(params.total_q) * params.h_k);
-        int const tiles = (params.seqlen_k + 31) / 32;
-        int const slots = params.num_sm * (params.h / params.h_k <= 16 ? 8 : 4);
+        int const tiles = (params.seqlen_k + 63) / 64;
+        int const slots = params.num_sm * 4;
         return int(std::max<int64_t>(1, std::min<int64_t>({128, std::max(1, tiles / 2),
-                                                        (slots + blocks / 2) / blocks})));
+                                                        slots / blocks})));
     }
     if (qsa_small_decode_2048(params)) {
         if (params.arch == 80 && params.h_k * params.total_q <= 64
@@ -1277,9 +1284,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     int const total_k = !is_varlen_k ? batch_size * k.size(1) : k.size(0);
     int const num_heads_k = k.size(-2);
     int const batch_size_k = !paged_KV ? (!is_varlen_k ? k.size(0) : cu_seqlens_k.size(0) - 1) : (is_qsa ? batch_size : int(page_table.size(0)));
-    // Reserve the second LSE plane for the tuned H24:2 V-partition path.
-    // Generic H24:2 requests use only the first plane.
-    int const qsa_v_parts = is_qsa && is_fp8 && num_heads == 24 && num_heads_k == 2 ? 2 : 1;
+    // All FP8 QSA kernels use VParts=1 (single LSE plane).
+    int const qsa_v_parts = 1;
     double softmax_scale = 1.0 / sqrt(double(head_size));
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
@@ -1670,7 +1676,14 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     for (auto const& tensor : {q, k, v, out}) {
         aligned &= reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0;
     }
-    bool const can_union = !prepare_only && qsa_union_window
+    int const union_requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
+        : (params.seqlen_q == 1 ? 1 : params.b);
+    bool const fp8_union_decode_skip = is_fp8 && (
+        (qsa_query_loc_ && (union_requests >= total_q
+            || (union_requests > 1 && total_q <= int64_t(union_requests) * 8 && total_q < 1024)))
+        || (!qsa_query_loc_ && params.seqlen_q == 1 && total_q < 512
+            && int64_t(num_pages) * page_size >= int64_t(total_q) * 4096));
+    bool const can_union = !prepare_only && qsa_union_window && !fp8_union_decode_skip
         && (!pack_gqa_.has_value() || pack_gqa_.value())
         && run_qsa_union_supported(union_candidate)
         && q.is_contiguous() && k.stride(-1) == 1 && v.stride(-1) == 1 && out.is_contiguous()
@@ -1680,7 +1693,10 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && int64_t(num_pages) * page_size <= std::numeric_limits<int>::max()
         && aligned && !overlaps_output(q) && !overlaps_output(k) && !overlaps_output(v)
         && !overlaps_output(page_table) && !overlaps_output(cu_seqlens_q)
-        && !overlaps_output(*seqused_k_) && (!qsa_query_loc_ || !overlaps_output(*qsa_query_loc_));
+        && !overlaps_output(*seqused_k_) && (!qsa_query_loc_ || !overlaps_output(*qsa_query_loc_))
+        && (!q_descale_ || !overlaps_output(*q_descale_))
+        && (!k_descale_ || !overlaps_output(*k_descale_))
+        && (!v_descale_ || !overlaps_output(*v_descale_));
 #endif
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT)
