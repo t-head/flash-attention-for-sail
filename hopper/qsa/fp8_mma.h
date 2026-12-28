@@ -59,7 +59,7 @@ CUTLASS_DEVICE void qsa_fp8_mma_fp32_add(A const &a, B const &b, C &c,
 }
 
 template <class A, class B, class C>
-CUTLASS_DEVICE void qsa_fp8_mma_fp32_add_sixhead(A const &a, B const &b, C &c,
+CUTLASS_DEVICE void qsa_fp8_mma_fp32_add_low_rows(A const &a, B const &b, C &c,
                                                  unsigned operand_dependency) {
     auto aa = cute::recast<uint32_t>(a);
     auto bb = cute::recast<uint32_t>(b);
@@ -80,7 +80,7 @@ CUTLASS_DEVICE void qsa_fp8_mma_fp32_add_sixhead(A const &a, B const &b, C &c,
                  : "+r"(c(0)), "+r"(c(1)), "+r"(c(4)), "+r"(c(5))
                  : "r"(aa(0) ^ operand_dependency), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(bb(0)),
                    "r"(bb(1)), "r"(bb(2)), "r"(bb(3)));
-    // C-layout components 2,3,6,7 are rows 8..15; this guarded path has six heads.
+    // C-layout components 2,3,6,7 are rows 8..15; only rows 0..7 can have live heads here.
     c(2) = 0.f;
     c(3) = 0.f;
     c(6) = 0.f;

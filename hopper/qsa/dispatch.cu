@@ -279,12 +279,85 @@ __global__ void decode_combine_kernel(Flash_fwd_params p) {
         }
     }
 }
+
+__device__ __forceinline__ unsigned pack16(float x, float y) {
+    auto p = __floats2bfloat162_rn(x, y);
+    static_assert(sizeof(p) == sizeof(unsigned));
+    unsigned bits;
+    __builtin_memcpy(&bits, &p, sizeof(bits));
+    return bits;
+}
+
+// One warp per output row. Empty splits have no initialized partial output.
+__global__ void combine_rows(float const* partial, float const* lse, uint2* output,
+                             float* final_lse, int rows, int heads, int splits, int* semaphore) {
+    if (semaphore && !blockIdx.x && !threadIdx.x) *semaphore = 0;
+    int const idx = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int const lane = threadIdx.x % 32;
+    int const stride = rows * heads;
+    if (idx >= stride) return;
+    float4 acc[2]{};
+    constexpr int Splits = 8;
+    float4 values[Splits][2];
+    float weights[Splits];
+    float peak = -INFINITY;
+    #pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+        if (s >= splits) { weights[s] = -INFINITY; continue; }
+        int const i = idx + s * stride;
+        weights[s] = __ldg(lse + i);
+        peak = fmaxf(peak, weights[s]);
+        if (weights[s] == -INFINITY) continue;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            values[s][j] = __ldg(reinterpret_cast<float4 const*>(partial) + i * 64 + lane + j * 32);
+    }
+    float sum = 0.f;
+    #pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+        weights[s] = weights[s] == -INFINITY ? 0.f : expf(weights[s] - peak);
+        sum += weights[s];
+    }
+    // Normalize first so that finite partials cannot overflow an unscaled sum.
+    float const inv = sum > 0.f ? 1.f / sum : 0.f;
+    #pragma unroll
+    for (int s = 0; s < Splits; ++s) {
+        float const w = weights[s] * inv;
+        if (w > 0.f) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                auto v = values[s][j];
+                acc[j].x += w * v.x; acc[j].y += w * v.y;
+                acc[j].z += w * v.z; acc[j].w += w * v.w;
+            }
+        }
+    }
+    if (!lane) final_lse[idx] = sum > 0.f ? peak + logf(sum) : -INFINITY;
+    int const dst = (idx % rows) * heads + idx / rows;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        auto v = acc[j];
+        output[dst * 64 + lane + j * 32] = make_uint2(pack16(v.x, v.y), pack16(v.z, v.w));
+    }
+}
 }  // namespace qsa
 
 bool run_qsa_decode_combine(Flash_fwd_params const& p, hggcStream_t stream) {
+    int64_t const work = int64_t(p.total_q) * p.h;
+    // Merge independent query/head rows only when they fill the device.
+    bool const row_parallel = p.arch == 89 && p.seqlen_q == 1 && p.total_q == p.b
+        && p.is_bf16 && !p.is_e4m3 && !p.is_fp32
+        && p.cu_seqlens_q && !p.seqused_q && !p.num_splits_dynamic_ptr
+        && p.num_splits >= 2 && work >= p.num_sm
+        && (p.num_splits <= 4 || (qsa_batched_gather(p) && p.num_splits == 8))
+        && work <= INT32_MAX / (64 * p.num_splits) && !(uintptr_t(p.o_ptr) & 7)
+        && p.o_row_stride == p.h * 256
+        && p.lseaccum_head_stride == p.total_q && p.lseaccum_split_stride == work
+        && p.oaccum_head_stride == p.total_q * 256LL
+        && p.oaccum_split_stride == work * 256;
     bool const small_decode_2048 = qsa_small_decode_2048(p);
     bool const tiny_grid = small_decode_2048 && qsa_sm89_uses_single_tile(p)
-        && int64_t(p.total_q) * p.h <= 64 && p.num_splits <= 64
+        && work <= 64 && p.num_splits <= 64
         && !p.seqused_q && !p.num_splits_dynamic_ptr && !p.tile_count_semaphore;
     bool const group12_small = p.h == 12 * p.h_k
         && ((p.b <= 6 && p.h_k == 1 && p.k_row_stride == 256)
@@ -292,16 +365,25 @@ bool run_qsa_decode_combine(Flash_fwd_params const& p, hggcStream_t stream) {
         && p.k_row_stride == p.v_row_stride
         && small_decode_2048
         && (p.num_splits == 32 || p.num_splits == 64);
-    if (!qsa_config_supported(p) || p.d != 256 || p.dv != 256
-        || p.seqlen_q != 1 || p.total_q != p.b || p.b > 16
-        || p.num_splits <= 1 || p.num_splits > 128
-        || (!tiny_grid && !group12_small && (p.h_k != 1 || (p.h != 3 && p.h != 6)))
-        || p.o_head_stride != 256 || p.oaccum_row_stride != 256) { return false; }
+    bool const head_parallel = qsa_config_supported(p) && p.seqlen_q == 1 && p.total_q == p.b && p.b <= 16
+        && (tiny_grid || group12_small || (p.h_k == 1 && (p.h == 3 || p.h == 6)));
+    if (p.d != 256 || p.dv != 256 || p.num_splits <= 1 || p.num_splits > 128
+        || p.o_head_stride != 256 || p.oaccum_row_stride != 256
+        || (!row_parallel && !head_parallel)) { return false; }
+
     dim3 grid(p.total_q, p.h, 256 / 64);
-    if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 128) {
+    if (row_parallel) {
+        constexpr int rows = 4;
+        qsa::combine_rows<<<(work + rows - 1) / rows, rows * 32, 0, stream>>>(
+            static_cast<float const*>(p.oaccum_ptr), static_cast<float const*>(p.softmax_lseaccum_ptr),
+            static_cast<uint2*>(p.o_ptr), static_cast<float*>(p.softmax_lse_ptr),
+            p.total_q, p.h, p.num_splits, p.tile_count_semaphore);
+    } else if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 128) {
         qsa::decode_combine_kernel<128, 16, true><<<grid, 512, 0, stream>>>(p);
     } else if (p.num_splits_dynamic_ptr == nullptr && p.num_splits == 64) {
         qsa::decode_combine_kernel<64, 8, true><<<grid, 256, 0, stream>>>(p);
+    } else if (!p.num_splits_dynamic_ptr && p.num_splits == 32) {
+        qsa::decode_combine_kernel<32, 4><<<grid, 128, 0, stream>>>(p);
     } else if (p.num_splits >= 64) {
         qsa::decode_combine_kernel<0, 8><<<grid, 256, 0, stream>>>(p);
     } else {
@@ -374,6 +456,10 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
         } else {
             launch<Sm80WarpN2, true, true, 80>(p, stream);
         }
+        return true;
+    }
+    if (p.num_splits > 1 && !p.qsa_any_fallback_ptr && qsa_batched_gather(p)) {
+        launch<GqaSharedDirect, true>(p, stream);
         return true;
     }
     if (p.num_splits == 1 && qsa_sm89_small_cache_wave(p)) {
