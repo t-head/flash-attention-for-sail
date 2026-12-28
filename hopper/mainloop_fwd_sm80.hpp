@@ -558,20 +558,13 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
-#ifdef FLASHATTENTION_ENABLE_HD96_PADDED_TRIM
-#ifdef USE_PPU
-    // Padded-head-dim trim inside the existing HD96 kernel instantiation: the SM89 BF16
-    // HD96 forward templates that upstream already builds issue 5 of the 6 QK/PV atoms.
-    // The host dispatch only routes d <= 80 here (larger head dims use the existing HD128
-    // kernel), so no new kernel instantiation is added.
+#if defined(FLASHATTENTION_ENABLE_HD96_PADDED_TRIM) && defined(USE_PPU)
+    // Keep the native HD96 dispatch and omit the last atom only for padded inputs.
     static constexpr bool kTrimPaddedHeadDim =
         ArchTag::kMinComputeCapability == 89 && kHeadDim == 96 && kHeadDimV == 96
         && !Has_softcap && !Is_QSA && !Is_FP8 && !PagedKV && !PagedKVAiu && !AppendKV
-        && !Is_local && !Varlen && !Split && kBlockM > 16
+        && !Is_causal && !Is_local && !Varlen && !Split && kBlockM > 16
         && cute::is_same_v<Element, cutlass::bfloat16_t>;
-#else
-    static constexpr bool kTrimPaddedHeadDim = false;
-#endif
 #else
     static constexpr bool kTrimPaddedHeadDim = false;
 #endif
@@ -2592,7 +2585,8 @@ struct CollectiveMainloopFwdSm80 {
                 } else if constexpr (kTrimPaddedHeadDim) {
                     flash::gemm_sm80<Q_in_regs, false, false, 1, false, 5>(
                         tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
-                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch,
+                        get<1>(params.shape_Q) <= 80 && params.headdim_v <= 80
                     );
                 } else {
                     flash::gemm_sm80<Q_in_regs, false, false,
@@ -2605,7 +2599,8 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (kTrimPaddedHeadDim) {
                     flash::gemm_sm80<Q_in_regs, false, false, false, 5>(
                         tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
-                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
+                        tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch,
+                        get<1>(params.shape_Q) <= 80 && params.headdim_v <= 80
                     );
                 } else {
                     flash::gemm_sm80<Q_in_regs>(
@@ -3163,11 +3158,7 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 {
-                    if constexpr (kTrimPaddedHeadDim) {
-                        flash::gemm_rs_sm80<5>(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-                    } else {
-                        flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
-                    }
+                    flash::gemm_rs_sm80(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
                 }
             }
 #else

@@ -1693,9 +1693,7 @@ def test_d256_training_fwd_grid_z_limit(batch):
     torch.testing.assert_close(lse[[0, -1]], expected_lse, rtol=0, atol=1e-5)
 
 
-@pytest.mark.skipif(
-    cuda_cap != 89 or DISABLE_HDIM96, reason="requires SM89 HD96 forward"
-)
+@pytest.mark.skipif(DISABLE_HDIM96, reason="requires HD96 forward")
 @pytest.mark.parametrize(
     "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
 )
@@ -1710,6 +1708,9 @@ def test_d256_training_fwd_grid_z_limit(batch):
         (80, 80, False, False, 4, (31, 7), 0.0, 1),
         (80, 80, False, True, 1, (-1, -1), 0.0, 2),
         (64, 96, False, False, 4, (-1, -1), 0.0, 1),
+        (88, 88, False, False, 4, (-1, -1), 0.0, 1),
+        (128, 128, False, False, 4, (31, 7), 0.0, 1),
+        (128, 128, False, True, 4, (-1, -1), 0.0, 1),
         (80, 80, False, False, 4, (-1, -1), 2.0, 1),
         (96, 96, False, False, 4, (-1, -1), 0.0, 1),
     ],
@@ -1717,6 +1718,8 @@ def test_d256_training_fwd_grid_z_limit(batch):
 def test_flash_attn_hd96_forward_padded_head_dim(
     d, dv, causal, varlen, kv_heads, window, softcap, num_splits, dtype
 ):
+    if d == 128 and DISABLE_HDIM128:
+        pytest.skip("HD128 is disabled")
     if varlen and os.getenv(
         "FLASH_ATTENTION_DISABLE_VARLEN", "FALSE"
     ) == "TRUE":
@@ -1791,29 +1794,29 @@ def test_flash_attn_hd96_forward_padded_head_dim(
     torch.testing.assert_close(out_det.float(), out.float(),
                                rtol=rtol, atol=atol)
 
-@pytest.mark.skipif(
-    cuda_cap != 89 or DISABLE_HDIM96, reason="requires SM89 HD96 forward"
-)
+@pytest.mark.skipif(DISABLE_HDIM96, reason="requires HD96 forward")
 @pytest.mark.parametrize(
-    "seqlen,spike,pack_gqa",
-    [(1024, False, False), (1024, False, True), (1024, True, False),
-     (10240, False, False)],
+    "seqlen,d,spike,pack_gqa",
+    [
+        (256, 80, False, False), (1024, 72, False, False),
+        (1024, 72, False, True), (1024, 72, True, False),
+        (2048, 80, True, True), (10240, 72, False, False),
+    ],
 )
-def test_flash_attn_hd96_forward_padded_gqa(seqlen, spike, pack_gqa):
-    # Padded head dim (d=72 -> 96) GQA forward: exercises the trimmed QK/PV GEMMs
-    # on long KV spans, a logit spike that forces an O rescale, FP32 LSE agreement
-    # and deterministic replay on the exact kernel.
+def test_flash_attn_hd96_forward_padded_gqa(seqlen, d, spike, pack_gqa):
+    # Check padded QK on long sequences, including a logit spike that
+    # forces output rescaling. Verify FP32 LSE and deterministic replay.
     if pack_gqa and DISABLE_PACKGQA:
         pytest.skip("pack_gqa is disabled")
     torch.manual_seed(0)
-    B, H, HK, D = (10 if seqlen == 1024 else 1), 4, 1, 72
+    B, H, HK, D = max(1, 10240 // seqlen), 4, 1, d
     q = (torch.randn(B, seqlen, H, D, device="cuda") * 0.1).bfloat16()
     k = (torch.randn(B, seqlen, HK, D, device="cuda") * 0.1).bfloat16()
     v = (torch.randn(B, seqlen, HK, D, device="cuda") * 0.1).bfloat16()
     if spike:
         q[:, 0] = 4.0
         k[: B // 2, 0] = 4.0
-        k[B // 2 :, 10] = 4.0
+        k[B // 2 :, seqlen // 2] = 4.0
     kw = dict(causal=False, pack_gqa=pack_gqa, return_attn_probs=True)
     out, lse, *_ = flash_attn_func(q, k, v, **kw)
     ref, _ = attention_ref(q.float(), k.float(), v.float(), causal=False)
@@ -1832,6 +1835,7 @@ def test_flash_attn_hd96_forward_padded_gqa(seqlen, spike, pack_gqa):
         torch.use_deterministic_algorithms(prev)
     assert torch.equal(d1, d2) and torch.equal(dl1, dl2)
     torch.testing.assert_close(d1.float(), out.float(), rtol=0.04, atol=0.012)
+
 
 def test_flash3_bw_compatibility() -> None:
     # Let's try to always stay backward compatible! This will make life easier
