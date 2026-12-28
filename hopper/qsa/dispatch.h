@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include "flash.h"
 
 namespace flash {
@@ -12,6 +13,7 @@ struct QsaConfig {
     static constexpr bool NativeK = false, ShareKV = false;
     static constexpr bool FixedGroup = false, DirectIndex = false, SingleTile = false;
     static constexpr bool DirectGroupIndex = false;
+    static constexpr bool TrimHighRows = false;
     static constexpr bool GroupPrefix = false;
     static constexpr bool Bitmask = false;
     static constexpr bool CombinePrivate = false;
@@ -58,16 +60,27 @@ inline bool qsa_fp8_config_supported(Flash_fwd_params const& p) {
 #endif
 }
 
-// Retain the original single-query configurations as tuned specializations.
-inline bool qsa_fp8_uses_tuned_layout(Flash_fwd_params const& p) {
+// Physical-slot fast paths require one query per batch element and contiguous physical KV pages.
+inline bool qsa_fp8_has_contiguous_layout(Flash_fwd_params const& p) {
     return qsa_fp8_config_supported(p)
-        && ((p.h == 6 && p.h_k == 1) || (p.h == 24 && p.h_k == 2))
         && p.seqlen_q == 1 && p.total_q == p.b && p.b > 0 && p.b <= 65535
-        && p.seqlen_k > 0 && p.seqlen_k <= 65536 && p.page_size == 64
+        && p.seqlen_k > 0
         && p.k_head_stride == 256 && p.v_head_stride == 256
-        && p.k_batch_stride == 64 * p.k_row_stride
-        && p.v_batch_stride == 64 * p.v_row_stride
+        && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
+        && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride
         && p.k_row_stride == p.h_k * 256 && p.v_row_stride == p.k_row_stride;
+}
+
+inline bool qsa_fp8_uses_tuned_layout(Flash_fwd_params const& p) {
+    return ((p.h == 6 && p.h_k == 1) || (p.h == 24 && p.h_k == 2))
+        && p.page_size == 64 && p.seqlen_k <= 65536
+        && qsa_fp8_has_contiguous_layout(p);
+}
+
+inline bool qsa_fp8_uses_low_rows(Flash_fwd_params const& p) {
+    // The single-tile grid places KV heads on y; MMA rows 8..15 must be padding.
+    return p.num_splits == 1 && p.h_k <= 65535 && qsa_fp8_has_contiguous_layout(p)
+        && p.h / p.h_k <= 8;
 }
 
 inline bool qsa_config_supported(Flash_fwd_params const& p) {
@@ -151,10 +164,34 @@ inline bool qsa_sm80_uses_single_tile(Flash_fwd_params const& p) {
 #endif
 }
 
+// Pool capacity estimates gather parallelism. Distinct table rows can still
+// select the same physical tokens, even when the pool fits every row.
+inline bool qsa_batched_gather(Flash_fwd_params const& p) {
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    // With sub-tile pages retain native splits once the unsplit gather fills four waves.
+    return p.arch == 89 && qsa_small_decode_2048(p) && p.h_k > 1
+        && !qsa_sm89_uses_single_tile(p)
+        && (p.page_size == 1 || p.page_size >= 32 || p.total_q * int64_t(p.h_k) <= 4 * p.num_sm)
+        && p.h <= 16 * p.h_k
+        && int64_t(p.total_q) * p.h > 64 && p.b <= 65535
+        && int64_t(p.h_k) * p.num_splits <= 65535
+        && p.page_table_batch_stride && p.seqused_k && !p.seqused_q
+        && p.k_row_stride == p.h_k * 256 && p.v_row_stride == p.k_row_stride
+        && int64_t(p.num_pages) * p.page_size >= int64_t(p.b) * p.seqlen_k;
+#else
+    return false;
+#endif
+}
+
 inline bool qsa_uses_single_tile(Flash_fwd_params const& p) {
-    if (qsa_fp8_uses_tuned_layout(p) && p.pack_gqa) { return true; }
+#ifndef FLASHATTENTION_DISABLE_SM90
+    // Varlen SplitKV uses the persistent scheduler and needs its counter.
+    if (p.num_splits > 1) { return false; }
+#endif
+    if (p.pack_gqa && (qsa_fp8_uses_tuned_layout(p) || qsa_fp8_uses_low_rows(p))) { return true; }
     return qsa_config_supported(p)
-        && (((p.h == 3 * p.h_k || p.h == 6 * p.h_k || p.h == 12 * p.h_k)
+        && ((p.num_splits > 1 && qsa_batched_gather(p))
+            || ((p.h == 3 * p.h_k || p.h == 6 * p.h_k || p.h == 12 * p.h_k)
              && p.k_row_stride == p.v_row_stride
              && (p.k_row_stride == 256 || (p.h == 12 * p.h_k && p.k_row_stride == 512))
              && p.b <= 65535 && int64_t(p.h_k) * p.num_splits <= 65535)

@@ -60,6 +60,9 @@ struct PagedKVManager {
         : (kBytePerRow % 128 == 0 ? 128 : (kBytePerRow % 64 == 0 ? 64 : 32))) / sizeof(Element);
     static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerLoad;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+    // Keep the existing fixed-group schedule. Its Q/K/V pipeline has different register pressure.
+    static constexpr bool InterleaveUnionRow = Is_QSA && QsaConfig::GroupPrefix && !QsaConfig::FixedGroup
+        && QsaConfig::CacheKVInL1 && (QsaConfig::RowBytes == 64 || QsaConfig::RowBytes == 128) && kBlockN == 32 && (NumThreads == 128 || NumThreads == 256);
     static_assert(!QsaConfig::NativeK || (Is_QSA && QsaConfig::Stages == 1
         && QsaConfig::RowBytes == 128
         && ((NumThreads == 32 && kBlockN == 16) || (NumThreads == 64 && (kBlockN == 16 || kBlockN == 32)))
@@ -136,7 +139,8 @@ struct PagedKVManager {
     // Stage 1 reuses each K token index for V.
     static_assert(!ReuseQsaTokenIndex || (Is_QSA && QsaConfig::Stages == 1 && KV_Same_Iter
         && QsaConfig::DirectIndex && (QsaConfig::RowBytes == 128 || QsaConfig::RowBytes == 64)
-        && ((kBlockN == 16 && NumThreads == 32) || ((kBlockN == 16 || kBlockN == 32) && (NumThreads == 64 || NumThreads == 128)))
+        && ((kBlockN == 16 && NumThreads == 32) || ((kBlockN == 16 || kBlockN == 32) && (NumThreads == 64 || NumThreads == 128))
+            || (QsaConfig::GroupPrefix && kBlockN == 32 && NumThreads == 256))
         && kHeadDim == 256 && kHeadDimV == 256
         && std::is_same_v<Element, cutlass::bfloat16_t>));
 #if defined(USE_PPU) && USE_AIU
@@ -606,6 +610,56 @@ struct PagedKVManager {
     };
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+    // A four-warp half owns 32 private rows. For the shared 48-row tile,
+    // all eight warps copy two N16 panels and cooperate on the third.
+    template <bool Shared>
+    CUTLASS_DEVICE int2 union_indices(int first, int tail = 0) const {
+        static_assert(Is_QSA && QsaConfig::GroupPrefix && QsaConfig::DirectIndex);
+        static_assert(NumThreads == 256 && kBlockN == 32 && kGmemThreadsPerRow == 8);
+        int const row = (thread_idx >> 3) & (Shared ? 31 : 15);
+        int const other = Shared ? tail + (thread_idx >> 4) : first + row + 16;
+        return make_int2(__ldg(&mPageTable[first + row]), __ldg(&mPageTable[other]));
+    }
+
+    template <bool Shared, bool IsK, class StageTensor>
+    CUTLASS_DEVICE void load_union_tile(int2 ids, StageTensor&& stage) {
+        static_assert(kHeadDim == 256 && kHeadDimV == 256 && kGmemElemsPerLoad == 8);
+        static_assert(std::is_same_v<Element, cutlass::bfloat16_t>);
+        using Vec = cute::uint128_t;
+        auto const& paged = IsK ? mK_paged : mV_paged;
+        uint64_t const step = uint64_t(QsaConfig::KVStride ? QsaConfig::KVStride
+            : get<0>(stride(paged.layout()))) * sizeof(Element);
+        uint64_t const base = reinterpret_cast<uint64_t>(raw_pointer_cast(paged.data()));
+        auto src = [&](int id) {
+            return reinterpret_cast<Vec const*>(base + uint64_t(uint32_t(id)) * step);
+        };
+        auto* const out = reinterpret_cast<Vec*>(cute::raw_pointer_cast(stage.data()));
+        auto send = [&](Vec const* ptr, int r, int c) {
+            constexpr int row_stride = !Shared && IsK ? 512 : 256;
+            constexpr int col_stride = Shared || IsK ? 1024 : 512;
+            int const dst = (r & 15) * 8 + (r >> 4) * row_stride + ((c >> 3) & 1) * 128
+                + (c >> 4) * col_stride + ((c ^ r) & 7);
+            cute::PPU_CP_ASYNC_CACHEALWAYS<Vec>::copy(ptr[c], out[dst]);
+        };
+        int const row = (thread_idx >> 3) & (Shared ? 31 : 15);
+        auto const* x = src(ids.x);
+        auto const* y = src(ids.y);
+        if constexpr (Shared) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                send(y, 32 + (thread_idx >> 4), (thread_idx & 15) + 16 * i);
+            }
+        }
+        // Stagger the 128-byte stripes issued by the two four-warp groups.
+        int const rotation = (thread_idx >> 7) ^ ((row >> 1) & 1);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int const col = (thread_idx & 7) + 8 * (((i >> 1) + 2 * (i & 1)) ^ rotation);
+            send(x, row, col);
+            if constexpr (!Shared) { send(y, row + 16, col); }
+        }
+    }
+
     template <bool Seqlenk_mask=false>
     CUTLASS_DEVICE
     void prefetch_K_tokens(const int n_block, TensorQsaTokens &tokens) {
@@ -662,7 +716,7 @@ struct PagedKVManager {
 
     template <bool Seqlenk_mask=false,
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-              bool PrefetchedTokens=false,
+              bool PrefetchedTokens=false, bool ValidatedUnion=false,
 #endif
               typename TensorK>
     CUTLASS_DEVICE
@@ -783,7 +837,8 @@ struct PagedKVManager {
                 }
             } else { k_ptr = reinterpret_cast<Element const*>(__shfl_sync(0xffffffff, reinterpret_cast<uint64_t>(tPrKPtr(m / kGmemThreadsPerRow)), (m % kGmemThreadsPerRow), kGmemThreadsPerRow)); }
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-            bool const qsa_valid = !Is_QSA || (token_valid && k_ptr != nullptr);
+            static_assert(!ValidatedUnion || (Is_QSA && QsaConfig::GroupPrefix && !Seqlenk_mask));
+            bool const qsa_valid = !Is_QSA || ValidatedUnion || (token_valid && k_ptr != nullptr);
 #else
             bool const qsa_valid = !Is_QSA || k_ptr != nullptr;
 #endif
@@ -793,13 +848,28 @@ struct PagedKVManager {
             Tensor mK_paged_cur = make_tensor(make_gmem_ptr(k_ptr), Shape<Int<kHeadDim>>{});
             Tensor mK_paged_cur_copy = cute::tiled_divide(mK_paged_cur, Shape<Int<kGmemElemsPerLoad>>{});
             if (QsaConfig::RowBytes || should_load) {
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+                // Prepare guarantees real page IDs even for padding in validated union tiles.
+                // Interleave the two halves of the row without changing the CUTE mapping.
+                constexpr bool Interleave = InterleaveUnionRow && ValidatedUnion && EvenN && !QsaConfig::NativeK
+                    && decltype(size<2>(tKsK))::value >= 4;
+#else
+                constexpr bool Interleave = false;
+#endif
                 #pragma unroll
-                for (int k = 0; k < size<2>(tKsK); ++k) {
+                for (int issue = 0; issue < size<2>(tKsK); ++issue) {
+                    int const issue_stripe = Interleave ? (issue >> 1) + (issue & 1) * (size<2>(tKsK) / 2) : issue;
+                    // Permute the four 128-byte copies identically in source and destination.
+                    int const k = (Interleave && NumThreads == 256 && kGmemThreadsPerRow == 8 && size<2>(tKsK) == 4)
+                        ? (issue_stripe ^ ((thread_idx >> 4) & 1)) : issue_stripe;
                     int const ki = (Is_QSA && QsaConfig::GroupPrefix)
                         ? int(uint32_t(get<1>(tKcK(_0{}, _0{}, k))) / uint32_t(kGmemElemsPerLoad))
                         : get<1>(tKcK(_0{}, _0{}, k)) / kGmemElemsPerLoad;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                    if constexpr (QsaConfig::NativeK) {
+                    if constexpr (Interleave) {
+                        using Atom = cute::Copy_Atom<cute::PPU_CP_ASYNC_CACHEALWAYS<cute::uint128_t>, Element>;
+                        cute::copy(Atom{}, mK_paged_cur_copy(_, ki), tKsK(_, m, k));
+                    } else if constexpr (QsaConfig::NativeK) {
                         // Offset within the native K tile; preserve the tensor's base.
                         uint32_t const offset = native_kv_copy_offset(qsa_native_k_base, m, k);
                         auto dst = make_tensor(make_smem_ptr(&sK(_0{}, _0{})) + offset, Shape<_8>{});
@@ -814,7 +884,11 @@ struct PagedKVManager {
         }
     };
 
-    template <bool Seqlenk_mask=false, bool SkipFullVTailClear=false, typename TensorV>
+    template <bool Seqlenk_mask=false, bool SkipFullVTailClear=false,
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+              bool ValidatedUnion=false,
+#endif
+              typename TensorV>
     CUTLASS_DEVICE
     void load_V(const int n_block, TensorV &&sV) {
 #if defined(__HGGC_ARCH__) &&  __HGGC_ARCH__ >= 100 && defined(USE_PPU) && USE_AIU
@@ -986,19 +1060,35 @@ struct PagedKVManager {
                     }
                 } else { v_ptr = reinterpret_cast<Element const*>(__shfl_sync(0xffffffff, reinterpret_cast<uint64_t>(tPrVPtr(m / kGmemThreadsPerRow)), m % kGmemThreadsPerRow, kGmemThreadsPerRow)); }
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                bool const qsa_valid = !Is_QSA || (token_valid && v_ptr != nullptr);
+                static_assert(!ValidatedUnion || (Is_QSA && QsaConfig::GroupPrefix && !Seqlenk_mask));
+                bool const qsa_valid = !Is_QSA || ValidatedUnion || (token_valid && v_ptr != nullptr);
 #else
                 bool const qsa_valid = Is_QSA ? (v_ptr != nullptr) : true;
 #endif
                 Tensor mV_paged_cur = make_tensor(make_gmem_ptr(v_ptr), Shape<Int<kHeadDimV>>{});
                 Tensor mV_paged_cur_copy = cute::tiled_divide(mV_paged_cur, Shape<Int<kGmemElemsPerLoad>>{});
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+                // Prepare guarantees real page IDs even for padding in validated union tiles.
+                // Interleave the two halves of the row without changing the CUTE mapping.
+                constexpr bool Interleave = InterleaveUnionRow && ValidatedUnion && EvenN && !NativeV
+                    && decltype(size<2>(tVsV))::value >= 4;
+#else
+                constexpr bool Interleave = false;
+#endif
                 #pragma unroll
-                for (int k = 0; k < size<2>(tVsV); ++k) {
+                for (int issue = 0; issue < size<2>(tVsV); ++issue) {
+                    int const issue_stripe = Interleave ? (issue >> 1) + (issue & 1) * (size<2>(tVsV) / 2) : issue;
+                    // Permute the four 128-byte copies identically in source and destination.
+                    int const k = (Interleave && NumThreads == 256 && kGmemThreadsPerRow == 8 && size<2>(tVsV) == 4)
+                        ? (issue_stripe ^ ((thread_idx >> 4) & 1)) : issue_stripe;
                     int const ki = (Is_QSA && QsaConfig::GroupPrefix)
                         ? int(uint32_t(get<1>(tVcV(_0{}, _0{}, k))) / uint32_t(kGmemElemsPerLoad))
                         : get<1>(tVcV(_0{}, _0{}, k)) / kGmemElemsPerLoad;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
-                    if constexpr (NativeV) {
+                    if constexpr (Interleave) {
+                        using Atom = cute::Copy_Atom<cute::PPU_CP_ASYNC_CACHEALWAYS<cute::uint128_t>, Element>;
+                        cute::copy(Atom{}, mV_paged_cur_copy(_, ki), tVsV(_, m, k));
+                    } else if constexpr (NativeV) {
                         uint32_t const offset = native_kv_copy_offset(native_base, m, k);
                         auto dst = make_tensor(make_smem_ptr(&sV(_0{}, _0{})) + offset, Shape<_8>{});
                         cute::copy(gmem_tiled_copy_kv.with(should_load && qsa_valid), mV_paged_cur_copy(_, ki), dst);
