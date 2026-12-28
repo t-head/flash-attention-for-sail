@@ -179,14 +179,40 @@ __device__ __forceinline__ int find_query_batch(int const* cu_q, int batch, int 
 // in their original per-thread order across a Verify4 handoff.
 enum class WindowStage { Whole, Prefix, Finish };
 constexpr int kWindowState = (kAtoms * 8 + 4) * kThreads;
-constexpr int kWindowCut = 7;  // 7 of 16 tiles, including the cost of restarting.
+constexpr int kWindowCut = 7;
+constexpr int kVerifyQueries = 4;
+constexpr int kWindowSlots = 2 * 39;  // Two resident CTAs per CU on M890P.
+constexpr int kPrefixTasks = 3;
+
+// One task covers one query position and 64 heads. If W full waves leave E
+// tasks, E CTAs each take W+1 tasks and the rest take W. Shorten three
+// tasks on each of the E CTAs, keeping the prefix launch within one wave.
+struct WindowSchedule {
+    int waves;
+    int extra;
+
+    __device__ __forceinline__ int task(int block, int item) const {
+        int const count = kPrefixTasks - 1 + int(block < extra);
+        if (item < count) {
+            // The first 3*extra tasks own the saved states, in prefix order.
+            return (kPrefixTasks - 1) * block + min(block, extra) + item;
+        }
+        // Every remaining wave assigns one full task to each CTA.
+        return (item - int(block < extra)) * kWindowSlots + extra + block;
+    }
+};
+
+__host__ __device__ constexpr WindowSchedule window_schedule(int batch, int heads) {
+    int const tasks = batch * kVerifyQueries * (heads / kHeadsPerCTA);
+    return {tasks / kWindowSlots, tasks % kWindowSlots};
+}
 
 template <int WindowLeft, bool Paged, bool VarlenQ = !Paged, bool DirectPaged = false,
           bool SplitKV = false, WindowStage Stage = WindowStage::Whole>
 __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     constexpr bool prefix = Stage == WindowStage::Prefix;
     constexpr bool finish = Stage == WindowStage::Finish;
-    static_assert(Stage == WindowStage::Whole || (WindowLeft == 511 && DirectPaged && !VarlenQ && !SplitKV));
+    static_assert(Stage == WindowStage::Whole || (DirectPaged && !VarlenQ && !SplitKV));
     static_assert(!DirectPaged || Paged);
     static_assert(!SplitKV || Paged);
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
@@ -195,36 +221,35 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
     int const warp = __ppu_read_firstlane(tid / 32);
     int const d_half = warp / 4;
     int const q_head0 = (warp % 4) * 16 + lane / 4;
-    // Adjacent H128 CTAs read the same KV range. Keep shared-memory indices
-    // local to 64 heads and apply the head offset only to global tensors.
     bool const paired = p.num_heads == 2 * kHeadsPerCTA;
-    int const head_offset = paired ? (blockIdx.x % 2) * kHeadsPerCTA : 0;
-    // Two CTAs per CU. The first extra CTAs finish three shortened
-    // queries each. All other CTAs process two whole queries.
     int const block = blockIdx.x;
-    int const extra = finish ? p.batch * 4 - 2 * int(gridDim.x) : 0;
-    bool const heavy = finish && block < extra;
-    int const count = finish ? 2 + int(heavy) : 1;
+    WindowSchedule const schedule = finish ? window_schedule(p.batch, p.num_heads) : WindowSchedule{};
+    int const count = finish ? schedule.waves + int(block < schedule.extra) : 1;
     #pragma unroll 1
     for (int item = 0; item < count; ++item) {
+        if constexpr (finish) {
+            if (item != 0) { __syncthreads(); }
+        }
+        // Both stages use the same task id for the query, head slice and FP32 state.
+        int const task = finish ? schedule.task(block, item) : block;
+        int const head_offset = paired ? (task % 2) * kHeadsPerCTA : 0;
+        int const token = paired ? task / 2 : task;
+        int const query_idx = (prefix || finish) ? token % kVerifyQueries : token;
         int batch = blockIdx.y;
-        int query = paired ? block / 2 : block;
         bool resume = false;
         if constexpr (VarlenQ) {
-            batch = find_query_batch(p.cu_q, p.batch, query);
-        } else if constexpr (prefix) {
-            batch = blockIdx.x / 4;
-            query = blockIdx.x % 4;
-            if (p.lengths[batch] < 511 + 4) { return; }
-        } else if constexpr (finish) {
-            if (item != 0) { __syncthreads(); }
-            int const row = 2 * block + min(block, extra) + item;
-            batch = row / 4;
-            query = row % 4;
-            resume = heavy && p.lengths[batch] >= 511 + 4;
+            batch = find_query_batch(p.cu_q, p.batch, query_idx);
+        } else if constexpr (prefix || finish) {
+            batch = token / kVerifyQueries;
+            // Recheck device lengths on every graph replay, including short histories.
+            bool const full = p.lengths[batch] >= WindowLeft + kVerifyQueries;
+            if constexpr (prefix) {
+                if (!full) { return; }
+            } else {
+                resume = full && task < kPrefixTasks * schedule.extra;
+            }
         }
-        int const query_idx = query;
-        if constexpr (VarlenQ) { query -= p.cu_q[batch]; }
+        int const query = VarlenQ ? query_idx - p.cu_q[batch] : query_idx;
         int const q_start = VarlenQ ? p.cu_q[batch] : 0;
         int const q_capacity = VarlenQ ? p.cu_q[batch + 1] - q_start : p.q_length;
         int const q_count = p.used_q ? p.used_q[batch] : q_capacity;
@@ -330,7 +355,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         fill(softmax.row_max, -INFINITY);
         clear(softmax.row_sum);
         if (resume) {
-            float const* state = p.partial_o + output_token * kWindowState;
+            float const* state = p.partial_o + task * kWindowState;
             #pragma unroll
             for (int j = 0; j < kAtoms * 8; ++j) output[j / 8][j % 8] = state[j * kThreads + tid];
             #pragma unroll
@@ -450,7 +475,7 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
         }
 
         if constexpr (prefix) {
-            float* state = p.partial_o + output_token * kWindowState;
+            float* state = p.partial_o + task * kWindowState;
             // Preserve FP32 state before the lane reduction, the sink and the BF16 store.
             #pragma unroll
             for (int j = 0; j < kAtoms * 8; ++j) state[j * kThreads + tid] = output[j / 8][j % 8];
@@ -526,18 +551,20 @@ __global__ __launch_bounds__(kThreads, 2) void d512_swa_fwd(D512SwaParams p) {
 #endif
 }
 
-void launch_balanced_window(D512SwaParams p, int slots, int extra, float* state, hggcStream_t stream) {
+template <int WindowLeft>
+void launch_balanced_window(D512SwaParams p, float* state, hggcStream_t stream) {
+    auto const schedule = window_schedule(p.batch, p.num_heads);
     // This path uses one KV partition, so its FP32 scratch is otherwise unused.
     p.partial_o = state;
-    auto first = d512_swa_fwd<511, true, false, true, false, WindowStage::Prefix>;
-    auto last = d512_swa_fwd<511, true, false, true, false, WindowStage::Finish>;
+    auto first = d512_swa_fwd<WindowLeft, true, false, true, false, WindowStage::Prefix>;
+    auto last = d512_swa_fwd<WindowLeft, true, false, true, false, WindowStage::Finish>;
     CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(first),
                                   hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
     CHECK_CUDA(hggcFuncSetAttribute(reinterpret_cast<void const*>(last),
                                   hggcFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-    first<<<3 * extra, kThreads, kSmemBytes, stream>>>(p);
+    first<<<kPrefixTasks * schedule.extra, kThreads, kSmemBytes, stream>>>(p);
     CHECK_CUDA(hggcGetLastError());
-    last<<<slots, kThreads, kSmemBytes, stream>>>(p);
+    last<<<kWindowSlots, kThreads, kSmemBytes, stream>>>(p);
 }
 
 // Each batch stages only the union of its exact sliding windows. Inactive
@@ -715,6 +742,10 @@ void launch_d512(D512SwaParams inputs, flash::D512KVPlan plan, void* workspace, 
         return;
     }
 
+    if (plan.state_floats > 0) {
+        launch_balanced_window<WindowLeft>(inputs, static_cast<float*>(workspace), stream);
+        return;
+    }
     bool const split = inputs.num_splits > 1;
     if (plan.layout == Layout::DirectPaged) {
         if (split) { launch_d512_paged<WindowLeft, true, true>(inputs, stream); }
@@ -740,14 +771,26 @@ void launch_d512(D512SwaParams inputs, flash::D512KVPlan plan, void* workspace, 
 }  // namespace flash_d512_detail
 
 int64_t d512_swa_state_floats(Flash_fwd_params const& p) {
-    if (p.h != 64 || p.window_size_left != 511 || p.num_sm != 39 || p.num_splits != 1 ||
-        p.page_size != 64 || !p.s_aux_ptr || p.cu_seqlens_q || p.seqused_q ||
-        p.seqlen_q != 4) {
+    using namespace flash_d512_detail;
+    // Only direct, aligned pages reach this planner. Bound the task count
+    // before computing the grid with 32-bit device indices.
+    if (p.num_sm != kWindowSlots / 2 || p.num_splits != 1 || p.page_size != 64 ||
+        !p.s_aux_ptr || p.cu_seqlens_q || p.seqused_q || p.seqlen_q != kVerifyQueries ||
+        p.b <= 0 || p.b > 5 * kWindowSlots / kVerifyQueries) {
         return 0;
     }
-    const int slots = 2 * p.num_sm;
-    const int64_t extra = int64_t(p.b) * p.seqlen_q - 2 * slots;
-    return extra > 0 && extra <= slots / 3 ? 3 * extra * flash_d512_detail::kWindowState : 0;
+    auto const schedule = window_schedule(p.b, p.h);
+    int const prefix_tasks = kPrefixTasks * schedule.extra;
+    if (prefix_tasks == 0 || prefix_tasks > kWindowSlots) { return 0; }
+    if (p.h == kHeadsPerCTA) {
+        if (p.window_size_left != 511 || schedule.waves != 2) { return 0; }
+    } else {
+        if (p.h != 2 * kHeadsPerCTA || schedule.waves < 2 || schedule.waves > 4) { return 0; }
+        // With exactly 512 keys, a tail below eight tasks costs less than
+        // saving and restoring state. A 513th key adds a masked iteration.
+        if (p.window_size_left == 511 && schedule.extra < 8) { return 0; }
+    }
+    return prefix_tasks * kWindowState;
 }
 
 void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan plan,
@@ -788,12 +831,6 @@ void run_flash_fwd_d512_swa(Flash_fwd_params const& params, flash::D512KVPlan pl
     inputs.partial_lse_split_stride = params.lseaccum_split_stride;
     inputs.partial_lse_batch_stride = params.lseaccum_batch_stride;
     inputs.partial_lse_head_stride = params.lseaccum_head_stride;
-    if (plan.state_floats > 0) {
-        const int slots = 2 * params.num_sm;
-        const int extra = inputs.batch * inputs.q_length - 2 * slots;
-        flash_d512_detail::launch_balanced_window(inputs, slots, extra, static_cast<float*>(workspace), stream);
-        return;
-    }
     if (params.window_size_left == 511) {
         flash_d512_detail::launch_d512<511>(inputs, plan, workspace, stream);
     } else {

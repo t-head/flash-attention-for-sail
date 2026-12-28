@@ -576,11 +576,15 @@ def test_d512_swa(layout, page_size, window_left, has_sink, strided, heads):
 
 
 @requires_paged
-@pytest.mark.parametrize("batch", [39, 40, 41, 42, 43, 44, 45, 46, 60])
+@pytest.mark.parametrize("heads,left,batch", [
+    *((64, 511, b) for b in (39, 40, 41, 42, 43, 44, 45, 46, 60)),
+    *((128, left, b) for left in (511, 512)
+      for b in (19, 20, 21, 22, 23, 29, 30, 31, 32, 33, 39, 40, 41, 42, 43)),
+])
 @pytest.mark.parametrize("contiguous", [False, True])
 @pytest.mark.parametrize("splits", [1] if DISABLE_SPLIT else [1, 4])
 @torch.inference_mode()
-def test_verify4_tail(batch, contiguous, splits):
+def test_verify4_tail(heads, left, batch, contiguous, splits):
     """Compare whole and partitioned queries across graph replays."""
     torch.manual_seed(512)
     table = torch.randperm(batch * 16, device="cuda").int().view(batch, 16)
@@ -589,13 +593,13 @@ def test_verify4_tail(batch, contiguous, splits):
     k, v = kv.split(1, dim=2)
     if contiguous:
         k, v = k.contiguous(), v.contiguous()
-    q = kv.new_empty((batch, 4, 64, 512)).normal_()
-    sink = torch.randn(64, device="cuda")
+    q = kv.new_empty((batch, 4, heads, 512)).normal_()
+    sink = torch.randn(heads, device="cuda")
 
     def forward(start, end):
         return flash_attn_with_kvcache(
             q[start:end], k, v, cache_seqlens=lengths[start:end], page_table=table[start:end],
-            causal=True, window_size=(511, 0), num_splits=splits, s_aux=sink, return_softmax_lse=True,
+            causal=True, window_size=(left, 0), num_splits=splits, s_aux=sink, return_softmax_lse=True,
         )[:2]
 
     forward(0, batch)
@@ -604,9 +608,9 @@ def test_verify4_tail(batch, contiguous, splits):
         output = forward(0, batch)
     for step in range(5):
         if step:
-            lengths.random_(515, 1025)
+            lengths.random_(left + 4, 1025)
             if step == 2:
-                lengths[:12] = lengths.new_tensor([0, 1, 2, 3, 4, 128, 510, 511, 512, 513, 514, 515])
+                lengths[:13] = lengths.new_tensor([0, 1, 2, 3, 4, 128, 510, 511, 512, 513, 514, 515, 516])
             q.normal_()
             sink.normal_()
             sink[0] = 1000.0
