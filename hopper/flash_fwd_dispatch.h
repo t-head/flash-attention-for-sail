@@ -29,6 +29,25 @@ inline bool should_use_hd64_wide_q(Flash_fwd_params const& p) {
 #if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
 #include <cmath>
 
+#ifndef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+// Called after should_use_hd128_team. Fixed-length local attention uses
+// independent loads, while the fixed-length dense kernel shares K/V tiles.
+inline bool use_hd128_fixed_team(Flash_fwd_params const& p) {
+    if (p.cu_seqlens_q || p.cu_seqlens_k || p.seqused_q || p.seqused_k || p.leftpad_k) {
+        return false;
+    }
+    if (p.is_local) {
+        // For narrow, long 2:1 GQA with 4 KiB-aligned row strides, independent
+        // loads beat the extra synchronization for sharing K/V on SM89.
+        constexpr int stride_4k = 4096 / 2;  // BF16 and FP16 elements
+        return p.h == p.h_k || (p.h == 2LL * p.h_k && p.seqlen_q >= 16384 && p.seqlen_k >= 16384
+            && int64_t(p.window_size_left) + p.window_size_right < 2048
+            && p.k_row_stride % stride_4k == 0 && p.v_row_stride % stride_4k == 0);
+    }
+    return p.h == p.h_k && !p.is_causal && p.seqlen_q >= 8192 && p.seqlen_k >= 8192 && p.seqlen_k % 64 == 0;
+}
+#endif
+
 inline bool should_use_hd128_team(Flash_fwd_params const& p) {
     if (p.arch != 89 || p.is_e4m3 || p.d != 128 || p.dv != 128) { return false; }
     if (p.page_table || p.knew_ptr || p.vnew_ptr || p.softcap != 0.f

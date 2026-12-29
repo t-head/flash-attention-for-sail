@@ -687,6 +687,16 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
         } else {
             if (should_use_hd128_team(params)) {
                 CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
+#ifndef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
+                    if constexpr (!Is_causal || Is_local) {
+                        if (use_hd128_fixed_team(params)) {
+                            run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, false /*Varlen*/,
+                                false, false, 1, false, false, false, false, false, true /*kBlockM128*/,
+                                false, false, false, flash::QsaConfig, false, true /*TeamPingPong*/>(params, stream);
+                            return;
+                        }
+                    }
+#endif
                     run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, true /*Varlen*/,
                         false, false, 1, false, false, false, false, false, true /*kBlockM128*/,
                         false, false, false, flash::QsaConfig, false, true /*TeamPingPong*/>(params, stream);

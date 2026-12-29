@@ -1477,6 +1477,44 @@ def test_flash_attn_hd128_partial_tail_and_rescale(dtype, seqlen_k, varlen):
     )
 
 
+@pytest.mark.skipif(
+    not getattr(torch.version, "sail", None)
+    or cuda_cap != 89 or 128 not in COMPILED_HDIMS,
+    reason="requires SM89 HD128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+def test_flash_attn_hd128_dense_v_completion(dtype):
+    # Visit a partial V tile first. Give every full tile a distinct value
+    # and cross the rescale threshold on the last tile visited.
+    q = torch.zeros(1, 4097, 16, 128, device="cuda", dtype=dtype)
+    k = torch.zeros(1, 513, 16, 128, device="cuda", dtype=dtype)
+    v = torch.zeros_like(k)
+    for row, score in enumerate((63, 64, 65)):
+        q[:, row::3, :, 0] = score
+    k[:, 32, :, 0] = 1
+    for tile in range(9):
+        v[:, tile * 64:(tile + 1) * 64, :, tile] = 1
+    scale = math.log(2.0) / 8
+    rows = [0, 1, 2, 127, 128, 4096]
+    logits = q[:, rows, :, :1].double().transpose(1, 2) * scale
+    logits = logits @ k[:, :, :, :1].double().permute(0, 2, 3, 1)
+    ref = (logits.softmax(-1) @ v.double().transpose(1, 2)).transpose(1, 2)
+    for _ in range(3):
+        out, lse = flash_attn_func(
+            q, k, v, softmax_scale=scale, num_splits=1, return_attn_probs=True
+        )[:2]
+        tol = 0.005 if dtype == torch.bfloat16 else 0.0007
+        torch.testing.assert_close(
+            out[:, rows].double(), ref, rtol=tol, atol=tol
+        )
+        torch.testing.assert_close(
+            lse[:, :, rows].double(), logits.logsumexp(-1),
+            rtol=2e-5, atol=2e-4,
+        )
+
+
 @pytest.mark.skipif(128 not in COMPILED_HDIMS, reason="requires HD128")
 @pytest.mark.parametrize(
     "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
@@ -1491,6 +1529,65 @@ def test_flash_attn_hd128_unpaired_query_tile(dtype):
     for _ in range(8):
         out = flash_attn_func(q, k, v, num_splits=1)
         assert torch.count_nonzero(out[:, -127:]).item() == 0
+
+
+@pytest.mark.skipif(128 not in COMPILED_HDIMS, reason="requires HD128")
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+def test_flash_attn_hd128_unpaired_causal_query_tile(dtype):
+    # Causal MHA keeps an unpaired team on the last of 97 query tiles.
+    # 2 batches x 5 heads x 25 groups reach team dispatch on SM89.
+    q = torch.zeros(2, 97 * 128 - 1, 5, 128, device="cuda", dtype=dtype)
+    k = torch.zeros(2, 32768, 5, 128, device="cuda", dtype=dtype)
+    v = torch.ones_like(k)
+    v.view(2, -1, 128, 5, 128)[:, :, 64:].neg_()
+    for _ in range(8):
+        out = flash_attn_func(q, k, v, causal=True, num_splits=1)
+        # Only the last row sees all keys and cancels the V tiles exactly.
+        assert torch.count_nonzero(out[:, -1]).item() == 0
+
+
+@pytest.mark.skipif(
+    128 not in COMPILED_HDIMS
+    or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN") == "TRUE",
+    reason="requires packed HD128",
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize(
+    "heads,kv_heads", [(16, 16), (16, 8), (14, 7), (15, 5)]
+)
+def test_flash_attn_hd128_packed_query_tail(heads, kv_heads, dtype):
+    torch.manual_seed(517)
+    # Two different odd tile counts in one launch exercise unpaired rows
+    # and the last grid position. Distinct KV heads catch incorrect sharing.
+    qs, ks = [0, 1793, 3842], [0, 3217, 6360]
+    q = torch.randn(qs[-1], heads, 128, device="cuda", dtype=dtype)
+    k = torch.randn(ks[-1], kv_heads, 128, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    cu_q = torch.tensor(qs, device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor(ks, device="cuda", dtype=torch.int32)
+    out, lse = flash_attn_varlen_func(
+        q, k, v, cu_q, cu_k, 2049, 3217, num_splits=1,
+        return_attn_probs=True,
+    )[:2]
+    ids = torch.arange(heads, device="cuda") // (heads // kv_heads)
+    for b in range(2):
+        rows = [qs[b], qs[b] + 128, qs[b + 1] - 2, qs[b + 1] - 1]
+        seq = slice(ks[b], ks[b + 1])
+        scores = (
+            q[rows].float().transpose(0, 1)
+            @ k[seq][:, ids].float().permute(1, 2, 0)
+        ) * (128 ** -0.5)
+        want = scores.softmax(-1) @ v[seq][:, ids].float().transpose(0, 1)
+        torch.testing.assert_close(
+            out[rows].float(), want.transpose(0, 1), rtol=1e-2, atol=6e-4
+        )
+        torch.testing.assert_close(
+            lse[:, rows], scores.logsumexp(-1), rtol=1e-5, atol=2e-4
+        )
 
 
 requires_sm89_d256_forward = pytest.mark.skipif(
