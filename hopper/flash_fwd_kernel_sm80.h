@@ -509,6 +509,7 @@ CUTLASS_DEVICE void d256_team_gemm(Acc& acc, A& a, B& b, Mma mma, Load load, Hoo
 }
 
 struct R1Group64Scheduler;
+struct R1Group64Scheduler117;
 
 // D256 handles one Q head per team. D192 groups four Q tiles of a single head. Teams 0/2
 // and 1/3 share tensor units, alternating GEMMs while their partner runs softmax.
@@ -546,7 +547,7 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
         KVStorage kv;
     };
     // Each R1 team reuses its private Q tile for O. The four teams share
-    // two K/V slots after the private regions (4 * 24 + 2 * 70 KiB).
+    // two K/V slots of 70 KiB each, or 74 KiB with K padding.
     struct R1Storage {
         struct Query {
             cute::array_aligned<Element, cute::cosize_v<typename Mainloop::SmemLayoutQ>> smem_q;
@@ -560,7 +561,11 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
     };
     using TeamStorage = std::conditional_t<R1, R1Storage, D256Storage>;
     static constexpr int kTeamBytes = (sizeof(TeamStorage) + 1023) / 1024 * 1024;
-    static constexpr int kSlotElements = kKeyRows * (kHeadDim + kHeadDimV);
+    // Three 64-column K planes. Pad the first two to separate TSM groups.
+    // V stays tightly packed at the original 112-row pitch.
+    static constexpr int kKeyPad = std::is_same_v<Scheduler, R1Group64Scheduler117> ? 16 * 64 : 0;
+    static constexpr int kKeyPlane = kKeyRows * 64 + kKeyPad;
+    static constexpr int kSlotElements = kKeyRows * (kHeadDim + kHeadDimV) + 2 * kKeyPad;
     static_assert(kTeamBytes % alignof(TeamStorage) == 0 && kSlotElements % 8 == 0);
     static_assert(!R1 || (cute::cosize_v<typename Mainloop::SmemLayoutK> == kKeyRows * kHeadDim
                        && cute::cosize_v<typename Mainloop::SmemLayoutV> == kKeyRows * kHeadDimV));
@@ -613,13 +618,34 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
 
         int slot = flat_tile / int(gridDim.y);
         int group = SingleKV ? int(blockIdx.y) : flat_tile % int(gridDim.y);
-        if constexpr (std::is_same_v<Scheduler, R1Group64Scheduler>) {
+        if constexpr (std::is_same_v<Scheduler, R1Group64Scheduler117>) {
             static_assert(R1);
-            // With 64 or 128 local heads and 24K < max Q <= 32K,
-            // each head has 97..128 four-tile query slots.
+            // A head has at least three 39-CTA bands. Keep the short band
+            // next to the longest one so the next wave can reuse the same
+            // K/V prefix. Each head pair meets at its middle bands.
+            constexpr int W = 117;
+            int const limit = W * int(gridDim.y);
+            if (flat_tile < limit) {
+                group = flat_tile / W;
+                int const local = flat_tile % W;
+                int const band = local / 39;
+                // A0 C0 B0 | B1 A1 C1, with A, B, C in decreasing cost.
+                int const mapped = (group & 1) ? (band == 2 ? 2 : 1 - band)
+                                               : (band == 0 ? 0 : 3 - band);
+                slot = 39 * mapped + local % 39;
+            } else {
+                int const local = flat_tile - limit;
+                int const count = int(gridDim.x) - W;
+                group = local / count;
+                slot = W + local - group * count;
+            }
+        } else if constexpr (std::is_same_v<Scheduler, R1Group64Scheduler>) {
+            static_assert(R1);
+            // A head has 79..116 four-tile slots here. With eight local
+            // heads the two-wave path starts at 97 slots.
             // Place the longest 78 slots for each head together (two waves
             // on 39 CUs) so nearby CTAs read the same K/V prefix. Transpose
-            // the remaining 19..50 slots separately, without padding the grid.
+            // the remaining 1..38 slots separately, without padding the grid.
             constexpr int W = 78;
             int const limit = W * int(gridDim.y);
             if (flat_tile < limit) {
@@ -694,6 +720,22 @@ struct FlashAttnFwdD256Team : FlashAttnFwdSm80<Mainloop, Epilogue, Scheduler> {
             // Anchor the last four queries at the sequence end. Only the short
             // prefix can have idle teams, so no long causal scan is duplicated.
             int const nrows = cute::ceil_div(seqlen_info.seqlen_q, kQueryRows);
+            if constexpr (std::is_same_v<Scheduler, R1Group64Scheduler117>) {
+                if (nrows > 384 && slot < 39) {
+                    slot = (7 * slot + (2 * nrows + 3) % 7) % 39;
+                } else if (nrows > 384 && !(group & 1) && slot >= 39 && slot < 78) {
+                    slot = 39 + (7 * (slot - 39) + (2 * nrows + 6) % 7) % 39;
+                }
+            } else if constexpr (std::is_same_v<Scheduler, R1Group64Scheduler>) {
+                // A slot s scans about ceil((4 * nrows - 16 * s) / 7) K tiles.
+                // The second wave starts in order, so s tends to pair with
+                // 77 - s. Queue the pairs with an extra tile first to keep
+                // the next head's K/V reads together. The phase sorts the
+                // rounded pair costs. Stride 7 permutes all 39 slots once.
+                if (nrows > 312 && slot < 39) {
+                    slot = (7 * slot + (2 * nrows + 3) % 7) % 39;
+                }
+            }
             int const end = nrows - 1 - QTiles * slot;
             if (end < 0) { return; }
             int const q_tile = end - team;
@@ -743,7 +785,7 @@ private:
         Element *shared_k, *shared_v;
         if constexpr (R1) {
             shared_k = reinterpret_cast<Element*>(smem_buf + kTeams * kTeamBytes);
-            shared_v = shared_k + kKeyRows * kHeadDim;
+            shared_v = shared_k + kKeyRows * kHeadDim + 2 * kKeyPad;
         } else {
             shared_k = storage.kv.k;
             shared_v = storage.kv.v;
@@ -780,7 +822,9 @@ private:
 
         auto load_k = [&](int block) CUTLASS_LAMBDA_FUNC_INLINE {
             if constexpr (R1) {
-                auto sk = make_tensor(make_smem_ptr(shared_k + (block & 1) * kSlotElements), typename Mainloop::SmemLayoutK{});
+                // partition_D supplies the unpadded plane offset.
+                auto sk = make_tensor(make_smem_ptr(shared_k + (block & 1) * kSlotElements + warp * kKeyPad),
+                                      typename Mainloop::SmemLayoutK{});
                 auto dst = k_thread.partition_D(sk)(_, _, _, _0{});
                 if (warp < 3) { cute::copy(copy_k, src_k(_, _, warp, block), dst(_, _, warp)); }
             } else { cute::copy(copy_k, src_k(_, _, warp, block), dst_k(_, _, warp)); }
@@ -905,8 +949,8 @@ private:
                 auto r = recast<uint32_t>(rK(_, n, a));
                 PPU0015_TSM_LD_SWZL_IMPL<Element, false, false>()(
                     reinterpret_cast<int*>(raw_pointer_cast(r.data())),
-                    kb + (k / 8) * 2 * (kKeyRows * 8) + col * 128 + (R1 && k >= 8 ? 2 : 1) * (k % 8),
-                    64, R1 && k >= 8 ? 1 : kKeyRows * 8, 0);
+                    kb + (k / 8) * 2 * (kKeyPlane / 8) + col * 128 + (R1 && k >= 8 ? 2 : 1) * (k % 8),
+                    64, R1 && k >= 8 ? 1 : kKeyPlane / 8, 0);
             };
             clear(rS);
             // R1 requests the handoff after 70 of 84 QK MMAs. The scheduler may overlap a later MMA.
@@ -1110,9 +1154,10 @@ private:
                 // Below n_mask, the first query has at least one visible
                 // key beyond this tile. The shared scan therefore has a next K.
                 if (!first_team && (!decltype(masked)::value || key_block + 1 < n_max)) {
-                    auto sk = make_tensor(make_smem_ptr(shared_k + ((key_block + 1) & 1) * kSlotElements), typename Mainloop::SmemLayoutK{});
-                    auto dst = k_thread.partition_D(sk)(_, _, _, _0{});
                     int const t = 2 * warp + (team & 1);
+                    auto sk = make_tensor(make_smem_ptr(shared_k + ((key_block + 1) & 1) * kSlotElements + t * kKeyPad),
+                                          typename Mainloop::SmemLayoutK{});
+                    auto dst = k_thread.partition_D(sk)(_, _, _, _0{});
                     if (warp < 2 && t < 3) { cute::copy(copy_k, src_k(_, _, t, key_block + 1), dst(_, _, t)); }
                 }
                 auto release = [&] {

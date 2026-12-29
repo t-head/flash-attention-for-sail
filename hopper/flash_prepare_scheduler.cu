@@ -599,17 +599,21 @@ bool try_d192_team_fwd(Flash_fwd_params& p, hggcStream_t stream) {
             || !aligned(p.o_ptr, p.o_row_stride, p.o_head_stride)) {
         return false;
     }
-    // R1 TP1/TP2. Select on the host, after all dense fast-path checks.
-    auto launch = [&](auto group64) {
+    // Keep the 32-slot schedule through 24K for eight heads.
+    auto launch = [&](auto group64, auto three_waves) {
         return run_flash_fwd<89, 192, 128, 1, T, T, true, false, false, true, false, false, 1,
             false, false, false, false, false, false, false, false, false, flash::QsaConfig,
             false, false, false, false, true /*four teams*/, false,
-            decltype(group64)::value>(p, stream);
+            decltype(group64)::value, decltype(three_waves)::value>(p, stream);
     };
-    if (p.seqlen_q > 24576 && (p.h == 128 || p.h == 64)) {
-        return launch(cute::true_type{});
+    // Each CTA covers four 64-row Q tiles. The third band needs 117 slots.
+    if (p.seqlen_q > 116 * 256) {
+        return launch(cute::true_type{}, cute::true_type{});
     }
-    return launch(cute::false_type{});
+    if (p.seqlen_q > 78 * 256 && (p.seqlen_q > 24576 || p.h >= 16)) {
+        return launch(cute::true_type{}, cute::false_type{});
+    }
+    return launch(cute::false_type{}, cute::false_type{});
 }
 #endif
 

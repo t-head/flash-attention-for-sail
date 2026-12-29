@@ -129,6 +129,11 @@ struct R1Group64Scheduler : SingleTileScheduler<true, false, false, 64> {
     using SingleTileScheduler::SingleTileScheduler;
 };
 
+// Use a separate three-wave instance for grids with at least 117 slots.
+struct R1Group64Scheduler117 : R1Group64Scheduler {
+    using R1Group64Scheduler::R1Group64Scheduler;
+};
+
 // In 8:1 GQA each 64-row packed Q tile spans eight tokens. Sequence b
 // starts at floor(cu[b] / 8) + b. These starts are strictly increasing
 // even with empty sequences. The extra slot covers a partial last tile.
@@ -180,6 +185,7 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
           , bool D256Training = false
           , bool D256SingleKV = false
           , bool R1Group64 = false
+          , bool R1ThreeWaves = false
 #endif
           >
 #else
@@ -395,7 +401,9 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using PackedScheduler = std::conditional_t<Varlen, flash::D256PackedGQAScheduler, SchedulerSingleTile>;
     static_assert(!R1Group64 || (D256Training && !D256SingleKV && !PackGQA && !Split
                   && Varlen && Is_causal && kHeadDim == 192 && kHeadDimV == 128 && kBlockM == 64));
-    using TeamScheduler = std::conditional_t<R1Group64, flash::R1Group64Scheduler, SchedulerSingleTile>;
+    static_assert(!R1ThreeWaves || R1Group64);
+    using GroupScheduler = std::conditional_t<R1ThreeWaves, flash::R1Group64Scheduler117, flash::R1Group64Scheduler>;
+    using TeamScheduler = std::conditional_t<R1Group64, GroupScheduler, SchedulerSingleTile>;
     using D256Kernel = std::conditional_t<PackGQA,
         flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, PackedScheduler>,
         flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, TeamScheduler, D256SingleKV>>;
