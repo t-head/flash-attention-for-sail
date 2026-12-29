@@ -860,7 +860,13 @@ inline int get_num_splits(Flash_fwd_params const& params, bool is_bf16_hd256_dyn
     }
     int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     int num_splits_uppper_bound = num_splits_heuristic(min_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
-    return params.num_splits_dynamic_ptr ? (num_splits_average > 1 ? num_splits_uppper_bound : 1) : num_splits_average;
+    int const splits = params.num_splits_dynamic_ptr ? (num_splits_average > 1 ? num_splits_uppper_bound : 1) : num_splits_average;
+    if (params.arch == 89 && params.is_e4m3 && params.page_table && params.seqlen_q == 1
+        && !params.is_local && params.d_rounded == params.dv_rounded && splits > 1) {
+        int const slots = params.num_sm * ppu_effective_decode_occ(occ, params.d_rounded, true);
+        return limit_ppu_fp8_decode_splits(splits, num_n_blocks, slots / min_mblocks, params.dv);
+    }
+    return splits;
 #else
     int cur_num_splits = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     cur_num_splits = hllm_fa3::adjust_num_splits(cur_num_splits, params);

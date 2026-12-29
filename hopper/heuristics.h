@@ -118,8 +118,8 @@ inline int num_splits_heuristic(int total_mblocks, int num_SMs, int num_n_blocks
 // and standard page sizes (!is_paged_kv || page_size >= 64), where split-combine
 // overhead is a large fraction of total attention latency. Tiny-batch (B=1)
 // single-request decode, small-page paged KV (page_size < 64, which uses the
-// tuned kBlockN=16 path), and longer KV workloads (> 2048) stay on the legacy
-// heuristic.
+// tuned kBlockN=16 path), and longer KV workloads (> 2048) start with the
+// legacy heuristic. Paged FP8 decode can further limit its split count.
 inline bool use_ppu_decode_split_heuristic(
     int arch,
     int seqlen_q,
@@ -142,13 +142,27 @@ inline bool use_ppu_decode_split_heuristic(
         && d_rounded == dv_rounded && !is_qsa && !is_local && !is_bf16_hd256_dynamic_decode;
 }
 
-// Adjust the static occupancy table for SM89 FP8 hd>=256 (kBlockN=32 vs BF16 kBlockN=16)
-// inside the combine-aware short/moderate-KV decode path.
+// FP8 HD256 uses N32 instead of BF16's N16 and fits half as many blocks per CU.
 inline int ppu_effective_decode_occ(int raw_occ, int d_rounded, bool is_e4m3) {
     if (is_e4m3 && d_rounded >= 256) {
         return std::max(1, raw_occ / 2);
     }
     return std::max(1, raw_occ);
+}
+
+inline int limit_ppu_fp8_decode_splits(int splits, int num_n_blocks, int splits_per_wave, int dv) {
+    // Only nonempty partitions count towards a wave. Keep the original parallelism
+    // when each partition already scans more tiles than the wave would merge.
+    int const blocks_per_split = (num_n_blocks - 1) / splits + 1;
+    if (blocks_per_split <= splits_per_wave && int64_t(blocks_per_split) * splits_per_wave < num_n_blocks) {
+        splits = splits_per_wave;
+    }
+
+    // Reuse the decode planner's estimate for scanning N/S tiles and merging S partials.
+    // Above 64 splits the combine kernel already uses its largest automatic bucket.
+    int const merge_limit = int(std::ceil(std::sqrt(8.0 * num_n_blocks)));
+    int const min_combine_splits = dv <= 64 ? 16 : 32;
+    return merge_limit <= 64 ? std::min(splits, std::max(min_combine_splits, merge_limit)) : splits;
 }
 
 inline int ppu_decode_target_ctas(int num_CUs, int occ) {
