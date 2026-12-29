@@ -237,15 +237,18 @@ if not SKIP_CUDA_BUILD:
         "--compress-all",
     ]
 
-    cc_flag = []
-    cc_flag.append("-arch=ppu_10")
-    cc_flag.append("-arch=ppu_15")
+    if USE_PPU and os.getenv("FLASH_ATTN_PPU_ARCHS") == "sm_89":
+        cc_flag = ["-arch=sm_89"]
+    else:
+        cc_flag = ["-arch=ppu_10", "-arch=ppu_15"]
 
     ext_modules.append(
         CUDAExtension(
             name=f"{PACKAGE_NAME}._C",
             sources=sources,
             include_dirs=include_dirs,
+            libraries=["hggcrt1"] if USE_PPU else [],
+            library_dirs=[str(Path(os.environ["PPU_SDK"]) / "lib")] if USE_PPU else [],
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
                 "cxx": ["-O3", "-DPy_LIMITED_API=0x03090000"] + feature_args,

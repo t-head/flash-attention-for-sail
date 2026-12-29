@@ -14,9 +14,18 @@
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
-#include <cmath>
 #include <limits>
+#ifdef USE_PPU
+// Only type identities are needed by host dispatch. Do not mix native
+// half definitions with the CUDA-compatible headers used by PyTorch.
+namespace cutlass {
+struct half_t;
+struct bfloat16_t;
+struct float_e4m3_t;
+}
+#else
 #include <cutlass/numeric_types.h>
+#endif
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
@@ -139,6 +148,11 @@ int adjust_num_splits(int num_splits_in, Flash_fwd_params const& params) {
 #ifdef FA3_HLLM_BUILD
 namespace hllm_fa3 {
 #endif // FA3_HLLM_BUILD
+
+// Torch 2.11 uses a CUDA-compatible handle for the same native PPU stream.
+static inline hggcStream_t current_hggc_stream() {
+    return reinterpret_cast<hggcStream_t>(at::cuda::getCurrentCUDAStream().stream());
+}
 
 #if defined(FLASHATTENTION_HAS_D256_FWD) || defined(FLASHATTENTION_PPU_D512_SWA)
 // AIU stores a signed 32-bit row stride and converts it to bytes before widening.
@@ -1051,7 +1065,7 @@ mha_fwd_get_scheduler_metadata(
         auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, params.page_table, is_varlen && params.num_splits > 1, params.softcap > 0.f, params.knew_ptr);
         int const kBlockM = params.arch >= 90 ? std::get<0>(kBlockMN_kernel_args_sm90) : std::get<0>(kBlockMN_kernel_args_sm8x);
         int const kBlockN = params.arch >= 90 ? std::get<1>(kBlockMN_kernel_args_sm90) : std::get<1>(kBlockMN_kernel_args_sm8x);
-        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        auto stream = current_hggc_stream();
         prepare_varlen_num_blocks(params, stream, params.pack_gqa, kBlockM, kBlockN, false /*enable_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
     }
@@ -1951,7 +1965,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         if (dynamic_decode) {
             // This also initializes a capacity-one plan. No device-to-host read
             // is required to select the NoSplit kernel or suppress its combine.
-            prepare_decode_dynamic_split(params, at::cuda::getCurrentCUDAStream().stream(),
+            prepare_decode_dynamic_split(params, current_hggc_stream(),
                                          decode_m, upstream_nosplit, plan.data_ptr<int>());
             CHECK_CUDA_KERNEL_LAUNCH();
         } else if (use_dynamic_split && params.total_q == 0) {
@@ -1968,7 +1982,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                 params.page_size % 16 == 0 && !params.leftpad_k && !params.use_kblockm_16);
             params.tile_count_semaphore = nullptr;
             params.num_splits_dynamic_ptr = plan.data_ptr<int>();
-            prepare_varlen_num_blocks(params, at::cuda::getCurrentCUDAStream().stream(),
+            prepare_varlen_num_blocks(params, current_hggc_stream(),
                                       params.pack_gqa, std::get<0>(tile), std::get<1>(tile), false);
             CHECK_CUDA_KERNEL_LAUNCH();
         }
@@ -2255,12 +2269,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             workspace = at::empty({plan.state_floats}, q.options().dtype(at::kFloat));
         }
         run_flash_fwd_d512_swa(params, plan, workspace.defined() ? workspace.data_ptr() : nullptr,
-                               at::cuda::getCurrentCUDAStream().stream());
+                               current_hggc_stream());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else
 #endif
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
-        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        auto stream = current_hggc_stream();
         bool launched = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
         if (can_union && run_qsa_union_supported(params)) {
@@ -2785,7 +2799,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tenso
     #endif
 
     if (total_q > 0 && total_k > 0 && num_heads_k > 0) {
-        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        auto stream = current_hggc_stream();
         run_mha_bwd(params, stream);
     } else if (total_k > 0 && num_heads_k > 0) {
         // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
@@ -2914,7 +2928,7 @@ mha_qsa_bwd(at::Tensor dout, at::Tensor q, at::Tensor k, at::Tensor v,
     params.deterministic = deterministic || at::globalContext().deterministicAlgorithms();
     params.arch = arch;
     params.num_sm = dprops->multiProcessorCount;
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    auto stream = current_hggc_stream();
     // The caller supplies valid sparse indices and sequence metadata.
     // Grouped MMA assumes finite operands, and deterministic 10Q requires sorted unique prefixes.
     int const planes = params.deterministic ? qsa_deterministic_kv_planes(params) : 0;
@@ -3052,7 +3066,7 @@ mha_combine(at::Tensor out_partial,         // num_splits x batch_size x seqlen 
     params.arch = at::cuda::getCurrentDeviceProperties()->major * 10 + at::cuda::getCurrentDeviceProperties()->minor;
 
     if (seqlen > 0 && batch_size > 0) {
-        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        auto stream = current_hggc_stream();
         run_mha_fwd_combine(params, stream, false /*enable_pdl*/);
     }
 
@@ -3098,7 +3112,7 @@ void mha_fwd_raw_impl(hggcStream_t cudaStream, T *devPtrQ,
   // stream on that device. CUDAStreamGuard will also restore the current device
   // and stream when it's destroyed
   at::cuda::CUDAStreamGuard g(at::cuda::getStreamFromExternal(
-      static_cast<hggcStream_t>(cudaStream), device_index));
+      reinterpret_cast<cudaStream_t>(cudaStream), device_index));
 
   auto data_type = at::kHalf;
   if constexpr (std::is_same<T, cutlass::bfloat16_t>::value)
