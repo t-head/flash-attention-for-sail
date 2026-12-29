@@ -29,7 +29,7 @@ struct MaskedParams {
     int total_q, num_pages, page_size, h, h_k;
     int64_t page_table_batch_stride;
     int const* page_table;
-    bool contiguous;
+    bool contiguous, is_e4m3;
     int64_t k_batch_stride, k_row_stride, k_head_stride;
     int64_t v_batch_stride, v_row_stride, v_head_stride;
     void const *k_ptr, *v_ptr;
@@ -49,7 +49,7 @@ struct __align__(16) UnionMicroLayout {
     TeamMem team_mem[Teams];
     uint16_t partial_mask[Teams][MaxPartial];
     int32_t hist[Teams][64];
-    int32_t comm8[Teams][8];
+    int32_t comm8[Teams][16];
     int32_t tail_tok[Teams][64];
     uint16_t tail_mask[Teams][64];
     int32_t meta[Teams][32];
@@ -76,15 +76,24 @@ struct MaskedPreparation {
     int *flags, *selected, *chunk_keys, *fallback, *fallback_q, *routes, *private_counts;
     int *cu_q, *used_q, *used_k, *tiles;
     int *micro_start, *micro_len, *micro_lead, *micro_max, *cand_start, *cand_len;
-    int *chunks, *sources, *shared;
+    int *chunks, *sources, *shared, *descale_grp;
     void *k, *v;
     uint32_t* micro_mask;
     int width, mask_stride, max_mask_words;
     int micro_pt_stride, max_micro_slots, union_max_group;
     int mask_group_words, mask_row_u32;
     int64_t avail_mask_bytes;
+    int suffix_meta[84];
     union {
-        __align__(16) uint8_t seen[Warps][2048];
+        struct {
+            __align__(16) uint8_t seen[Warps][2064];
+            int req_loc[257];
+            int req_anc[256];
+            int req_vis0[256];
+            int req_lim[256];
+            int req_str[256];
+        } vm;
+        __align__(16) uint8_t seen[Warps][2064];
         unsigned dense[Warps][64];
         UnionMicroSmem u;
     };
@@ -114,6 +123,7 @@ struct Workspace {
     int *cu_q, *cu_k, *used_q, *used_k, *sources, *tiles;
     int *micro_start, *micro_len, *micro_lead, *micro_max, *cand_start, *cand_len;
     int *row_cu, *fallback_q, *selected, *shared, *set_bits, *chunk_keys, *chunk_indices, *private_table;
+    int *row_req, *descale_same, *descale_grp;
     void *k, *v, *priv;
     uint32_t* micro_mask;
     float* priv_lse;
@@ -149,6 +159,9 @@ struct Workspace {
         chunk_keys = p + l.chunk_keys_offset;
         chunk_indices = p + l.chunk_indices_offset;
         private_table = p + l.private_table_offset;
+        row_req = p + l.row_req_offset;
+        descale_same = p + l.descale_same_offset;
+        descale_grp = p + l.descale_grp_offset;
         k = b + l.kv_offset;
         v = b + l.kv_offset + l.kv_bytes;
         priv = b + l.private_offset;
@@ -159,8 +172,12 @@ struct Workspace {
         int64_t const available = reinterpret_cast<uintptr_t>(private_table) - start;
         bool const short_mask = params.seqlen_k >= 64 && short_dense_work(params.total_q, params.h, params.h_k);
         max_mask_words = (params.seqlen_k > 512 || short_mask) && available > 0 ? int(available / 2) : 0;
-        union_max_group = long_gqa16 ? 4 : gqa == 16 ? 8 : gqa == 12 ? 5 : gqa == 8 ? 8 : (gqa > 0 && gqa < 8 ? std::min(10, 64 / gqa) : 1);
-        int const gqa_cap = long_gqa16 ? 3584 : gqa == 16 ? 4352 : gqa == 12 ? 3840 : gqa == 8 ? 4352 : 4864;
+        union_max_group = params.is_e4m3
+            ? ((gqa > 0 && gqa <= 16) ? std::min(10, 64 / gqa) : 1)
+            : (long_gqa16 ? 4 : gqa == 16 ? 8 : gqa == 12 ? 5 : gqa == 8 ? 8 : (gqa > 0 && gqa < 8 ? std::min(10, 64 / gqa) : 1));
+        int const gqa_cap = params.is_e4m3
+            ? (gqa == 16 ? 3584 : gqa == 12 ? 3840 : gqa == 8 ? 4352 : 4864)
+            : (long_gqa16 ? 3584 : gqa == 16 ? 4352 : gqa == 12 ? 3840 : gqa == 8 ? 4352 : 4864);
         int const seq_cap = std::min(gqa_cap, union_max_group * ((params.seqlen_k + 63) / 64 * 64));
         micro_pt_stride = std::max(l.kv_width, seq_cap);
         mask_group_words = std::max(1, union_max_group);
@@ -215,6 +232,45 @@ __device__ __forceinline__ int load(int const* pointer) {
     return *reinterpret_cast<int const volatile*>(pointer);
 }
 
+__host__ __device__ __forceinline__ bool union_has_batch_descale(Flash_fwd_params const& p) {
+    return p.is_e4m3 && p.b > 1
+        && ((p.q_descale_ptr != nullptr && p.q_descale_batch_stride != 0)
+            || (p.k_descale_ptr != nullptr && p.k_descale_batch_stride != 0)
+            || (p.v_descale_ptr != nullptr && p.v_descale_batch_stride != 0));
+}
+
+__device__ __forceinline__ bool descale_same_at(int const* grp, int row) {
+    if (!grp || row <= 0) { return true; }
+    return __ldg(grp + row) == __ldg(grp + row - 1);
+}
+
+__device__ __forceinline__ bool range_descale_uniform(int const* grp, int begin, int end) {
+    if (!grp || end - begin <= 1) { return true; }
+    return __ldg(grp + begin) == __ldg(grp + end - 1);
+}
+
+__device__ __forceinline__ bool descale_diff_req(Flash_fwd_params const& p, int req_a, int req_b) {
+    if (req_a == req_b) { return false; }
+    for (int h = 0; h < p.h_k; ++h) {
+        if (p.q_descale_ptr && p.q_descale_batch_stride != 0) {
+            float const a = __ldg(p.q_descale_ptr + int64_t(req_a) * p.q_descale_batch_stride + int64_t(h) * p.q_descale_head_stride);
+            float const b = __ldg(p.q_descale_ptr + int64_t(req_b) * p.q_descale_batch_stride + int64_t(h) * p.q_descale_head_stride);
+            if (__float_as_uint(a) != __float_as_uint(b)) { return true; }
+        }
+        if (p.k_descale_ptr && p.k_descale_batch_stride != 0) {
+            float const a = __ldg(p.k_descale_ptr + int64_t(req_a) * p.k_descale_batch_stride + int64_t(h) * p.k_descale_head_stride);
+            float const b = __ldg(p.k_descale_ptr + int64_t(req_b) * p.k_descale_batch_stride + int64_t(h) * p.k_descale_head_stride);
+            if (__float_as_uint(a) != __float_as_uint(b)) { return true; }
+        }
+        if (p.v_descale_ptr && p.v_descale_batch_stride != 0) {
+            float const a = __ldg(p.v_descale_ptr + int64_t(req_a) * p.v_descale_batch_stride + int64_t(h) * p.v_descale_head_stride);
+            float const b = __ldg(p.v_descale_ptr + int64_t(req_b) * p.v_descale_batch_stride + int64_t(h) * p.v_descale_head_stride);
+            if (__float_as_uint(a) != __float_as_uint(b)) { return true; }
+        }
+    }
+    return false;
+}
+
 __device__ __forceinline__ int location(int const* loc, int request, int rows) {
     return loc ? __ldg(loc + request) : (request == 0 ? 0 : rows);
 }
@@ -239,6 +295,12 @@ __device__ __forceinline__ int row_selected_count(Flash_fwd_params const& p, int
 
 __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc, int requests, Workspace w) {
     int const lane = threadIdx.x & 31;
+    bool const check_descale = union_has_batch_descale(p);
+    auto row_to_req = [&](int r) -> int {
+        if (p.seqlen_q == 1) { return r; }
+        return p.cu_seqlens_q ? request_for_row(p.cu_seqlens_q, p.b, r, p.total_q) : (r / p.seqlen_q);
+    };
+    int my_descale_bits = 0;
     bool const fast_req = p.h_k > 0 && p.seqlen_q != 1 && p.b > 0 && p.b <= 32;
     if (fast_req) {
         int const req_end = lane < p.b ? __ldg(p.cu_seqlens_q + lane + 1) : INT_MAX;
@@ -270,6 +332,19 @@ __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc
                 w.routes[row] = w.private_counts[row] = 0;
                 w.row_cu[row] = row;
                 w.fallback_q[row] = 1;
+                if (check_descale) {
+                    w.row_req[row] = request;
+                    bool const diff_prev = row > 0 && row == beg && descale_diff_req(p, row_to_req(row - 1), request);
+                    w.descale_same[row] = diff_prev ? 1 : 0;
+                    if (diff_prev) { my_descale_bits |= 1; }
+                    if (loc) {
+                        int const r_loc = requests == 1 ? 0 : request_for_row(loc, requests, row, p.total_q);
+                        int const ref_row = location(loc, r_loc, p.total_q);
+                        if (row > ref_row && descale_diff_req(p, row_to_req(ref_row), request)) { my_descale_bits |= 2; }
+                    } else if (diff_prev) {
+                        my_descale_bits |= 2;
+                    }
+                }
             }
         }
     } else {
@@ -278,11 +353,55 @@ __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc
             w.routes[row] = w.private_counts[row] = 0;
             w.row_cu[row] = row;
             w.fallback_q[row] = 1;
+            if (check_descale) {
+                int const req = row_to_req(row);
+                w.row_req[row] = req;
+                bool const diff_prev = row > 0 && descale_diff_req(p, row_to_req(row - 1), req);
+                w.descale_same[row] = diff_prev ? 1 : 0;
+                if (diff_prev) { my_descale_bits |= 1; }
+                if (p.is_e4m3) {
+                    // A request is nonuniform iff one of its interior adjacent pairs differs.
+                    if (diff_prev && (!loc || row > location(loc,
+                        requests == 1 ? 0 : request_for_row(loc, requests, row, p.total_q), p.total_q))) {
+                        my_descale_bits |= 2;
+                    }
+                } else if (loc) {
+                    int const r_loc = requests == 1 ? 0 : request_for_row(loc, requests, row, p.total_q);
+                    int const ref_row = location(loc, r_loc, p.total_q);
+                    if (row > ref_row && descale_diff_req(p, row_to_req(ref_row), req)) { my_descale_bits |= 2; }
+                } else if (diff_prev) {
+                    my_descale_bits |= 2;
+                }
+            }
+        }
+    }
+    if (check_descale) {
+        int const blk_bits = (__syncthreads_or((my_descale_bits & 1) != 0) ? 1 : 0)
+                           | (__syncthreads_or((my_descale_bits & 2) != 0) ? 2 : 0);
+        if (threadIdx.x == 0) {
+            if (blockIdx.x < 512) { w.descale_same[p.total_q + blockIdx.x] = blk_bits; }
+            else if (blk_bits) { atomicOr(w.descale_same + p.total_q + (blockIdx.x & 511), blk_bits); }
+        }
+    }
+    bool const pre_mask_init = loc && w.max_mask_words && p.total_q >= 2
+        && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
+        && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
+    if (pre_mask_init) {
+        MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
+        for (int row = int(blockIdx.x) * Threads + threadIdx.x; row < p.total_q; row += int(gridDim.x) * Threads) {
+            mw.mask_offsets[row] = -1;
+        }
+        for (int request = int(blockIdx.x) * Threads + threadIdx.x; request < requests; request += int(gridDim.x) * Threads) {
+            mw.cu_k_masked[request] = INT_MAX;
+            mw.used_k_masked[request] = mw.used_q_masked[request] = -1;
         }
     }
     if (blockIdx.x != 0) { return; }
-    if (threadIdx.x == 0) { w.row_cu[p.total_q] = p.total_q; }
-    if (threadIdx.x >= 1 && threadIdx.x <= 79) { w.flags[threadIdx.x] = 0; }
+    if (threadIdx.x == 0) {
+        w.row_cu[p.total_q] = p.total_q;
+        if (p.is_e4m3) { w.row_req[p.total_q] = 0; }
+    }
+    if (threadIdx.x >= 1 && threadIdx.x <= 83) { w.flags[threadIdx.x] = 0; }
     bool invalid = location(loc, 0, p.total_q) != 0 || location(loc, requests, p.total_q) != p.total_q;
     for (int i = threadIdx.x; i < requests; i += Threads) {
         int const begin = location(loc, i, p.total_q), end = location(loc, i + 1, p.total_q);
@@ -290,6 +409,85 @@ __device__ __forceinline__ void init_validate(Flash_fwd_params p, int const* loc
     }
     bool const any_invalid = __syncthreads_or(invalid);
     if (threadIdx.x == 0) { w.flags[0] = !any_invalid; }
+    // Fast-path: for all-dense (<=2048) batches (1..256 requests), compute anchors on block 0
+    // right here before the first grid.sync() to eliminate masked_anchors + guard_masked + 2 grid.sync()s.
+    if (!any_invalid && pre_mask_init && requests >= 1 && requests <= 256 && w.mask_stride * 64 >= 2048) {
+        int const c_first = row_selected_count(p, 0);
+        int const c_last = row_selected_count(p, p.total_q - 1);
+        if (c_first > 0 && c_first < 2048 && c_last > 0 && c_last < 2048) {
+            MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
+            int const warp = threadIdx.x >> 5;
+            int const limit = w.mask_stride * 64;
+            int64_t const cap = int64_t(p.num_pages) * p.page_size;
+            bool my_ok = true;
+            bool my_worth = false;
+            for (int r = warp; r < requests; r += Warps) {
+                int const beg = location(loc, r, p.total_q);
+                int const end = location(loc, r + 1, p.total_q);
+                int const c0 = (beg < end) ? row_selected_count(p, beg) : 0;
+                int const c1 = (beg + 1 < end) ? row_selected_count(p, beg + 1) : (c0 + 1);
+                int64_t const max_vis = int64_t(c0) + (end - beg - 1);
+                bool r_ok = (beg < end) && c0 > 0 && c0 < 2048
+                    && (end == beg + 1 || c1 == c0 + 1) && max_vis <= 2048;
+                int lo = INT_MAX, hi = -1;
+                if (r_ok) {
+                    int const* table = p.page_table + int64_t(beg) * p.page_table_batch_stride;
+                    if (c0 == 1) {
+                        lo = hi = __ldg(table);
+                    } else {
+                        int const head = min(c0, int((16u - (reinterpret_cast<uintptr_t>(table) & 15u)) & 15u) >> 2);
+                        if (lane < head) { int const tok = __ldg(table + lane); lo = min(lo, tok); hi = max(hi, tok); }
+                        int const* atable = table + head;
+                        int const rem = c0 - head, full = rem & ~3;
+                        for (int base = 0; base < full; base += 128) {
+                            int const i = base + lane * 4;
+                            if (i < full) {
+                                int4 const v = __ldg(reinterpret_cast<int4 const*>(atable + i));
+                                lo = min(lo, min(min(v.x, v.y), min(v.z, v.w)));
+                                hi = max(hi, max(max(v.x, v.y), max(v.z, v.w)));
+                            }
+                        }
+                        if (lane < rem - full) { int const tok = __ldg(atable + full + lane); lo = min(lo, tok); hi = max(hi, tok); }
+                        #pragma unroll
+                        for (int d = 16; d; d >>= 1) {
+                            lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, d));
+                            hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, d));
+                        }
+                    }
+                    r_ok = lo >= 0 && hi >= 0 && int64_t(hi) - lo < limit && int64_t(hi) < cap
+                        && lo <= INT_MAX - 2048 && int64_t(lo) + max_vis <= cap;
+                }
+                bool const worth = max_vis > 512 || (max_vis >= 64 && short_dense_work(p.total_q, p.h, p.h_k));
+                if (p.total_q < 2048 && p.h >= 12 * p.h_k) { r_ok &= worth; }
+                my_ok &= r_ok;
+                my_worth |= (r_ok && worth);
+                if (lane == 0 && r_ok) {
+                    mw.cu_q_masked[r] = beg;
+                    mw.cu_k_masked[r] = lo;
+                    mw.used_q_masked[r] = 0;
+                    mw.used_k_masked[r] = c0;
+                }
+            }
+            bool const all_ok = __syncthreads_and(my_ok);
+            bool const any_worth = __syncthreads_or(my_worth);
+            if (all_ok && any_worth) {
+                if (threadIdx.x == 0) {
+                    mw.cu_q_masked[requests] = p.total_q;
+                    mw.cu_k_masked[requests] = int(cap);
+                    w.flags[11] = requests;
+                    w.flags[13] = 1;
+                    w.flags[16] = 2;
+                    w.flags[68] = 0;
+                    w.flags[69] = p.total_q;
+                }
+            } else {
+                if (threadIdx.x < requests) {
+                    mw.cu_k_masked[threadIdx.x] = INT_MAX;
+                    mw.used_k_masked[threadIdx.x] = mw.used_q_masked[threadIdx.x] = -1;
+                }
+            }
+        }
+    }
 }
 
 __device__ __forceinline__ int chunk_slot(int offset, int request) {
@@ -1107,8 +1305,9 @@ __device__ __forceinline__ int block_pair_overlap_blocks(
 
 __device__ __forceinline__ void discover_micro(MaskedParams const& p, int const* loc,
     int requests, MaskedPreparation& w) {
-    int const max_group = PrefixRows / (p.h / p.h_k);
+    int const max_group = p.is_e4m3 ? w.union_max_group : (PrefixRows / (p.h / p.h_k));
     auto same_micro_sig = [&](int r0, int r1) -> bool {
+        if (w.descale_grp && !descale_same_at(w.descale_grp, r1)) { return false; }
         auto const* a = p.page_table + int64_t(r0) * p.page_table_batch_stride;
         auto const* b = p.page_table + int64_t(r1) * p.page_table_batch_stride;
         if (__ldg(a) != __ldg(b)) { return false; }
@@ -1144,6 +1343,19 @@ __device__ __forceinline__ void discover_micro(MaskedParams const& p, int const*
             }
         }
     }
+}
+
+__device__ __forceinline__ int4 read_quad_fast(int const* q, int shift) {
+    if (shift == 0) { return __ldg(reinterpret_cast<int4 const*>(q)); }
+    if (shift == 2) {
+        int2 const a = __ldg(reinterpret_cast<int2 const*>(q));
+        int2 const b = __ldg(reinterpret_cast<int2 const*>(q + 2));
+        return make_int4(a.x, a.y, b.x, b.y);
+    }
+    int const a = __ldg(q);
+    int2 const m = __ldg(reinterpret_cast<int2 const*>(q + 1));
+    int const b = __ldg(q + 3);
+    return make_int4(a, m.x, m.y, b);
 }
 
 __device__ __forceinline__ int4 load_token_quad(int const* row, int index, int count) {
@@ -1192,15 +1404,13 @@ struct AlignedRowReader {
         int const i = base + lane * 4;
         int const qidx = (base >> 2) + lane;
         int const max_aligned_q = (cnt - head) >> 2;
-        int4 prev;
-        prev.x = __shfl_up_sync(0xffffffffu, cur.x, 1);
-        prev.y = __shfl_up_sync(0xffffffffu, cur.y, 1);
-        prev.z = __shfl_up_sync(0xffffffffu, cur.z, 1);
+        int4 prev = make_int4(0, 0, 0, 0);
+        if (head >= 3) { prev.y = __shfl_up_sync(0xffffffffu, cur.y, 1); }
+        if (head >= 2) { prev.z = __shfl_up_sync(0xffffffffu, cur.z, 1); }
         prev.w = __shfl_up_sync(0xffffffffu, cur.w, 1);
         if (lane == 0) { prev = carry; }
-        carry.x = __shfl_sync(0xffffffffu, cur.x, 31);
-        carry.y = __shfl_sync(0xffffffffu, cur.y, 31);
-        carry.z = __shfl_sync(0xffffffffu, cur.z, 31);
+        if (head >= 3) { carry.y = __shfl_sync(0xffffffffu, cur.y, 31); }
+        if (head >= 2) { carry.z = __shfl_sync(0xffffffffu, cur.z, 31); }
         carry.w = __shfl_sync(0xffffffffu, cur.w, 31);
         if (i >= full) { return make_int4(0, 0, 0, 0); }
         if (qidx >= max_aligned_q) { return load_token_quad(raw, i, cnt); }
@@ -1587,6 +1797,7 @@ __device__ __forceinline__ void discover_masked_segments(unsigned address) {
                     continuation = int64_t(max(b, max(b_mid, b_last))) - min(b, min(b_mid, b_last)) >= limit;
                 }
             }
+            if (w.descale_grp && !descale_same_at(w.descale_grp, row)) { continuation = false; }
             start = !continuation;
         }
         int const lane = threadIdx.x % 32;
@@ -1639,10 +1850,27 @@ __device__ __forceinline__ void compact_masked_segments(unsigned address) {
     }
 }
 
+constexpr int Fp8SplitFirst = 2304;
+constexpr int Fp8SplitStep = 56;
+
 __device__ __forceinline__ int compute_req_limit(
     MaskedParams const& p, int requests, int visible0, int64_t max_vis, bool high_overlap, bool med_overlap, int limit,
     bool request_suffixes = false
 ) {
+    if (p.is_e4m3) {
+        if (p.h < 12 * p.h_k) { return limit; }
+        int cutoff;
+        if (p.h == 16 * p.h_k) {
+            cutoff = p.total_q >= 4096
+                ? (high_overlap ? 2048 : (request_suffixes || med_overlap) ? 2560 : 2816)
+                : (high_overlap ? 2816 : (request_suffixes || med_overlap) ? 3328 : 3584);
+        } else if (p.h == 12 * p.h_k) {
+            cutoff = p.total_q >= 4096
+                ? (high_overlap ? 2560 : 3072)
+                : (high_overlap ? 3072 : (request_suffixes || med_overlap) ? 3840 : 4096);
+        } else { return limit; }
+        return max_vis - cutoff < 256 ? limit : min(limit, cutoff);
+    }
     // Split only after the multi-request probe, leaving other routes unchanged.
     if (request_suffixes) {
         bool const long_gqa16_suffix = p.h == 16 * p.h_k && requests > 1
@@ -1685,7 +1913,7 @@ __device__ __forceinline__ int masked_prefix_rows_gqa16(int rows, int visible, i
     return min(min(limit + 1 - visible, rows), min(tile_end, causal_end));
 }
 
-__device__ __forceinline__ void masked_anchors(unsigned address, bool early = false) {
+__device__ __forceinline__ void masked_anchors_and_guard(unsigned address, bool early = false, bool pre_inited = false, bool run_guard = false) {
     auto& w = *reinterpret_cast<MaskedPreparation*>(__cvta_shared_to_generic(address));
     auto const& p = w.params;
     int const capacity = w.loc ? w.requests : min(p.total_q, 256);
@@ -1694,7 +1922,7 @@ __device__ __forceinline__ void masked_anchors(unsigned address, bool early = fa
     int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int const limit = w.mask_stride * 64;
     auto grid = cooperative_groups::this_grid();
-    if (w.loc || !early) {
+    if (!pre_inited && (w.loc || !early)) {
         for (int request = int(blockIdx.x) * Threads + threadIdx.x; request < capacity; request += int(gridDim.x) * Threads) {
             mw.cu_k_masked[request] = INT_MAX;
             mw.used_k_masked[request] = mw.used_q_masked[request] = -1;
@@ -1744,12 +1972,16 @@ __device__ __forceinline__ void masked_anchors(unsigned address, bool early = fa
         }
     }
     grid.sync();
-    for (int request = int(blockIdx.x) * Threads + threadIdx.x; request < capacity; request += int(gridDim.x) * Threads) {
+    bool const fused_b0 = run_guard && capacity <= Threads;
+    auto finalize_req = [&](int request) {
         int const begin = w.loc ? location(w.loc, request, p.total_q) : load(mw.cu_q_masked + request);
         int const end = w.loc ? location(w.loc, request + 1, p.total_q) : load(mw.cu_q_masked + request + 1);
         int const count = request < requests && begin < end ? load(w.selected + begin) : 0;
         int const lo = load(mw.cu_k_masked + request), hi = load(mw.used_k_masked + request);
         bool eligible = hi >= 0 && lo >= 0 && lo != INT_MAX;
+        if (eligible && w.descale_grp) {
+            eligible &= range_descale_uniform(w.descale_grp, begin, end);
+        }
         int visible = count;
         if (eligible && count >= 2048) {
             int probe = begin;
@@ -1760,14 +1992,22 @@ __device__ __forceinline__ void masked_anchors(unsigned address, bool early = fa
         }
         int const visible0 = visible;
         int64_t const max_vis = int64_t(visible0) + (end - begin - 1);
+        bool const request_suffixes = requests > 1 && load(w.flags + 75) == 1;
         int const req_limit = compute_req_limit(p, requests, visible0, max_vis,
-            load(w.flags + 79) != 0, load(w.flags + 77) != 0, limit, requests > 1 && load(w.flags + 75) == 1);
+            load(w.flags + 79) != 0, load(w.flags + 77) != 0, limit, request_suffixes);
         if (early && eligible && max_vis > req_limit) { atomicOr(w.flags + 15, 1); }
         bool const gqa16_short = w.loc && requests == 1
-            && ((p.h == 16 * p.h_k && p.total_q >= (p.h_k >= 2 ? 768 : 1024))
-                || (p.h == 12 * p.h_k && p.total_q >= 768))
-            && int64_t(p.num_pages) * p.page_size <= 3584;
-        if (eligible && visible >= 2048) { eligible = (gqa16_short || p.total_q >= 2048) && max_vis <= req_limit; }
+            && (p.is_e4m3 ? (p.total_q >= 256)
+                : (((p.h == 16 * p.h_k && p.total_q >= (p.h_k >= 2 ? 768 : 1024))
+                    || (p.h == 12 * p.h_k && p.total_q >= 768))
+                   && int64_t(p.num_pages) * p.page_size <= 3584));
+        if (eligible && visible >= 2048) {
+            // A split request still needs its anchor to verify the masked prefix.
+            bool const fp8_prefix = p.is_e4m3 && (request_suffixes && p.h >= 12 * p.h_k
+                ? visible <= Fp8SplitFirst + 31 * Fp8SplitStep
+                : req_limit < limit && visible <= req_limit && max_vis <= limit);
+            eligible = (gqa16_short || p.total_q >= 2048) && (max_vis <= req_limit || fp8_prefix);
+        }
         bool const worth_dense = max_vis > 512 || (max_vis >= 64 && short_dense_work(p.total_q, p.h, p.h_k));
         if (p.total_q < 2048 && p.h >= 12 * p.h_k) { eligible &= worth_dense; }
         if (eligible && worth_dense) { atomicOr(w.flags + 13, 1); }
@@ -1776,12 +2016,32 @@ __device__ __forceinline__ void masked_anchors(unsigned address, bool early = fa
         if (eligible) { atomicAdd(w.flags + 11, 1); }
         mw.used_q_masked[request] = 0;
         mw.used_k_masked[request] = eligible ? visible : 0;
+    };
+    if (fused_b0) {
+        if (blockIdx.x == 0) {
+            if (threadIdx.x < capacity) { finalize_req(threadIdx.x); }
+            if (threadIdx.x == 0) {
+                w.flags[9] = w.flags[10] = 0;
+                if (w.loc) { mw.cu_q_masked[capacity] = p.total_q; }
+                mw.cu_k_masked[capacity] = int64_t(p.num_pages) * p.page_size;
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int request = int(blockIdx.x) * Threads + threadIdx.x; request < capacity; request += int(gridDim.x) * Threads) {
+            finalize_req(request);
+        }
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            w.flags[9] = w.flags[10] = 0;
+            if (w.loc) { mw.cu_q_masked[capacity] = p.total_q; }
+            mw.cu_k_masked[capacity] = int64_t(p.num_pages) * p.page_size;
+        }
+        if (run_guard) { grid.sync(); }
     }
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        w.flags[9] = w.flags[10] = 0;
-        if (w.loc) { mw.cu_q_masked[capacity] = p.total_q; }
-        mw.cu_k_masked[capacity] = int64_t(p.num_pages) * p.page_size;
-    }
+}
+
+__device__ __forceinline__ void masked_anchors(unsigned address, bool early = false) {
+    masked_anchors_and_guard(address, early, false, false);
 }
 
 __device__ __forceinline__ void guard_masked(unsigned address) {
@@ -1798,7 +2058,7 @@ __device__ __forceinline__ void guard_masked(unsigned address) {
         if (!visible) { continue; }
         low_prefix |= visible < 2048;
         int const length = load(mw.cu_q_masked + request + 1) - load(mw.cu_q_masked + request);
-        int const bm = (p.h_k > 0 && (p.h == 16 * p.h_k || p.h == 12 * p.h_k)) ? 64 : 256;
+        int const bm = (p.is_e4m3 || (p.h_k > 0 && (p.h == 16 * p.h_k || p.h == 12 * p.h_k))) ? 64 : 256;
         tiles += (length * (p.h / p.h_k) + bm - 1) / bm;
     }
     bool const any_low = __syncthreads_or(low_prefix);
@@ -1814,57 +2074,328 @@ __device__ __forceinline__ void guard_masked(unsigned address) {
         // prefixes with the number of waves of Group4Prefix CTAs. Each
         // group needs a separate main-kernel CTA for each KV head.
         if (requests > 1 && w.loc && load(w.flags + 75) == 1) {
-            bool const paired_gqa16 = w.union_max_group == 8 && p.h == 16 * p.h_k;
-            constexpr int FirstLimit = 2560;
-            int const Step = paired_gqa16 ? 24 : 32;
-            int const cap = min(w.mask_stride * 64, FirstLimit + lane * Step);
-            int const wave = max(1, (((w.union_max_group == 4 && p.h == 16 * p.h_k) || (w.union_max_group == 5 && p.h == 12 * p.h_k)) ? 4 : 2) * int(gridDim.x) / p.h_k);
-            bool const eight = w.union_max_group == 8;
-            bool const four = w.union_max_group == 4;
-            int count = 0, work = 0;
-            for (int r = 0; r < requests; ++r) {
-                int const visible = load(mw.used_k_masked + r);
-                int const rows = load(w.loc + r + 1) - load(w.loc + r);
-                int const prefix = paired_gqa16
-                    ? masked_prefix_rows_gqa16(rows, visible, cap, w.mask_stride * 64)
-                    : visible > 0 ? min(rows, max(0, cap + 1 - visible)) : 0;
-                int const n = rows - prefix;
-                count += four ? (n + 3) / 4 : eight ? (n + 7) / 8 : (n + 4) / 5;
-                if (paired_gqa16) {
-                    // Number of causal N64 steps for full 16-query tiles. The last
-                    // tile ends at the last real query, including a partial tail.
-                    auto causal_steps = [](int z) { return ((z >> 2) + 1) * ((z >> 2) * 2 + (z & 3)); };
-                    int const first_tile = (visible + 14) >> 4;
-                    int const full_tiles = max(0, prefix - 1) >> 4;
-                    int const last_steps = prefix ? (visible + prefix + 62) >> 6 : 0;
-                    work += 1024 * (causal_steps(first_tile + full_tiles) - causal_steps(first_tile) + last_steps);
-                } else { work += prefix * (2 * visible + prefix - 1) / 2; }
+            if (p.is_e4m3 && p.h < 12 * p.h_k) {
+                if (!lane) { w.flags[74] = w.mask_stride * 64; }
+            } else {
+                bool const paired_gqa16 = w.union_max_group == 8 && p.h == 16 * p.h_k;
+                int const first_limit = p.is_e4m3 ? Fp8SplitFirst : 2560;
+                int const step = p.is_e4m3 ? Fp8SplitStep : paired_gqa16 ? 24 : 32;
+                int const cap = min(w.mask_stride * 64, first_limit + lane * step);
+                bool const eight = w.union_max_group == 8;
+                bool const four = w.union_max_group == 4;
+                int count = 0, work = 0;
+                for (int r = 0; r < requests; ++r) {
+                    int const visible = load(mw.used_k_masked + r);
+                    int const rows = load(w.loc + r + 1) - load(w.loc + r);
+                    int const prefix = paired_gqa16
+                        ? masked_prefix_rows_gqa16(rows, visible, cap, w.mask_stride * 64)
+                        : visible > 0 ? min(rows, max(0, cap + 1 - visible)) : 0;
+                    int const n = rows - prefix;
+                    count += four ? (n + 3) / 4 : eight ? (n + 7) / 8 : (n + 4) / 5;
+                    if (paired_gqa16) {
+                        // Price the causal N64 steps, including the partial tail tile.
+                        auto causal_steps = [](int z) { return ((z >> 2) + 1) * ((z >> 2) * 2 + (z & 3)); };
+                        int const first_tile = (visible + 14) >> 4;
+                        int const full_tiles = max(0, prefix - 1) >> 4;
+                        int const last_steps = prefix ? (visible + prefix + 62) >> 6 : 0;
+                        work += 1024 * (causal_steps(first_tile + full_tiles) - causal_steps(first_tile) + last_steps);
+                    } else { work += prefix * (2 * visible + prefix - 1) / 2; }
+                }
+                bool const wide_wave = !p.is_e4m3 && ((four && p.h == 16 * p.h_k) || (w.union_max_group == 5 && p.h == 12 * p.h_k));
+                int const wave = max(1, (wide_wave ? 4 : 2) * int(gridDim.x) / p.h_k);
+                int const target = ((count + wave - 1) / wave) * wave;
+                // Weight the last wave separately from the number of active groups.
+                float const score = four
+                    ? float(work) / (p.is_e4m3 ? 3000.f : p.h == 16 * p.h_k ? 2900.f : 2600.f) + 3.6f * target + 0.4f * count
+                    : eight
+                    ? paired_gqa16 ? float(work) / float(3340 - 112 * min(4, p.h_k)) + 6.40f * target + 1.60f * count
+                                   : float(work) / 3024.f + 7.2f * target + 0.8f * count
+                    : float(work) / (p.is_e4m3 ? 3900.f : 3232.f) + 4.5f * target + 0.5f * count;
+                int winner = min(int(score), INT_MAX / 32) * 32 + lane;
+                for (int d = 16; d; d >>= 1) { winner = min(winner, __shfl_xor_sync(0xffffffffu, winner, d)); }
+                // Later schedulers reuse this word outside multi-request verification.
+                if (!lane) { w.flags[74] = min(w.mask_stride * 64, first_limit + (winner & 31) * step); }
             }
-            int const target = ((count + wave - 1) / wave) * wave;
-            // Weight the last wave separately from the number of active groups.
-            float const score = four
-                ? float(work) / (p.h == 16 * p.h_k ? 2900.f : 2600.f) + 3.6f * target + 0.4f * count
-                : eight
-                ? paired_gqa16 ? float(work) / float(3340 - 112 * min(4, p.h_k)) + 6.40f * target + 1.60f * count
-                         : float(work) / 3024.f + 7.2f * target + 0.8f * count
-                : float(work) / 3232.f + 4.5f * target + 0.5f * count;
-            int winner = min(int(score), INT_MAX / 32) * 32 + lane;
-            for (int d = 16; d; d >>= 1) { winner = min(winner, __shfl_xor_sync(0xffffffffu, winner, d)); }
-            // Single-request full union and the later tile scheduler reuse
-            // this word outside the multi-request verification stage.
-            if (!lane) { w.flags[74] = min(w.mask_stride * 64, FirstLimit + (winner & 31) * Step); }
         }
         if (lane == 0) {
             w.flags[68] = 0;
             w.flags[69] = p.total_q;
             if (!any_low && tiles * p.h_k < 78) {
-                if (p.h >= 12 * p.h_k && load(w.flags + 79) != 0) { w.flags[11] = 0; w.flags[14] = 1; }
+                if (!p.is_e4m3 && p.h >= 12 * p.h_k && load(w.flags + 79) != 0) { w.flags[11] = 0; w.flags[14] = 1; }
             }
         }
     }
 }
 
-__device__ __forceinline__ void verify_masked(unsigned address) {
+__device__ __forceinline__ bool verify_row_marks_and_emit(
+    MaskedPreparation& w, MaskedWorkspace const& mw,
+    int const* table, int count, int visible, int anchor, bool safe_i32,
+    int slot, int stride, int warp, int lane
+) {
+    bool const is_dense = visible <= 2048;
+    int const full = visible >> 2;
+    int const full_tokens = count & ~3;
+    int const words = (full + 31) >> 5;
+    uint8_t* marks = w.vm.seen[warp];
+    uint32_t* seen = reinterpret_cast<uint32_t*>(marks);
+    bool inv = false;
+    if (full_tokens > 0 || !is_dense) {
+        if (is_dense) {
+            int const clear_u4 = (full + 15) >> 4;
+            for (int i = lane; i < clear_u4; i += 32) {
+                reinterpret_cast<uint4*>(marks)[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+            for (int i = lane; i < words; i += 32) { seen[i] = 0u; }
+        }
+        __syncwarp();
+    }
+    if (full_tokens > 0) {
+        uint32_t const u_anchor = uint32_t(anchor);
+        uint32_t const u_full = uint32_t(full);
+        int const shift = int((reinterpret_cast<uintptr_t>(table) & 15u) >> 2);
+        auto run_batches = [&](auto ld_fn) {
+            #pragma unroll 1
+            for (int batch = 0; batch < full_tokens; batch += 512) {
+                int4 pkt[4];
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    int const i = batch + lane * 4 + n * 128;
+                    pkt[n] = i < full_tokens ? ld_fn(table + i) : make_int4(0, 0, 0, 0);
+                }
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    int const i = batch + lane * 4 + n * 128;
+                    if (i < full_tokens) {
+                        int4 const v = pkt[n];
+                        uint32_t const ux = uint32_t(v.x);
+                        uint32_t const off = ux - u_anchor;
+                        uint32_t const b = off >> 2;
+                        bool const ok = (((off & 3u) | (uint32_t(v.y) ^ (ux + 1u)) | (uint32_t(v.z) ^ (ux + 2u)) | (uint32_t(v.w) ^ (ux + 3u))) == 0u)
+                            && b < u_full
+                            && (safe_i32 || (v.x >= anchor && v.x <= INT_MAX - 3));
+                        inv |= !ok;
+                        if (ok) {
+                            if (is_dense) {
+                                marks[b] = 1;
+                            } else {
+                                uint32_t const bit = 1u << (b & 31u);
+                                inv |= (atomicOr(seen + (b >> 5), bit) & bit) != 0u;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if (shift == 0) {
+            run_batches([](int const* q) { return __ldg(reinterpret_cast<int4 const*>(q)); });
+        } else if (shift == 2) {
+            run_batches([](int const* q) {
+                int2 const a = __ldg(reinterpret_cast<int2 const*>(q));
+                int2 const b = __ldg(reinterpret_cast<int2 const*>(q + 2));
+                return make_int4(a.x, a.y, b.x, b.y);
+            });
+        } else {
+            run_batches([](int const* q) {
+                int const a = __ldg(q);
+                int2 const m = __ldg(reinterpret_cast<int2 const*>(q + 1));
+                int const b = __ldg(q + 3);
+                return make_int4(a, m.x, m.y, b);
+            });
+        }
+        __syncwarp();
+        if (is_dense) {
+            uint4 const* m4 = reinterpret_cast<uint4 const*>(marks);
+            for (int i = lane; i < (full >> 4); i += 32) {
+                uint4 const v = m4[i];
+                inv |= ((v.x & v.y & v.z & v.w) != 0x01010101u);
+            }
+            if (lane < (full & 15)) { inv |= (marks[(full & ~15) + lane] != 1); }
+        }
+    }
+    if (lane < (count & 3)) {
+        inv |= int64_t(__ldg(table + full_tokens + lane)) != int64_t(anchor) + 4 * full + lane;
+    }
+    if (__any_sync(0xffffffffu, inv)) { return false; }
+    if (!is_dense) {
+        int const u32_words = (stride + 1) >> 1;
+        for (int word = lane; word < u32_words; word += 32) {
+            uint32_t bits = word < words ? seen[word] : 0u;
+            if ((visible & 3) && word == (full >> 5)) { bits |= 1u << (full & 31); }
+            if (word * 2 + 1 < stride) {
+                reinterpret_cast<uint32_t*>(mw.mask_bits + slot)[word] = bits;
+            } else {
+                mw.mask_bits[slot + word * 2] = uint16_t(bits);
+            }
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ bool verify_row_identity(
+    int const* table, int count, int anchor, bool safe_i32, int lane
+) {
+    if (__ldg(table) != anchor || (count > 4 && int64_t(__ldg(table + 4)) != int64_t(anchor) + 4)) {
+        return false;
+    }
+    bool identity = true;
+    if (safe_i32) {
+        int const head = min(count, int((16u - (reinterpret_cast<uintptr_t>(table) & 15u)) & 15u) >> 2);
+        if (lane < head) { identity &= __ldg(table + lane) == anchor + lane; }
+        table += head; anchor += head; count -= head;
+        int const full_tokens = count & ~3;
+        for (int base = 0; base < full_tokens; base += 256) {
+            int const i = base + lane * 4;
+            int4 v0 = make_int4(0, 0, 0, 0), v1 = v0;
+            if (i < full_tokens) v0 = __ldg(reinterpret_cast<int4 const*>(table + i));
+            if (i + 128 < full_tokens) v1 = __ldg(reinterpret_cast<int4 const*>(table + i + 128));
+            if (i < full_tokens) {
+                int const e0 = anchor + i;
+                identity &= v0.x == e0 && v0.y == e0 + 1 && v0.z == e0 + 2 && v0.w == e0 + 3;
+            }
+            if (i + 128 < full_tokens) {
+                int const e1 = anchor + i + 128;
+                identity &= v1.x == e1 && v1.y == e1 + 1 && v1.z == e1 + 2 && v1.w == e1 + 3;
+            }
+        }
+        if (lane < (count & 3)) { identity &= __ldg(table + full_tokens + lane) == anchor + full_tokens + lane; }
+    } else {
+        for (int i = lane; i < count; i += 32) { identity &= int64_t(__ldg(table + i)) == int64_t(anchor) + i; }
+    }
+    return __all_sync(0xffffffffu, identity);
+}
+
+static __device__ __forceinline__ void verify_dense_smem(unsigned address, bool pre_inited_offsets = false) {
+    auto& w = *reinterpret_cast<MaskedPreparation*>(__cvta_shared_to_generic(address));
+    auto const& p = w.params;
+    int const requests = w.loc ? w.requests : load(w.flags + 12);
+    int const capacity = w.loc ? w.requests : min(p.total_q, 256);
+    MaskedWorkspace mw(p.total_q, capacity, w.chunk_keys);
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int const tot_w = int(gridDim.x) * Warps;
+    int const g_warp = int(blockIdx.x) * Warps + warp;
+    int cur_req = 0, cur_end = w.vm.req_loc[1];
+    // Use uint32_t marks[516] in seen[warp][2064]: 0..511 valid quads + 512 invalid sink.
+    // Forceinline eliminates 2x per-row stub calls (__syncwarp / __any_sync pipe_flush).
+    uint32_t* marks = reinterpret_cast<uint32_t*>(w.vm.seen[warp]);
+    {
+        uint4* m4 = reinterpret_cast<uint4*>(marks);
+        uint4 const z4 = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) { m4[k * 32 + lane] = z4; }
+    }
+    __syncwarp();
+    uint32_t tag = 1u;
+    for (int wave = 0; ; ++wave) {
+        int const r_idx = wave * tot_w + ((wave & 1) ? (tot_w - 1 - g_warp) : g_warp);
+        if (r_idx >= p.total_q) { break; }
+        int const row = (requests == 1) ? (p.total_q - 1 - r_idx) : r_idx;
+        if (requests > 1 && row >= cur_end) {
+            int lo = cur_req, hi = requests;
+            while (hi - lo > 1) {
+                int const mid = (lo + hi) >> 1;
+                if (w.vm.req_loc[mid] <= row) { lo = mid; } else { hi = mid; }
+            }
+            cur_req = lo;
+            cur_end = w.vm.req_loc[lo + 1];
+        }
+        int const visible = w.vm.req_vis0[cur_req] + row - w.vm.req_loc[cur_req];
+        int const count = __ldg(w.selected + row);
+        if (count != visible || count <= 0) {
+            if (lane == 0) {
+                mw.mask_offsets[row] = -2;
+                if (row < load(w.flags + 69)) { atomicMin(w.flags + 69, row); }
+            }
+            continue;
+        }
+        int const anchor = w.vm.req_anc[cur_req];
+        int const* table = p.page_table + int64_t(row) * p.page_table_batch_stride;
+        int const full = visible >> 2, full_tokens = count & ~3;
+        int const tail_rem = count & 3;
+        bool inv = false;
+        // Issue tail load BEFORE __syncwarp() so it overlaps completely with main quad loads.
+        int const tail_tok = (lane < tail_rem) ? __ldg(table + full_tokens + lane) : 0;
+        if (full_tokens > 0) {
+            uint32_t const u_anchor = uint32_t(anchor), u_full = uint32_t(full);
+            int const shift = int((reinterpret_cast<uintptr_t>(table) & 15u) >> 2);
+            int const* row_ptr = table + lane * 4;
+            auto check_mark = [&](int4 const v) {
+                uint32_t const ux = uint32_t(v.x), off = ux - u_anchor, b = off >> 2;
+                bool const ok = (((off & 3u) | (uint32_t(v.y) ^ (ux + 1u)) | (uint32_t(v.z) ^ (ux + 2u)) | (uint32_t(v.w) ^ (ux + 3u))) == 0u) && b < u_full;
+                inv |= !ok;
+                marks[ok ? b : 512u] = tag;
+            };
+            auto run_d = [&](auto ld_fn) {
+                int batch = 0;
+                #pragma unroll 1
+                for (; batch + 512 <= full_tokens; batch += 512) {
+                    int const* src = row_ptr + batch;
+                    int4 const p0 = ld_fn(src);
+                    int4 const p1 = ld_fn(src + 128);
+                    int4 const p2 = ld_fn(src + 256);
+                    int4 const p3 = ld_fn(src + 384);
+                    check_mark(p0);
+                    check_mark(p1);
+                    check_mark(p2);
+                    check_mark(p3);
+                }
+                if (batch + 256 <= full_tokens) {
+                    int const* src = row_ptr + batch;
+                    int4 const p0 = ld_fn(src);
+                    int4 const p1 = ld_fn(src + 128);
+                    check_mark(p0);
+                    check_mark(p1);
+                    batch += 256;
+                }
+                if (batch + 128 <= full_tokens) {
+                    int4 const p0 = ld_fn(row_ptr + batch);
+                    check_mark(p0);
+                    batch += 128;
+                }
+                if (batch + lane * 4 < full_tokens) {
+                    int4 const p0 = ld_fn(row_ptr + batch);
+                    check_mark(p0);
+                }
+            };
+            if (shift == 0) {
+                run_d([](int const* q) { return __ldg(reinterpret_cast<int4 const*>(q)); });
+            } else if (shift == 2) {
+                run_d([](int const* q) {
+                    int2 const a = __ldg(reinterpret_cast<int2 const*>(q));
+                    int2 const b = __ldg(reinterpret_cast<int2 const*>(q + 2));
+                    return make_int4(a.x, a.y, b.x, b.y);
+                });
+            } else {
+                run_d([](int const* q) {
+                    int const a = __ldg(q);
+                    int2 const m = __ldg(reinterpret_cast<int2 const*>(q + 1));
+                    int const b = __ldg(q + 3);
+                    return make_int4(a, m.x, m.y, b);
+                });
+            }
+            __syncwarp();
+            uint4 const* m4 = reinterpret_cast<uint4 const*>(marks);
+            int const full4 = full >> 2;
+            #pragma unroll 1
+            for (int k = lane; k < full4; k += 32) {
+                uint4 const v = m4[k];
+                inv |= (((v.x ^ tag) | (v.y ^ tag) | (v.z ^ tag) | (v.w ^ tag)) != 0u);
+            }
+            if (lane < (full & 3)) { inv |= (marks[(full & ~3) + lane] != tag); }
+            ++tag;
+        }
+        if (lane < tail_rem) {
+            inv |= (tail_tok != anchor + 4 * full + lane);
+        }
+        bool const ok = !__any_sync(0xffffffffu, inv);
+        if (lane == 0) {
+            if (!ok || !pre_inited_offsets) { mw.mask_offsets[row] = ok ? -1 : -2; }
+            if (!ok && row < load(w.flags + 69)) { atomicMin(w.flags + 69, row); }
+        }
+    }
+}
+
+__device__ __forceinline__ void verify_masked(unsigned address, bool pre_inited_offsets = false) {
     auto& w = *reinterpret_cast<MaskedPreparation*>(__cvta_shared_to_generic(address));
     auto const& p = w.params;
     int const capacity = w.loc ? w.requests : min(p.total_q, 256);
@@ -1872,97 +2403,55 @@ __device__ __forceinline__ void verify_masked(unsigned address) {
     MaskedWorkspace mw(p.total_q, capacity, w.chunk_keys);
     auto const* loc = mw.cu_q_masked;
     int const warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (requests == 1 && p.total_q > 0
-        && location(loc, 0, p.total_q) == 0 && location(loc, 1, p.total_q) == p.total_q
-        && load(mw.used_k_masked) > 0 && load(mw.used_k_masked) + p.total_q - 1 <= 2048
-        && load(mw.cu_k_masked) >= 0 && load(mw.cu_k_masked) <= INT_MAX - 2048
-        && int64_t(load(mw.cu_k_masked)) + load(mw.used_k_masked) + p.total_q - 1 <= int64_t(p.num_pages) * p.page_size) {
-        int const s_anchor = __ppu_read_firstlane(load(mw.cu_k_masked));
-        int const base_vis = __ppu_read_firstlane(load(mw.used_k_masked));
-        int const n_rows = p.total_q;
-        auto* seen = w.dense[warp];
-        int const total_warps = int(gridDim.x) * Warps;
-        int const g_warp = int(blockIdx.x) * Warps + warp;
-        for (int wave = 0; ; ++wave) {
-            int const r_idx = wave * total_warps + ((wave & 1) ? (total_warps - 1 - g_warp) : g_warp);
-            if (r_idx >= n_rows) { break; }
-            int const row = n_rows - 1 - r_idx;
-            if (lane == 0) { mw.mask_offsets[row] = -2; }
-            int const visible = base_vis + row;
-            int count = load(w.selected + row);
-            if (count != visible || count <= 0) {
-                if (lane == 0) { atomicMin(w.flags + 69, row); }
-                continue;
-            }
-            auto const* table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-            int anchor = s_anchor;
-            int full_tokens = count & ~3;
-            if (__ldg(table) == anchor && (count <= 4 || int64_t(__ldg(table + 4)) == int64_t(anchor) + 4)) {
-                bool identity = true;
-                int const head = min(count, int((16u - (reinterpret_cast<uintptr_t>(table) & 15u)) & 15u) >> 2);
-                if (lane < head) { identity &= __ldg(table + lane) == anchor + lane; }
-                table += head; anchor += head; count -= head; full_tokens = count & ~3;
-                for (int base = 0; base < full_tokens; base += 512) {
-                    int const i = base + lane * 4;
-                    int4 v0 = make_int4(0,0,0,0), v1 = v0, v2 = v0, v3 = v0;
-                    if (i < full_tokens) v0 = __ldg(reinterpret_cast<int4 const*>(table + i));
-                    if (i + 128 < full_tokens) v1 = __ldg(reinterpret_cast<int4 const*>(table + i + 128));
-                    if (i + 256 < full_tokens) v2 = __ldg(reinterpret_cast<int4 const*>(table + i + 256));
-                    if (i + 384 < full_tokens) v3 = __ldg(reinterpret_cast<int4 const*>(table + i + 384));
-                    #pragma unroll 4
-                    for (int chunk = 0; chunk < 4; ++chunk) {
-                        int const expected = anchor + i + chunk * 128;
-                        int4 const v = chunk == 0 ? v0 : chunk == 1 ? v1 : chunk == 2 ? v2 : v3;
-                        if (i + chunk * 128 < full_tokens) {
-                            identity &= v.x == expected && v.y == expected + 1 && v.z == expected + 2 && v.w == expected + 3;
-                        }
-                    }
-                }
-                if (lane < (count & 3)) { identity &= __ldg(table + full_tokens + lane) == anchor + full_tokens + lane; }
-                if (__all_sync(0xffffffffu, identity)) {
-                    if (lane == 0) { mw.mask_offsets[row] = -1; }
-                    continue;
-                }
-                table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-                anchor = s_anchor; count = load(w.selected + row); full_tokens = count & ~3;
-            }
-            int const full = visible >> 2, words = (full + 31) >> 5;
-            for (int i = lane; i < words; i += 32) { seen[i] = 0u; }
-            __syncwarp();
-            bool inv = false;
-            bool const aligned_ptr = (reinterpret_cast<uintptr_t>(table) & 15u) == 0u;
-            for (int batch = 0; batch < full_tokens; batch += 128) {
-                int const i = batch + lane * 4;
-                if (i < full_tokens) {
-                    int4 const v = aligned_ptr ? __ldg(reinterpret_cast<int4 const*>(table + i)) : load_token_quad(table, i, count);
-                    unsigned const off = unsigned(v.x) - unsigned(anchor), blk = off >> 2;
-                    bool const ok = (off & 3u) == 0u && blk < unsigned(full)
-                        && unsigned(v.y) == unsigned(v.x) + 1u
-                        && unsigned(v.z) == unsigned(v.x) + 2u
-                        && unsigned(v.w) == unsigned(v.x) + 3u;
-                    inv |= !ok;
-                    if (ok) {
-                        unsigned const bit = 1u << (blk & 31u);
-                        inv |= (atomicOr(seen + (blk >> 5), bit) & bit) != 0u;
-                    }
-                }
-            }
-            if (lane < (count & 3)) {
-                inv |= int64_t(__ldg(table + full_tokens + lane)) != int64_t(anchor) + 4 * full + lane;
-            }
-            if (__any_sync(0xffffffffu, inv)) { if (lane == 0) { atomicMin(w.flags + 69, row); } }
-            else if (lane == 0) { mw.mask_offsets[row] = -1; }
+    int64_t const cap = int64_t(p.num_pages) * p.page_size;
+    if (requests <= 0) {
+        for (int r = int(blockIdx.x) * Threads + threadIdx.x; r < p.total_q; r += int(gridDim.x) * Threads) {
+            mw.mask_offsets[r] = -2;
         }
         return;
     }
+    bool const use_smem = requests <= 256;
+    if (use_smem) {
+        bool const req_suf = requests > 1 && load(w.flags + 75) == 1;
+        int const p_lim = req_suf ? load(w.flags + 74) : 0;
+        bool const high_ov = load(w.flags + 79) != 0;
+        bool const med_ov = load(w.flags + 77) != 0;
+        int const lim = w.mask_stride * 64;
+        if (threadIdx.x <= requests) { w.vm.req_loc[threadIdx.x] = location(loc, threadIdx.x, p.total_q); }
+        bool req_dense = true;
+        if (threadIdx.x < requests) {
+            int const r = threadIdx.x;
+            int const beg = location(loc, r, p.total_q), end = location(loc, r + 1, p.total_q);
+            int const anc = __ldg(mw.cu_k_masked + r), vis0 = __ldg(mw.used_k_masked + r);
+            w.vm.req_anc[r] = anc;
+            w.vm.req_vis0[r] = vis0;
+            bool const ext = req_suf && w.union_max_group == 8 && p.h == 16 * p.h_k && vis0 > 0 && vis0 <= p_lim;
+            int const rlim = ext
+                ? (vis0 - 1 + masked_prefix_rows_gqa16(end - beg, vis0, p_lim, lim))
+                : req_suf ? p_lim : compute_req_limit(p, requests, vis0, int64_t(vis0) + (end - beg - 1), high_ov, med_ov, lim);
+            w.vm.req_lim[r] = rlim;
+            w.vm.req_str[r] = (min(lim, vis0 + end - beg - 1) + 63) / 64;
+            if (end > beg) {
+                int64_t const max_v = int64_t(vis0) + (end - beg - 1);
+                req_dense = anc >= 0 && vis0 > 0 && max_v <= 2048
+                    && anc <= INT_MAX - 2048 && int64_t(anc) + max_v <= cap && max_v <= rlim;
+            }
+        }
+        bool const all_dense = __syncthreads_and(req_dense)
+            && p.total_q > 0 && w.vm.req_loc[0] == 0 && w.vm.req_loc[requests] == p.total_q;
+        if (all_dense) {
+            verify_dense_smem(address, pre_inited_offsets);
+            return;
+        }
+    }
+
+    int const total_warps = int(gridDim.x) * Warps;
+    int s_begin = 0, s_max_row = p.total_q;
     if (requests == 1) {
-        int const s_begin = __ppu_read_firstlane(location(loc, 0, p.total_q));
-        int const s_end = __ppu_read_firstlane(location(loc, 1, p.total_q));
-        int const s_anchor = __ppu_read_firstlane(load(mw.cu_k_masked));
-        int const s_vis0 = __ppu_read_firstlane(load(mw.used_k_masked));
-        int64_t const s_max_vis = int64_t(s_vis0) + (s_end - s_begin - 1);
-        int const s_limit = __ppu_read_firstlane(compute_req_limit(p, 1, s_vis0, s_max_vis, load(w.flags + 79) != 0, load(w.flags + 77) != 0, w.mask_stride * 64));
-        int const s_max_row = __ppu_read_firstlane((s_anchor < 0 || s_begin >= s_end) ? s_begin : min(s_end, s_begin + max(0, s_limit - s_vis0 + 1)));
+        s_begin = w.vm.req_loc[0];
+        int const s_end = w.vm.req_loc[1];
+        int const s_anc = w.vm.req_anc[0], s_vis0 = w.vm.req_vis0[0], s_lim = w.vm.req_lim[0];
+        s_max_row = (s_anc < 0 || s_begin >= s_end) ? s_begin : min(s_end, s_begin + max(0, s_lim - s_vis0 + 1));
         if (s_begin > 0 || s_max_row < p.total_q) {
             for (int r = int(blockIdx.x) * Threads + threadIdx.x; r < p.total_q; r += int(gridDim.x) * Threads) {
                 if (r < s_begin || r >= s_max_row) { mw.mask_offsets[r] = -2; }
@@ -1972,341 +2461,76 @@ __device__ __forceinline__ void verify_masked(unsigned address) {
             }
         }
         if (s_max_row <= s_begin) { return; }
-        int const s_dense_end = __ppu_read_firstlane(min(s_max_row, s_begin + max(0, 2049 - s_vis0)));
-        int const s_stride = __ppu_read_firstlane((min(w.mask_stride * 64, s_vis0 + s_end - s_begin - 1) + 63) / 64);
-        auto* seen = w.dense[warp];
-
-        // Sweep alternate waves in reverse to balance dense and masked rows.
-        int const n_rows = s_max_row - s_begin;
-        int const total_warps = int(gridDim.x) * Warps;
-        int const g_warp = int(blockIdx.x) * Warps + warp;
-        for (int wave = 0; ; ++wave) {
-            int const r_idx = wave * total_warps + ((wave & 1) ? (total_warps - 1 - g_warp) : g_warp);
-            if (r_idx >= n_rows) { break; }
-            int const row = s_max_row - 1 - r_idx;
-            if (lane == 0) { mw.mask_offsets[row] = -2; }
-            if (row < s_dense_end) {
-                int const visible = s_vis0 + row - s_begin;
-                int count = load(w.selected + row);
-                if (count != visible || count <= 0 || int64_t(s_anchor) + visible > int64_t(p.num_pages) * p.page_size) {
-                    if (lane == 0) { atomicMin(w.flags + 69, row); }
-                    continue;
-                }
-                auto const* table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-                bool const safe_i32 = s_anchor <= INT_MAX - visible;
-                int anchor = s_anchor;
-                int full_tokens = count / 4 * 4;
-                if (__ldg(table) == anchor && (count <= 4 || int64_t(__ldg(table + 4)) == int64_t(anchor) + 4)) {
-                    bool identity = true;
-                    if (safe_i32) {
-                        int const head = min(count, int((16u - (reinterpret_cast<uintptr_t>(table) & 15u)) & 15u) >> 2);
-                        if (lane < head) { identity &= __ldg(table + lane) == anchor + lane; }
-                        table += head; anchor += head; count -= head; full_tokens = count / 4 * 4;
-                        for (int base = 0; base < full_tokens; base += 512) {
-                            int const i = base + lane * 4;
-                            int4 v0 = make_int4(0,0,0,0), v1 = v0, v2 = v0, v3 = v0;
-                            if (i < full_tokens) v0 = __ldg(reinterpret_cast<int4 const*>(table + i));
-                            if (i + 128 < full_tokens) v1 = __ldg(reinterpret_cast<int4 const*>(table + i + 128));
-                            if (i + 256 < full_tokens) v2 = __ldg(reinterpret_cast<int4 const*>(table + i + 256));
-                            if (i + 384 < full_tokens) v3 = __ldg(reinterpret_cast<int4 const*>(table + i + 384));
-                            #pragma unroll 4
-                            for (int chunk = 0; chunk < 4; ++chunk) {
-                                int const expected = anchor + i + chunk * 128;
-                                int4 const v = chunk == 0 ? v0 : chunk == 1 ? v1 : chunk == 2 ? v2 : v3;
-                                if (i + chunk * 128 < full_tokens) identity &= v.x == expected && v.y == expected + 1 && v.z == expected + 2 && v.w == expected + 3;
-                            }
-                        }
-                        if (lane < count % 4) identity &= __ldg(table + full_tokens + lane) == anchor + full_tokens + lane;
-                    } else {
-                        for (int i = lane; i < count; i += 32) identity &= int64_t(__ldg(table + i)) == int64_t(anchor) + i;
-                    }
-                    if (__all_sync(0xffffffffu, identity)) { if (lane == 0) mw.mask_offsets[row] = -1; continue; }
-                    table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-                    anchor = s_anchor; count = load(w.selected + row); full_tokens = count / 4 * 4;
-                }
-                int const full = visible / 4, words = (full + 31) / 32;
-                for (int i = lane; i < words; i += 32) seen[i] = 0;
-                __syncwarp();
-                bool inv = false;
-                bool const aligned_ptr = (reinterpret_cast<uintptr_t>(table) & 15) == 0;
-                for (int batch = 0; batch < full_tokens; batch += 128) {
-                    int const i = batch + lane * 4;
-                    if (i < full_tokens) {
-                        int4 const v = aligned_ptr ? __ldg(reinterpret_cast<int4 const*>(table + i)) : load_token_quad(table, i, count);
-                        unsigned const off = unsigned(v.x) - unsigned(anchor), blk = off >> 2;
-                        bool const ok = (off & 3u) == 0u && blk < unsigned(full)
-                            && (safe_i32 || (v.x >= anchor && v.x <= INT_MAX - 3))
-                            && int64_t(v.y) == int64_t(v.x) + 1 && int64_t(v.z) == int64_t(v.x) + 2 && int64_t(v.w) == int64_t(v.x) + 3;
-                        inv |= !ok;
-                        if (ok) { unsigned const bit = 1u << (blk & 31u); inv |= (atomicOr(seen + (blk >> 5), bit) & bit) != 0u; }
-                    }
-                }
-                if (lane < count % 4) inv |= int64_t(__ldg(table + full_tokens + lane)) != int64_t(anchor) + 4 * full + lane;
-                if (__any_sync(0xffffffffu, inv)) { if (lane == 0) atomicMin(w.flags + 69, row); }
-                else if (lane == 0) mw.mask_offsets[row] = -1;
-                continue;
-            }
-            int const visible = s_vis0 + row - s_begin;
-            int const count = load(w.selected + row);
-            int const slot = row * w.mask_stride;
-            if (count <= 0 || count > visible || (count & 3) != (visible & 3)
-                || int64_t(s_anchor) + visible > int64_t(p.num_pages) * p.page_size
-                || slot > w.max_mask_words - s_stride) {
-                if (lane == 0) { atomicMin(w.flags + 69, row); }
-                continue;
-            }
-            auto const* table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-            bool const aligned_ptr = (reinterpret_cast<uintptr_t>(table) & 15) == 0;
-            bool const safe_i32 = s_anchor <= INT_MAX - visible;
-            int const full = visible / 4, words = (full + 31) / 32;
-            int const full_tokens = count / 4 * 4;
-            for (int i = lane; i < words; i += 32) { seen[i] = 0; }
-            __syncwarp();
-            bool invalid = false, ordered = safe_i32 && (full_tokens <= 4 || __ldg(table) < __ldg(table + 4)), carry_valid = false;
-            unsigned previous_max = 0, carry_bits = 0;
-            int batch = 0;
-            if (aligned_ptr && safe_i32) {
-                for (; batch + 512 <= full_tokens; batch += 512) {
-                    int const first = batch + lane * 4;
-                    int4 const v0 = __ldg(reinterpret_cast<int4 const*>(table + first));
-                    int4 const v1 = __ldg(reinterpret_cast<int4 const*>(table + first + 128));
-                    int4 const v2 = __ldg(reinterpret_cast<int4 const*>(table + first + 256));
-                    int4 const v3 = __ldg(reinterpret_cast<int4 const*>(table + first + 384));
-                    bool const dense4 = v0.x == s_anchor + first && v0.y == v0.x + 1 && v0.z == v0.x + 2 && v0.w == v0.x + 3
-                        && v1.x == s_anchor + first + 128 && v1.y == v1.x + 1 && v1.z == v1.x + 2 && v1.w == v1.x + 3
-                        && v2.x == s_anchor + first + 256 && v2.y == v2.x + 1 && v2.z == v2.x + 2 && v2.w == v2.x + 3
-                        && v3.x == s_anchor + first + 384 && v3.y == v3.x + 1 && v3.z == v3.x + 2 && v3.w == v3.x + 3;
-                    if (!__all_sync(0xffffffffu, dense4)) { break; }
-                    if (lane < 4) { seen[(batch >> 7) + lane] = 0xffffffffu; }
-                    previous_max = unsigned((batch >> 2) + 127);
-                }
-            }
-            for (; batch < full_tokens; batch += 256) {
-                int const first = batch + lane * 4;
-                int4 v0 = make_int4(0,0,0,0), v1 = v0;
-                if (aligned_ptr) {
-                    if (first < full_tokens) v0 = __ldg(reinterpret_cast<int4 const*>(table + first));
-                    if (first + 128 < full_tokens) v1 = __ldg(reinterpret_cast<int4 const*>(table + first + 128));
-                } else {
-                    if (first < full_tokens) v0 = load_token_quad(table, first, count);
-                    if (first + 128 < full_tokens) v1 = load_token_quad(table, first + 128, count);
-                }
-                #pragma unroll 2
-                for (int chunk = 0; chunk < 2 && batch + chunk * 128 < full_tokens; ++chunk) {
-                    int const base = batch + chunk * 128, i = base + lane * 4;
-                    bool const active = i < full_tokens;
-                    int4 const v = chunk == 0 ? v0 : v1;
-                    unsigned const off = unsigned(v.x) - unsigned(s_anchor), blk = off >> 2;
-                    bool const aligned = (off & 3u) == 0u && blk < unsigned(full) && (safe_i32 || (v.x >= s_anchor && v.x <= INT_MAX - 3));
-                    bool const contiguous = safe_i32
-                        ? (unsigned(v.y) == unsigned(v.x) + 1u && unsigned(v.z) == unsigned(v.x) + 2u && unsigned(v.w) == unsigned(v.x) + 3u)
-                        : (int64_t(v.y) == int64_t(v.x) + 1 && int64_t(v.z) == int64_t(v.x) + 2 && int64_t(v.w) == int64_t(v.x) + 3);
-                    bool const ok = aligned && contiguous;
-                    invalid |= active && !ok;
-                    unsigned const word = active ? blk >> 5 : ~0u, bit = 1u << (blk & 31u);
-                    bool next_ordered = false;
-                    unsigned last_blk = 0u;
-                    if (ordered) {
-                        unsigned const prev = __shfl_up_sync(0xffffffffu, blk, 1);
-                        next_ordered = __all_sync(0xffffffffu, !active || (ok && (lane == 0 ? (base == 0 || blk > previous_max) : blk > prev)));
-                        int const last = min(32, (full_tokens - base) / 4) - 1;
-                        unsigned const first_word = __shfl_sync(0xffffffffu, blk, 0) >> 5;
-                        last_blk = __shfl_sync(0xffffffffu, blk, last);
-                        if (next_ordered) {
-                            if (carry_valid && first_word != (previous_max >> 5) && lane == 0) seen[previous_max >> 5] = carry_bits;
-                            unsigned acc = active ? bit : 0u;
-                            if (carry_valid && word == (previous_max >> 5)) acc |= carry_bits;
-                            #pragma unroll
-                            for (int d = 1; d < 32; d *= 2) {
-                                unsigned const pw = __shfl_up_sync(0xffffffffu, word, d), pa = __shfl_up_sync(0xffffffffu, acc, d);
-                                if (lane >= d && pw == word) acc |= pa;
-                            }
-                            unsigned const nw = __shfl_down_sync(0xffffffffu, word, 1);
-                            if (active && lane != last && nw != word) seen[word] = acc;
-                            carry_bits = __shfl_sync(0xffffffffu, acc, last); carry_valid = true;
-                        }
-                    }
-                    if (!next_ordered) {
-                        if (carry_valid) { if (lane == 0) seen[previous_max >> 5] = carry_bits; __syncwarp(); carry_valid = false; }
-                        if (active && ok) invalid |= (atomicOr(seen + (blk >> 5), bit) & bit) != 0u;
-                    }
-                    ordered = next_ordered; previous_max = last_blk;
-                }
-            }
-            if (carry_valid && lane == 0) seen[previous_max >> 5] = carry_bits;
-            __syncwarp();
-            if (lane < count % 4) invalid |= int64_t(__ldg(table + full_tokens + lane)) != int64_t(s_anchor) + 4 * full + lane;
-            if (__any_sync(0xffffffffu, invalid)) { if (lane == 0) atomicMin(w.flags + 69, row); continue; }
-            for (int word = lane; word < (s_stride + 1) / 2; word += 32) {
-                uint32_t bits = word < words ? seen[word] : 0u;
-                if (visible % 4 && word == full / 32) bits |= 1u << (full & 31);
-                if (word * 2 + 1 < s_stride) reinterpret_cast<uint32_t*>(mw.mask_bits + slot)[word] = bits;
-                else mw.mask_bits[slot + word * 2] = uint16_t(bits);
-            }
-            if (lane == 0) mw.mask_offsets[row] = slot;
-        }
-        return;
     }
 
-    auto* seen = w.dense[warp];
-    bool const request_suffixes = requests > 1 && load(w.flags + 75) == 1;
-    int const prefix_limit = request_suffixes ? load(w.flags + 74) : 0;
-    for (int r_base = 0; ; r_base += int(gridDim.x) * Warps) {
-        int const row = r_base + warp * int(gridDim.x) + int(blockIdx.x);
-        if (row >= p.total_q) { break; }
-        if (lane == 0) { mw.mask_offsets[row] = -2; }
-        int const request = request_for_row(loc, requests, row, p.total_q);
-        int anchor = load(mw.cu_k_masked + request);
-        if (anchor < 0 || row >= load(loc + requests)) { continue; }
-        int const begin = location(loc, request, p.total_q);
-        int const visible0 = load(mw.used_k_masked + request);
-        int const end = location(loc, request + 1, p.total_q);
-        bool const extend_prefix = request_suffixes && w.union_max_group == 8
-            && p.h == 16 * p.h_k && visible0 > 0 && visible0 <= prefix_limit;
-        int const req_limit = extend_prefix
-            ? visible0 - 1 + masked_prefix_rows_gqa16(end - begin, visible0, prefix_limit, w.mask_stride * 64)
-            : request_suffixes ? prefix_limit : compute_req_limit(p, requests, visible0,
-                int64_t(visible0) + (end - begin - 1), load(w.flags + 79) != 0, load(w.flags + 77) != 0, w.mask_stride * 64);
-        int const visible = visible0 + row - begin;
-        int count = load(w.selected + row);
-        if (visible > req_limit || count <= 0 || count > visible
-            || (visible <= 2048 && count != visible) || (count & 3) != (visible & 3)
-            || int64_t(anchor) + visible > int64_t(p.num_pages) * p.page_size) { continue; }
-        auto const* table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-        bool const aligned_ptr = (reinterpret_cast<uintptr_t>(table) & 15) == 0;
-        bool const safe_i32 = anchor <= INT_MAX - visible;
-        int full_tokens = count / 4 * 4;
-        if (visible <= 2048 && __ldg(table) == anchor
-            && (count <= 4 || int64_t(__ldg(table + 4)) == int64_t(anchor) + 4)) {
-            bool identity = true;
-            if (safe_i32) {
-                int const head = min(count, int((16u - (reinterpret_cast<uintptr_t>(table) & 15u)) & 15u) >> 2);
-                if (lane < head) { identity &= __ldg(table + lane) == anchor + lane; }
-                table += head; anchor += head; count -= head; full_tokens = count / 4 * 4;
-                for (int base = 0; base < full_tokens; base += 512) {
-                    int const i = base + lane * 4;
-                    int4 v0 = make_int4(0,0,0,0), v1 = v0, v2 = v0, v3 = v0;
-                    if (i < full_tokens) v0 = __ldg(reinterpret_cast<int4 const*>(table + i));
-                    if (i + 128 < full_tokens) v1 = __ldg(reinterpret_cast<int4 const*>(table + i + 128));
-                    if (i + 256 < full_tokens) v2 = __ldg(reinterpret_cast<int4 const*>(table + i + 256));
-                    if (i + 384 < full_tokens) v3 = __ldg(reinterpret_cast<int4 const*>(table + i + 384));
-                    #pragma unroll 4
-                    for (int chunk = 0; chunk < 4; ++chunk) {
-                        int const expected = anchor + i + chunk * 128;
-                        int4 const v = chunk == 0 ? v0 : chunk == 1 ? v1 : chunk == 2 ? v2 : v3;
-                        if (i + chunk * 128 < full_tokens) identity &= v.x == expected && v.y == expected + 1 && v.z == expected + 2 && v.w == expected + 3;
-                    }
+    int const n_rows = s_max_row - s_begin;
+    int const loc_end = use_smem ? w.vm.req_loc[requests] : __ldg(loc + requests);
+    int cur_req = 0, cur_end = (requests == 1) ? w.vm.req_loc[1] : 0;
+
+    for (int wave = 0; ; ++wave) {
+        int const g_warp = (requests == 1) ? (int(blockIdx.x) * Warps + warp) : (warp * int(gridDim.x) + int(blockIdx.x));
+        int const r_idx = wave * total_warps + ((requests == 1 && (wave & 1)) ? (total_warps - 1 - g_warp) : g_warp);
+        if (r_idx >= n_rows) { break; }
+        int const row = (requests == 1) ? (s_max_row - 1 - r_idx) : r_idx;
+        int beg, anc, vis0, req_lim, cur_stride;
+        if (use_smem) {
+            if (requests > 1 && row >= cur_end) {
+                int lo = cur_req, hi = requests;
+                while (hi - lo > 1) {
+                    int const mid = (lo + hi) >> 1;
+                    if (w.vm.req_loc[mid] <= row) { lo = mid; } else { hi = mid; }
                 }
-                if (lane < count % 4) identity &= __ldg(table + full_tokens + lane) == anchor + full_tokens + lane;
-            } else {
-                for (int i = lane; i < count; i += 32) identity &= int64_t(__ldg(table + i)) == int64_t(anchor) + i;
+                cur_req = lo;
+                cur_end = w.vm.req_loc[lo + 1];
             }
-            if (__all_sync(0xffffffffu, identity)) { if (lane == 0) mw.mask_offsets[row] = -1; continue; }
-            table = p.page_table + int64_t(row) * p.page_table_batch_stride;
-            anchor = load(mw.cu_k_masked + request);
-            count = load(w.selected + row);
-            full_tokens = count / 4 * 4;
-        }
-        int const full = visible / 4, words = (full + 31) / 32;
-        for (int i = lane; i < words; i += 32) { seen[i] = 0; }
-        __syncwarp();
-        bool invalid = false;
-        if (request_suffixes && safe_i32) {
-            bool const vectorize_packets = aligned_ptr;
-            // Read a batch of quads before exchanging the bitmap words.
-            for (int batch = 0; batch < full_tokens; batch += 128 * 4) {
-                int4 packet[4];
-                #pragma unroll
-                for (int n = 0; n < 4; ++n) {
-                    int const i = batch + lane * 4 + n * 128;
-                    packet[n] = make_int4(0, 0, 0, 0);
-                    if (i < full_tokens) {
-                        auto const* q = table + i;
-                        packet[n] = vectorize_packets ? __ldg(reinterpret_cast<int4 const*>(q)) : make_int4(__ldg(q), __ldg(q + 1), __ldg(q + 2), __ldg(q + 3));
-                    }
-                }
-                #pragma unroll
-                for (int n = 0; n < 4; ++n) {
-                    int const i = batch + lane * 4 + n * 128;
-                    int4 const q = packet[n];
-                    unsigned const x = unsigned(q.x), off = x - unsigned(anchor), blk = off >> 2;
-                    unsigned const bad = (off & 3u) | (unsigned(q.y) ^ (x+1u)) | (unsigned(q.z) ^ (x+2u)) | (unsigned(q.w) ^ (x+3u));
-                    bool const ok = bad == 0 && blk < unsigned(full);
-                    invalid |= i < full_tokens && !ok;
-                    unsigned const bit = 1u << (blk & 31u);
-                    if (i < full_tokens) {
-                        int const word = ok ? int(blk >> 5) : 0;
-                        invalid |= (atomicOr(seen + word, bit) & bit) != 0u;
-                    }
-                }
-            }
+            beg = w.vm.req_loc[cur_req];
+            anc = w.vm.req_anc[cur_req];
+            vis0 = w.vm.req_vis0[cur_req];
+            req_lim = w.vm.req_lim[cur_req];
+            cur_stride = w.vm.req_str[cur_req];
         } else {
-            bool ordered = safe_i32 && (full_tokens <= 4 || __ldg(table) < __ldg(table + 4)), carry_valid = false;
-            unsigned previous_max = 0, carry_bits = 0;
-            for (int batch = 0; batch < full_tokens; batch += 256) {
-                int const first = batch + lane * 4;
-                int4 v0 = make_int4(0,0,0,0), v1 = v0;
-                if (aligned_ptr) {
-                    if (first < full_tokens) v0 = __ldg(reinterpret_cast<int4 const*>(table + first));
-                    if (first + 128 < full_tokens) v1 = __ldg(reinterpret_cast<int4 const*>(table + first + 128));
-                } else {
-                    if (first < full_tokens) v0 = load_token_quad(table, first, count);
-                    if (first + 128 < full_tokens) v1 = load_token_quad(table, first + 128, count);
-                }
-                #pragma unroll 2
-                for (int chunk = 0; chunk < 2 && batch + chunk * 128 < full_tokens; ++chunk) {
-                    int const base = batch + chunk * 128, i = base + lane * 4;
-                    bool const active = i < full_tokens;
-                    int4 const v = chunk == 0 ? v0 : v1;
-                    unsigned const off = unsigned(v.x) - unsigned(anchor), blk = off >> 2;
-                    bool const aligned = (off & 3u) == 0u && blk < unsigned(full) && (safe_i32 || (v.x >= anchor && v.x <= INT_MAX - 3));
-                    bool const contiguous = safe_i32
-                        ? (unsigned(v.y) == unsigned(v.x) + 1u && unsigned(v.z) == unsigned(v.x) + 2u && unsigned(v.w) == unsigned(v.x) + 3u)
-                        : (int64_t(v.y) == int64_t(v.x) + 1 && int64_t(v.z) == int64_t(v.x) + 2 && int64_t(v.w) == int64_t(v.x) + 3);
-                    bool const ok = aligned && contiguous;
-                    invalid |= active && !ok;
-                    unsigned const prev = __shfl_up_sync(0xffffffffu, blk, 1);
-                    bool const next_ordered = ordered && __all_sync(0xffffffffu, !active || (ok && (lane == 0 ? (base == 0 || blk > previous_max) : blk > prev)));
-                    int const last = min(32, (full_tokens - base) / 4) - 1;
-                    unsigned const first_word = __shfl_sync(0xffffffffu, blk, 0) >> 5;
-                    unsigned const last_blk = __shfl_sync(0xffffffffu, blk, last);
-                    unsigned const word = active ? blk >> 5 : ~0u, bit = 1u << (blk & 31u);
-                    if (next_ordered) {
-                        if (carry_valid && first_word != (previous_max >> 5) && lane == 0) seen[previous_max >> 5] = carry_bits;
-                        unsigned acc = active ? bit : 0u;
-                        if (carry_valid && word == (previous_max >> 5)) acc |= carry_bits;
-                        #pragma unroll
-                        for (int d = 1; d < 32; d *= 2) {
-                            unsigned const pw = __shfl_up_sync(0xffffffffu, word, d), pa = __shfl_up_sync(0xffffffffu, acc, d);
-                            if (lane >= d && pw == word) acc |= pa;
-                        }
-                        unsigned const nw = __shfl_down_sync(0xffffffffu, word, 1);
-                        if (active && lane != last && nw != word) seen[word] = acc;
-                        carry_bits = __shfl_sync(0xffffffffu, acc, last); carry_valid = true;
-                    } else {
-                        if (carry_valid) { if (lane == 0) seen[previous_max >> 5] = carry_bits; __syncwarp(); carry_valid = false; }
-                        if (active && ok) invalid |= (atomicOr(seen + (blk >> 5), bit) & bit) != 0u;
-                    }
-                    ordered = next_ordered; previous_max = last_blk;
-                }
-            }
-            if (carry_valid && lane == 0) seen[previous_max >> 5] = carry_bits;
+            int const req = request_for_row(loc, requests, row, p.total_q);
+            beg = location(loc, req, p.total_q);
+            int const end = location(loc, req + 1, p.total_q);
+            anc = __ldg(mw.cu_k_masked + req);
+            vis0 = __ldg(mw.used_k_masked + req);
+            bool const req_suf = load(w.flags + 75) == 1;
+            int const p_lim = req_suf ? load(w.flags + 74) : 0;
+            int const lim = w.mask_stride * 64;
+            bool const ext = req_suf && w.union_max_group == 8 && p.h == 16 * p.h_k && vis0 > 0 && vis0 <= p_lim;
+            req_lim = ext
+                ? (vis0 - 1 + masked_prefix_rows_gqa16(end - beg, vis0, p_lim, lim))
+                : req_suf ? p_lim : compute_req_limit(p, requests, vis0, int64_t(vis0) + (end - beg - 1),
+                    load(w.flags + 79) != 0, load(w.flags + 77) != 0, lim);
+            cur_stride = (min(lim, vis0 + end - beg - 1) + 63) / 64;
         }
-        __syncwarp();
-        if (lane < count % 4) invalid |= int64_t(__ldg(table + full_tokens + lane)) != int64_t(anchor) + 4 * full + lane;
-        if (__any_sync(0xffffffffu, invalid)) continue;
-        if (visible <= 2048) { if (lane == 0) mw.mask_offsets[row] = -1; }
-        else {
-            int const stride = (min(w.mask_stride * 64, visible0 + end - begin - 1) + 63) / 64;
-            int const slot = row * w.mask_stride;
-            if (slot > w.max_mask_words - stride) continue;
-            for (int word = lane; word < (stride + 1) / 2; word += 32) {
-                uint32_t bits = word < words ? seen[word] : 0u;
-                if (visible % 4 && word == full / 32) bits |= 1u << (full & 31);
-                if (word * 2 + 1 < stride) reinterpret_cast<uint32_t*>(mw.mask_bits + slot)[word] = bits;
-                else mw.mask_bits[slot + word * 2] = uint16_t(bits);
+        int const visible = vis0 + row - beg;
+        if (anc < 0 || row >= loc_end || visible > req_lim) {
+            if (lane == 0) {
+                mw.mask_offsets[row] = -2;
+                if (row < load(w.flags + 69)) { atomicMin(w.flags + 69, row); }
             }
-            if (lane == 0) mw.mask_offsets[row] = slot;
+            continue;
+        }
+        int const count = __ldg(w.selected + row);
+        int const slot = row * w.mask_stride;
+        if (count <= 0 || count > visible
+            || (visible <= 2048 && count != visible) || (count & 3) != (visible & 3)
+            || int64_t(anc) + visible > cap
+            || (visible > 2048 && slot > w.max_mask_words - cur_stride)) {
+            if (lane == 0) {
+                mw.mask_offsets[row] = -2;
+                if (row < load(w.flags + 69)) { atomicMin(w.flags + 69, row); }
+            }
+            continue;
+        }
+        auto const* table = p.page_table + int64_t(row) * p.page_table_batch_stride;
+        bool const safe_i32 = anc <= INT_MAX - visible;
+        bool const ok = (visible <= 2048 && (count & ~3) > 128 && verify_row_identity(table, count, anc, safe_i32, lane))
+            || verify_row_marks_and_emit(w, mw, table, count, visible, anc, safe_i32, slot, cur_stride, warp, lane);
+        if (lane == 0) {
+            mw.mask_offsets[row] = ok ? (visible <= 2048 ? -1 : slot) : -2;
+            if (!ok && row < load(w.flags + 69)) { atomicMin(w.flags + 69, row); }
         }
     }
 }
@@ -2380,9 +2604,9 @@ __device__ __forceinline__ void masked_tiles(unsigned address, bool early = fals
         MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
         auto* scratch = reinterpret_cast<int*>(w.dense);
         int const group = p.h / p.h_k;
-        bool const use_m64 = p.h_k > 0 && (load(w.flags + 10) > 0
+        bool const use_m64 = p.is_e4m3 || (p.h_k > 0 && (load(w.flags + 10) > 0
             ? (p.h == 16 * p.h_k || p.h == 12 * p.h_k)
-            : (p.h <= 16 * p.h_k));
+            : (p.h <= 16 * p.h_k)));
         int const block_m = use_m64 ? 64 : 256;
         int const lane = threadIdx.x % 32, warp = threadIdx.x / 32;
         int const width = (requests + Threads - 1) / Threads;
@@ -2463,6 +2687,107 @@ __device__ __forceinline__ void masked_tiles(unsigned address, bool early = fals
 __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
     auto& w = *reinterpret_cast<MaskedPreparation*>(__cvta_shared_to_generic(address));
     auto grid = cooperative_groups::this_grid();
+    if (load(w.flags + 16) == 2) {
+        // Fast 2-grid-sync path: init_validate already verified all requests are dense (<=2048)
+        // and populated mw.cu_q/cu_k/used_q/used_k + mask_offsets=-1 + flags[11,13,68,69].
+        int const requests = w.requests;
+        {
+            MaskedWorkspace mw(w.params.total_q, requests, w.chunk_keys);
+            if (threadIdx.x <= requests) { w.vm.req_loc[threadIdx.x] = location(w.loc, threadIdx.x, w.params.total_q); }
+            if (threadIdx.x < requests) {
+                w.vm.req_anc[threadIdx.x] = __ldg(mw.cu_k_masked + threadIdx.x);
+                w.vm.req_vis0[threadIdx.x] = __ldg(mw.used_k_masked + threadIdx.x);
+            }
+            __syncthreads();
+        }
+        verify_dense_smem(address, true);
+        grid.sync();
+        if (load(w.flags + 69) >= w.params.total_q) {
+            if (requests == 1) {
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    MaskedWorkspace mw(w.params.total_q, w.requests, w.chunk_keys);
+                    int const vis0 = load(mw.used_k_masked);
+                    int const group = w.params.h / w.params.h_k;
+                    int const block_m = (w.params.is_e4m3 || (w.params.h_k > 0 && w.params.h <= 16 * w.params.h_k)) ? 64 : 256;
+                    int const tiles = (w.params.total_q * group + block_m - 1) / block_m;
+                    mw.used_q_masked[0] = w.params.total_q;
+                    mw.used_k_masked[0] = w.params.total_q > 0 ? (vis0 + w.params.total_q - 1) : 0;
+                    mw.tiles_masked[0] = 0;
+                    mw.tiles_masked[1] = tiles;
+                    w.flags[8] = tiles > 0;
+                    w.flags[9] = 0; w.flags[10] = 0;
+                    w.flags[18] = w.params.total_q;
+                    w.flags[72] = tiles > 0 ? 1 : 0;
+                    w.flags[73] = 0;
+                    w.flags[1] = w.flags[3] = w.flags[4] = w.flags[68] = w.flags[70] = 0;
+                    w.flags[71] = 1;
+                }
+                return true;
+            }
+            if (blockIdx.x == 0) {
+                auto const& p = w.params;
+                MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
+                auto* scratch = reinterpret_cast<int*>(w.dense);
+                int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+                int const group = p.h / p.h_k;
+                int const block_m = (p.is_e4m3 || (p.h_k > 0 && p.h <= 16 * p.h_k)) ? 64 : 256;
+                int const width = (requests + Threads - 1) / Threads;
+                int const r_beg = threadIdx.x * width, r_end = min(requests, r_beg + width);
+                int inclusive = 0;
+                for (int r = r_beg; r < r_end; ++r) {
+                    int const len = location(w.loc, r + 1, p.total_q) - location(w.loc, r, p.total_q);
+                    int const vis0 = load(mw.used_k_masked + r);
+                    mw.used_q_masked[r] = len;
+                    mw.used_k_masked[r] = len > 0 ? vis0 + len - 1 : 0;
+                    inclusive += (len * group + block_m - 1) / block_m;
+                }
+                int const own = inclusive;
+                for (int d = 1; d < 32; d <<= 1) {
+                    int const prev = __shfl_up_sync(0xffffffffu, inclusive, d);
+                    if (lane >= d) { inclusive += prev; }
+                }
+                if (lane == 31) { scratch[warp] = inclusive; }
+                __syncthreads();
+                int offset = 0;
+                for (int i = 0; i < warp; ++i) { offset += scratch[i]; }
+                int tiles = offset + inclusive - own;
+                for (int r = r_beg; r < r_end; ++r) {
+                    mw.tiles_masked[r] = tiles;
+                    int const len = location(w.loc, r + 1, p.total_q) - location(w.loc, r, p.total_q);
+                    tiles += (len * group + block_m - 1) / block_m;
+                }
+                if (threadIdx.x == 0) {
+                    int total_tiles = 0;
+                    for (int i = 0; i < Warps; ++i) { total_tiles += scratch[i]; }
+                    mw.tiles_masked[requests] = total_tiles;
+                    w.flags[8] = total_tiles > 0;
+                    w.flags[9] = 0; w.flags[10] = 0;
+                    w.flags[18] = p.total_q;
+                    w.flags[72] = total_tiles > 0 ? 1 : 0;
+                    w.flags[73] = 0;
+                    w.flags[1] = w.flags[3] = w.flags[4] = w.flags[68] = w.flags[70] = 0;
+                    w.flags[71] = 1;
+                }
+            }
+            return true;
+        }
+        trim_masked(address);
+        grid.sync();
+        masked_tiles(address, true);
+        grid.sync();
+        if (load(w.flags + 71) && !load(w.flags + 1)) { return true; }
+        for (int row = int(blockIdx.x) * Threads + threadIdx.x; row < w.params.total_q; row += int(gridDim.x) * Threads) {
+            w.fallback[row] = load(w.selected + row);
+            w.fallback_q[row] = 1;
+        }
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            w.flags[8] = w.flags[9] = w.flags[10] = w.flags[18] = w.flags[19] = w.flags[20] = w.flags[21] = w.flags[71] = w.flags[72] = w.flags[73] = 0;
+            w.flags[68] = 0; w.flags[69] = w.params.total_q;
+            w.flags[11] = w.flags[16] = 0;
+        }
+        grid.sync();
+        return false;
+    }
     int const count0 = load(w.selected);
     // Before the native schedulers start, flags[75] selects generic (1)
     // or full-row (2) union. flags[76] records any rejected candidate.
@@ -2474,15 +2799,16 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
     bool const gqa16 = (w.params.h_k == 1 || w.params.h_k == 2 || w.params.h_k == 4)
         && w.params.h == 16 * w.params.h_k;
     // Preserve the cheaper masked path when a wide group fits in one window.
-    bool const union_window = w.loc && w.requests == 1 && rows >= 64
+    bool const union_window = !w.descale_grp && w.loc && w.requests == 1 && rows >= 64
         && (gqa12 || gqa16 || (w.union_max_group >= 8 && capacity > w.mask_stride * 64))
         && w.micro_mask && w.max_micro_slots >= (rows + w.union_max_group - 1) / w.union_max_group
-        && count0 >= 2048 && count0 <= 2051 && capacity > 6144
+        && count0 >= 2048 && count0 <= 2051
+        && capacity > (w.params.is_e4m3 && !(gqa16 || gqa12) ? int64_t(w.mask_stride) * 64 : 6144LL)
         && capacity <= int64_t(UnionMicroSmem::BitmapWords) * 32 * 4;
     // A masked causal prefix can precede a sparse suffix in each request.
     // Probe a full pair within each request. This is only a routing hint:
     // every prefix and every union still undergoes complete validation.
-    if (w.loc && w.requests > 1 && w.requests <= 16 && (gqa12 || gqa16)
+    if (!w.descale_grp && w.loc && w.requests > 1 && w.requests <= 16 && (gqa12 || gqa16)
         && rows >= 8192 && w.micro_mask && w.max_micro_slots > 0
         && capacity > 8192 && capacity <= (1LL << 24) && w.params.contiguous) {
         int const r = int(blockIdx.x);
@@ -2506,7 +2832,8 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
         grid.sync();
         if (load(w.flags + 75)) { return false; }
     }
-    if (union_window
+    // The newly admitted FP8 windows can still start with a dense row.
+    if (union_window && (!w.params.is_e4m3 || count0 > 2048 || capacity > int64_t(w.mask_stride) * 64)
         && load(w.selected + 1) >= 2048 && load(w.selected + rows - 1) >= 2048
         && ((count0 | load(w.selected + 1) | load(w.selected + 2) | load(w.selected + 3)) & 3)) {
         if (blockIdx.x == 0) {
@@ -2528,11 +2855,14 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
         grid.sync();
         if (load(w.flags + 75)) { return false; }
     }
-    if (blockIdx.x == 0) {
+    bool const skip_b0 = w.loc && w.requests > 1 && count0 > 0 && count0 < 2048
+        && load(w.selected + rows - 1) < 2048;
+    if (!skip_b0 && blockIdx.x == 0) {
         bool const gqa16_short = w.loc && w.requests == 1
-            && ((w.params.h == 16 * w.params.h_k && w.params.total_q >= (w.params.h_k >= 2 ? 768 : 1024))
-                || (w.params.h == 12 * w.params.h_k && w.params.total_q >= 768))
-            && int64_t(w.params.num_pages) * w.params.page_size <= 3584;
+            && (w.params.is_e4m3 ? (w.params.total_q >= 256)
+                : (((w.params.h == 16 * w.params.h_k && w.params.total_q >= (w.params.h_k >= 2 ? 768 : 1024))
+                    || (w.params.h == 12 * w.params.h_k && w.params.total_q >= 768))
+                   && int64_t(w.params.num_pages) * w.params.page_size <= 3584));
         bool unsupported = count0 <= 0 || count0 > 2051 || (count0 >= 2048 && !gqa16_short && w.params.total_q < 2048);
         if (w.loc && w.requests == 1 && count0 >= 2048 && w.params.total_q > 1) {
             bool no_tail = true;
@@ -2607,7 +2937,7 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
             // Skip redundant masked probes. Each candidate still passes union validation.
             bool const fast_gqa12 = span_ok && union_window && max(h0, h1) >= 400
                 && !high_overlap_tail && int64_t(hi) - lo + rows > 6144;
-            bool const fast_pure_g4 = (!unsupported && high_overlap_tail && two_head_gqa16) || fast_gqa12;
+            bool const fast_pure_g4 = !w.params.is_e4m3 && ((!unsupported && high_overlap_tail && two_head_gqa16) || fast_gqa12);
             bool const rejected = unsupported || fast_pure_g4 || !span_ok;
             w.flags[79] = high_overlap_tail ? 1 : 0;
             w.flags[77] = (max(h0, h1) >= 400) ? 1 : 0;
@@ -2628,7 +2958,18 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
                 int const req_limit = compute_req_limit(p, 1, visible0, max_vis, high_overlap_tail, max(h0, h1) >= 400, limit);
                 bool eligible = hi >= 0 && lo >= 0 && lo != INT_MAX && int64_t(hi) - lo < limit
                     && int64_t(hi) < int64_t(p.num_pages) * p.page_size;
-                if (eligible && max_vis > req_limit) { w.flags[15] = 1; }
+                if (eligible && w.descale_grp) {
+                    eligible &= range_descale_uniform(w.descale_grp, 0, p.total_q);
+                }
+                if (eligible && max_vis > req_limit) {
+                    w.flags[15] = 1;
+                    if (!w.descale_grp && max(h0, h1) >= 400 && !high_overlap_tail && w.micro_mask && w.max_micro_slots > 0
+                        && (w.union_max_group == 4 || w.union_max_group == 5 || w.union_max_group == 8)) {
+                        w.flags[75] = 3;
+                        w.flags[1] = 1;
+                        w.tiles[0] = 0;
+                    }
+                }
                 bool const worth_dense = max_vis > 512 || (max_vis >= 64 && short_dense_work(p.total_q, p.h, p.h_k));
                 if (p.total_q < 2048 && p.h >= 12 * p.h_k) { eligible &= worth_dense; }
                 if (eligible && worth_dense) {
@@ -2646,8 +2987,10 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
             }
         }
     }
-    grid.sync();
-    if (load(w.flags + 13) < 0) { return false; }
+    if (!skip_b0) {
+        grid.sync();
+        if (load(w.flags + 13) < 0) { return false; }
+    }
     if (!w.loc) {
         discover_masked_segments(address);
         grid.sync();
@@ -2720,6 +3063,9 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
                 int const req_limit = compute_req_limit(p, requests, visible0, max_vis, load(w.flags + 79) != 0, load(w.flags + 77) != 0, limit);
                 bool eligible = hi >= 0 && lo >= 0 && lo != INT_MAX && int64_t(hi) - lo < limit
                     && int64_t(hi) < int64_t(p.num_pages) * p.page_size;
+                if (eligible && w.descale_grp) {
+                    eligible &= range_descale_uniform(w.descale_grp, 0, p.total_q);
+                }
                 if (eligible && max_vis > req_limit) { w.flags[15] = 1; }
                 bool const worth_dense = max_vis > 512 || (max_vis >= 64 && short_dense_work(p.total_q, p.h, p.h_k));
                 if (p.total_q < 2048 && p.h >= 12 * p.h_k) { eligible &= worth_dense; }
@@ -2740,40 +3086,108 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
         grid.sync();
         }
     } else {
-        masked_anchors(address, true);
-        grid.sync();
+        masked_anchors_and_guard(address, true, w.loc != nullptr && !w.descale_grp, true);
         guard_masked(address);
         if (blockIdx.x == 0 && threadIdx.x == 0) { w.flags[16] = 1; }
         grid.sync();
     }
     if (!load(w.flags + 15) && requests > 0 && load(w.flags + 11) == requests && load(w.flags + 13)) {
-        verify_masked(address);
+        verify_masked(address, w.loc != nullptr && !w.descale_grp);
         grid.sync();
-        if (w.loc && requests == 1 && load(w.flags + 69) >= w.params.total_q) {
-            if (blockIdx.x == 0 && threadIdx.x == 0) {
-                MaskedWorkspace mw(w.params.total_q, w.requests, w.chunk_keys);
-                int const vis0 = load(mw.used_k_masked);
-                int const n_dense = min(w.params.total_q, max(0, 2049 - vis0));
-                int const masked_cnt = max(0, w.params.total_q - n_dense);
-                int const group = w.params.h / w.params.h_k;
-                bool const use_m64 = w.params.h_k > 0 && (masked_cnt > 0
-                    ? (w.params.h == 16 * w.params.h_k || w.params.h == 12 * w.params.h_k)
-                    : (w.params.h <= 16 * w.params.h_k));
+        if (w.loc && load(w.flags + 69) >= w.params.total_q) {
+            if (requests == 1) {
+                if (blockIdx.x == 0 && threadIdx.x == 0) {
+                    MaskedWorkspace mw(w.params.total_q, w.requests, w.chunk_keys);
+                    int const vis0 = load(mw.used_k_masked);
+                    int const n_dense = min(w.params.total_q, max(0, 2049 - vis0));
+                    int const masked_cnt = max(0, w.params.total_q - n_dense);
+                    int const group = w.params.h / w.params.h_k;
+                    bool const use_m64 = w.params.is_e4m3 || (w.params.h_k > 0 && (masked_cnt > 0
+                        ? (w.params.h == 16 * w.params.h_k || w.params.h == 12 * w.params.h_k)
+                        : (w.params.h <= 16 * w.params.h_k)));
+                    int const block_m = use_m64 ? 64 : 256;
+                    int const tiles = (w.params.total_q * group + block_m - 1) / block_m;
+                    mw.used_q_masked[0] = w.params.total_q;
+                    mw.used_k_masked[0] = w.params.total_q > 0 ? (vis0 + w.params.total_q - 1) : 0;
+                    mw.tiles_masked[0] = 0;
+                    mw.tiles_masked[1] = tiles;
+                    w.flags[8] = tiles > 0;
+                    w.flags[9] = masked_cnt * w.mask_stride;
+                    w.flags[10] = masked_cnt;
+                    w.flags[18] = w.params.total_q;
+                    bool const dense_only = tiles > 0 && masked_cnt == 0;
+                    w.flags[72] = dense_only ? 1 : 0;
+                    w.flags[73] = (tiles > 0 && !dense_only) ? 1 : 0;
+                    w.flags[1] = w.flags[3] = w.flags[4] = w.flags[68] = w.flags[70] = 0;
+                    w.flags[71] = 1;
+                }
+                return true;
+            }
+            if (blockIdx.x == 0) {
+                auto const& p = w.params;
+                MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
+                auto* scratch = reinterpret_cast<int*>(w.dense);
+                int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+                int local_masked = 0;
+                for (int r = threadIdx.x; r < requests; r += Threads) {
+                    int const begin = location(w.loc, r, p.total_q), end = location(w.loc, r + 1, p.total_q);
+                    int const len = end - begin;
+                    int const vis0 = load(mw.used_k_masked + r);
+                    mw.used_q_masked[r] = len;
+                    mw.used_k_masked[r] = len > 0 ? vis0 + len - 1 : 0;
+                    local_masked += max(0, len - max(0, 2049 - vis0));
+                }
+                for (int d = 16; d; d >>= 1) { local_masked += __shfl_down_sync(0xffffffffu, local_masked, d); }
+                if (lane == 0) { scratch[warp] = local_masked; }
+                __syncthreads();
+                if (warp == 0) {
+                    int tot_m = lane < Warps ? scratch[lane] : 0;
+                    for (int d = 16; d; d >>= 1) { tot_m += __shfl_down_sync(0xffffffffu, tot_m, d); }
+                    if (lane == 0) { scratch[2 * Warps] = tot_m; }
+                }
+                __syncthreads();
+                int const masked_cnt = scratch[2 * Warps];
+                int const group = p.h / p.h_k;
+                bool const use_m64 = p.is_e4m3 || (p.h_k > 0 && (masked_cnt > 0
+                    ? (p.h == 16 * p.h_k || p.h == 12 * p.h_k)
+                    : (p.h <= 16 * p.h_k)));
                 int const block_m = use_m64 ? 64 : 256;
-                int const tiles = (w.params.total_q * group + block_m - 1) / block_m;
-                mw.used_q_masked[0] = w.params.total_q;
-                mw.used_k_masked[0] = w.params.total_q > 0 ? (vis0 + w.params.total_q - 1) : 0;
-                mw.tiles_masked[0] = 0;
-                mw.tiles_masked[1] = tiles;
-                w.flags[8] = tiles > 0;
-                w.flags[9] = masked_cnt * w.mask_stride;
-                w.flags[10] = masked_cnt;
-                w.flags[18] = w.params.total_q;
-                bool const dense_only = tiles > 0 && masked_cnt == 0;
-                w.flags[72] = dense_only ? 1 : 0;
-                w.flags[73] = (tiles > 0 && !dense_only) ? 1 : 0;
-                w.flags[1] = w.flags[3] = w.flags[4] = w.flags[70] = 0;
-                w.flags[71] = 1;
+                int const width = (requests + Threads - 1) / Threads;
+                int const r_beg = threadIdx.x * width, r_end = min(requests, r_beg + width);
+                int inclusive = 0;
+                for (int r = r_beg; r < r_end; ++r) {
+                    int const len = location(w.loc, r + 1, p.total_q) - location(w.loc, r, p.total_q);
+                    inclusive += (len * group + block_m - 1) / block_m;
+                }
+                int const own = inclusive;
+                for (int d = 1; d < 32; d <<= 1) {
+                    int const prev = __shfl_up_sync(0xffffffffu, inclusive, d);
+                    if (lane >= d) { inclusive += prev; }
+                }
+                if (lane == 31) { scratch[warp] = inclusive; }
+                __syncthreads();
+                int offset = 0;
+                for (int i = 0; i < warp; ++i) { offset += scratch[i]; }
+                int tiles = offset + inclusive - own;
+                for (int r = r_beg; r < r_end; ++r) {
+                    mw.tiles_masked[r] = tiles;
+                    int const len = location(w.loc, r + 1, p.total_q) - location(w.loc, r, p.total_q);
+                    tiles += (len * group + block_m - 1) / block_m;
+                }
+                if (threadIdx.x == 0) {
+                    int total_tiles = 0;
+                    for (int i = 0; i < Warps; ++i) { total_tiles += scratch[i]; }
+                    mw.tiles_masked[requests] = total_tiles;
+                    w.flags[8] = total_tiles > 0;
+                    w.flags[9] = masked_cnt * w.mask_stride;
+                    w.flags[10] = masked_cnt;
+                    w.flags[18] = p.total_q;
+                    bool const dense_only = total_tiles > 0 && masked_cnt == 0;
+                    w.flags[72] = dense_only ? 1 : 0;
+                    w.flags[73] = (total_tiles > 0 && !dense_only) ? 1 : 0;
+                    w.flags[1] = w.flags[3] = w.flags[4] = w.flags[68] = w.flags[70] = 0;
+                    w.flags[71] = 1;
+                }
             }
             return true;
         } else {
@@ -2793,7 +3207,9 @@ __device__ __forceinline__ bool prepare_early_masked(unsigned address) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         if (!load(w.flags + 11)) { w.flags[14] = 1; }
         w.flags[8] = w.flags[9] = w.flags[10] = w.flags[18] = w.flags[19] = w.flags[20] = w.flags[21] = w.flags[71] = w.flags[72] = w.flags[73] = 0;
-        w.flags[68] = 0; w.flags[69] = w.params.total_q;
+        w.flags[68] = 0;
+        // The FP8 suffix route already published this bound and can verify without another barrier.
+        if (!w.params.is_e4m3 || load(w.flags + 75) != 3) { w.flags[69] = w.params.total_q; }
         if (!keep_early) { w.flags[11] = w.flags[16] = 0; }
     }
     if (!skip_end_sync) { grid.sync(); }
@@ -3055,14 +3471,15 @@ enum class UnionPath { General, Direct, Ranked, Window, Short };
 template <UnionPath Path = UnionPath::General, typename Layout>
 static __device__ __noinline__ bool union_micro_candidate(
     MaskedPreparation& w, Layout& u, int c, int existing_groups,
-    int team, int tid, int team_warp, int lane, bool early_abort, int2 range = make_int2(0, 0)
+    int team, int tid, int team_warp, int lane, bool early_abort,
+    int2 range = make_int2(0, 0)
 ) {
     constexpr bool FullGroup = Path != UnionPath::General;
     constexpr bool Direct = Path == UnionPath::Direct;
     constexpr bool Short = Path == UnionPath::Short;
     constexpr bool Window = Path == UnionPath::Window || Short;
     constexpr bool Ranked = Path == UnionPath::Ranked || Window;
-    int const origin = Window ? load(w.micro_lead + c) : 0;
+    int const base_group = Ranked ? 0 : existing_groups;
     constexpr int TeamThreads = Layout::TeamThreads;
     constexpr int HashCap = Layout::HashCap;
     constexpr int MaxPartial = Layout::MaxPartial;
@@ -3099,8 +3516,10 @@ static __device__ __noinline__ bool union_micro_candidate(
         uint4 const z4 = make_uint4(0u, 0u, 0u, 0u);
         #pragma unroll
         for (int k = tid; k < (Short ? 128 : Window ? 256 : HashCap / 4); k += TeamThreads) { kv4[k] = z4; }
-        if constexpr (Window) {
-            for (int k = tid; k < (Short ? 0 : 64); k += TeamThreads) { reinterpret_cast<uint4*>(u.partial_mask[team])[k] = z4; }
+        if constexpr (Window && !Short) {
+            if (!FullGroup || range.y > 4) {
+                for (int k = tid; k < 64; k += TeamThreads) { reinterpret_cast<uint4*>(u.partial_mask[team])[k] = z4; }
+            }
         }
     }
 
@@ -3120,13 +3539,17 @@ static __device__ __noinline__ bool union_micro_candidate(
             sum_blocks += __shfl_xor_sync(0xffffffffu, sum_blocks, d);
         }
         if (lane == 0) {
-            int const cap_tokens = w.micro_pt_stride & ~31;
+            int const tile_tok = p.is_e4m3 ? 64 : 32;
+            int const cap_tokens = w.micro_pt_stride & ~(tile_tok - 1);
             // Use the full table width even for a shorter final group.
             // Bitmap paths must stay within the original budget.
             int const budget = (Short && w.mask_group_words == 8) ? 1024 : !FullGroup && MaxPartial >= UnionMicroSmem::WideQuads && w.mask_group_words >= 8
                 ? UnionMicroSmem::WideQuads : UnionMicroSmem::MaxUnique;
             int const limit_blocks = min(budget,
                 min(cap_tokens >> 2, max(4, (sum_blocks * 7) / 10)));
+            bool const descale_ok = !w.descale_grp || range_descale_uniform(w.descale_grp, start, start + len);
+            if constexpr (Ranked) { u.meta[team][12] = existing_groups; }
+            u.meta[team][15] = 0;
             u.meta[team][16] = 0;
             u.meta[team][17] = 0;
             u.meta[team][18] = 0;
@@ -3140,7 +3563,7 @@ static __device__ __noinline__ bool union_micro_candidate(
             u.meta[team][26] = 0;
             u.meta[team][29] = len <= 10 && len > 0 ? (1 << len) - 1 : 0;
             // Keep these inputs immutable through insertion and tail validation.
-            u.meta[team][30] = (len < 2 || len > 10 || min_cnt <= 0 || cap_tokens < 32) ? -1 : limit_blocks;
+            u.meta[team][30] = (!descale_ok || len < 2 || len > 10 || min_cnt <= 0 || cap_tokens < tile_tok) ? -1 : limit_blocks;
             u.meta[team][31] = has_tail;
         }
     }
@@ -3170,15 +3593,149 @@ static __device__ __noinline__ bool union_micro_candidate(
         int const start_cur = u.meta[team][19];
         bool const gqa16 = p.h == 16 * p.h_k;
         bool const pipeline_row = WarpsPerTeam == 4 && len_cur == WarpsPerTeam;
-        constexpr int64_t MaxBlocks = Ranked ? 65536 : (1LL << (32 - HashRowBits));
+        constexpr int64_t MaxBlocks = Ranked ? (1LL << 29) : (1LL << (32 - HashRowBits));
         uint32_t const max_blocks = uint32_t(min(MaxBlocks, cap / 4));
         int my_new = 0;
         int32_t my_min_b = INT_MAX;
         int32_t my_max_b = -1;
 
-        auto read_quad = [](int const* x, bool aligned) {
-            return aligned ? __ldg(reinterpret_cast<int4 const*>(x))
-                           : make_int4(__ldg(x), __ldg(x + 1), __ldg(x + 2), __ldg(x + 3));
+        auto scan_all_rows = [&](auto&& on_quad_row) {
+            if constexpr (Ranked) {
+                if (Short && WarpsPerTeam == 4 && len_cur == 8) {
+                    auto const* ptr0 = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
+                    auto const* ptr1 = ptr0 + 4 * p.page_table_batch_stride;
+                    int const s0 = int((reinterpret_cast<uintptr_t>(ptr0) & 15u) >> 2);
+                    auto run8 = [&](auto ld_fn) {
+                        #pragma unroll 1
+                        for (int batch = 0; batch < 16; batch += 2) {
+                            int const off = batch * 128 + lane * 4;
+                            int4 const q0a = ld_fn(ptr0 + off);
+                            int4 const q1a = ld_fn(ptr1 + off);
+                            int4 const q0b = ld_fn(ptr0 + off + 128);
+                            int4 const q1b = ld_fn(ptr1 + off + 128);
+                            on_quad_row(q0a, team_warp);
+                            on_quad_row(q1a, team_warp + 4);
+                            on_quad_row(q0b, team_warp);
+                            on_quad_row(q1b, team_warp + 4);
+                        }
+                    };
+                    if (s0 == 0) {
+                        run8([](int const* q) { return __ldg(reinterpret_cast<int4 const*>(q)); });
+                    } else if (s0 == 2) {
+                        run8([](int const* q) {
+                            int2 const a = __ldg(reinterpret_cast<int2 const*>(q));
+                            int2 const b = __ldg(reinterpret_cast<int2 const*>(q + 2));
+                            return make_int4(a.x, a.y, b.x, b.y);
+                        });
+                    } else {
+                        run8([](int const* q) {
+                            int const a = __ldg(q);
+                            int2 const m = __ldg(reinterpret_cast<int2 const*>(q + 1));
+                            int const b = __ldg(q + 3);
+                            return make_int4(a, m.x, m.y, b);
+                        });
+                    }
+                } else if (pipeline_row) {
+                    auto const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
+                    int const sh = int((reinterpret_cast<uintptr_t>(tokens) & 15u) >> 2);
+                    auto run4 = [&](auto ld_fn) {
+                        #pragma unroll 1
+                        for (int i = 0; i < 2048; i += 512) {
+                            auto const* src = tokens + i + lane * 4;
+                            int4 const q0 = ld_fn(src);
+                            int4 const q1 = ld_fn(src + 128);
+                            int4 const q2 = ld_fn(src + 256);
+                            int4 const q3 = ld_fn(src + 384);
+                            on_quad_row(q0, team_warp);
+                            on_quad_row(q1, team_warp);
+                            on_quad_row(q2, team_warp);
+                            on_quad_row(q3, team_warp);
+                        }
+                    };
+                    if (sh == 0) {
+                        run4([](int const* q) { return __ldg(reinterpret_cast<int4 const*>(q)); });
+                    } else if (sh == 2) {
+                        run4([](int const* q) {
+                            int2 const a = __ldg(reinterpret_cast<int2 const*>(q));
+                            int2 const b = __ldg(reinterpret_cast<int2 const*>(q + 2));
+                            return make_int4(a.x, a.y, b.x, b.y);
+                        });
+                    } else {
+                        run4([](int const* q) {
+                            int const a = __ldg(q);
+                            int2 const m = __ldg(reinterpret_cast<int2 const*>(q + 1));
+                            int const b = __ldg(q + 3);
+                            return make_int4(a, m.x, m.y, b);
+                        });
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int chunk = team_warp; chunk < len_cur * 4; chunk += WarpsPerTeam) {
+                        int const r = chunk >> 2;
+                        int const off = (chunk & 3) * 512;
+                        auto const* src = p.page_table + int64_t(start_cur + r) * p.page_table_batch_stride + off + lane * 4;
+                        int const sh = int((reinterpret_cast<uintptr_t>(src) & 15u) >> 2);
+                        int4 q0, q1, q2, q3;
+                        if (sh == 0) {
+                            q0 = __ldg(reinterpret_cast<int4 const*>(src));
+                            q1 = __ldg(reinterpret_cast<int4 const*>(src + 128));
+                            q2 = __ldg(reinterpret_cast<int4 const*>(src + 256));
+                            q3 = __ldg(reinterpret_cast<int4 const*>(src + 384));
+                        } else if (sh == 2) {
+                            int2 const a0 = __ldg(reinterpret_cast<int2 const*>(src)), b0 = __ldg(reinterpret_cast<int2 const*>(src + 2));
+                            int2 const a1 = __ldg(reinterpret_cast<int2 const*>(src + 128)), b1 = __ldg(reinterpret_cast<int2 const*>(src + 130));
+                            int2 const a2 = __ldg(reinterpret_cast<int2 const*>(src + 256)), b2 = __ldg(reinterpret_cast<int2 const*>(src + 258));
+                            int2 const a3 = __ldg(reinterpret_cast<int2 const*>(src + 384)), b3 = __ldg(reinterpret_cast<int2 const*>(src + 386));
+                            q0 = make_int4(a0.x, a0.y, b0.x, b0.y);
+                            q1 = make_int4(a1.x, a1.y, b1.x, b1.y);
+                            q2 = make_int4(a2.x, a2.y, b2.x, b2.y);
+                            q3 = make_int4(a3.x, a3.y, b3.x, b3.y);
+                        } else {
+                            int const a0 = __ldg(src), b0 = __ldg(src + 3); int2 const m0 = __ldg(reinterpret_cast<int2 const*>(src + 1));
+                            int const a1 = __ldg(src + 128), b1 = __ldg(src + 131); int2 const m1 = __ldg(reinterpret_cast<int2 const*>(src + 129));
+                            int const a2 = __ldg(src + 256), b2 = __ldg(src + 259); int2 const m2 = __ldg(reinterpret_cast<int2 const*>(src + 257));
+                            int const a3 = __ldg(src + 384), b3 = __ldg(src + 387); int2 const m3 = __ldg(reinterpret_cast<int2 const*>(src + 385));
+                            q0 = make_int4(a0, m0.x, m0.y, b0);
+                            q1 = make_int4(a1, m1.x, m1.y, b1);
+                            q2 = make_int4(a2, m2.x, m2.y, b2);
+                            q3 = make_int4(a3, m3.x, m3.y, b3);
+                        }
+                        on_quad_row(q0, r);
+                        on_quad_row(q1, r);
+                        on_quad_row(q2, r);
+                        on_quad_row(q3, r);
+                    }
+                }
+            } else {
+                auto read_quad = [](int const* x, bool aligned) {
+                    return aligned ? __ldg(reinterpret_cast<int4 const*>(x))
+                                   : make_int4(__ldg(x), __ldg(x + 1), __ldg(x + 2), __ldg(x + 3));
+                };
+                if (pipeline_row) {
+                    auto const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
+                    bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
+                    #pragma unroll 1
+                    for (int i = 0; i < 2048; i += 512) {
+                        auto const* src = tokens + i + lane * 4;
+                        int4 const q0 = read_quad(src, aligned);
+                        int4 const q1 = read_quad(src + 128, aligned);
+                        int4 const q2 = read_quad(src + 256, aligned);
+                        int4 const q3 = read_quad(src + 384, aligned);
+                        on_quad_row(q0, team_warp);
+                        on_quad_row(q1, team_warp);
+                        on_quad_row(q2, team_warp);
+                        on_quad_row(q3, team_warp);
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int strip = team_warp; strip < len_cur * 16; strip += WarpsPerTeam) {
+                        int const r = strip >> 4;
+                        auto const* tokens = p.page_table + int64_t(start_cur + r) * p.page_table_batch_stride;
+                        bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
+                        on_quad_row(read_quad(tokens + ((strip & 15) * 32 + lane) * 4, aligned), r);
+                    }
+                }
+            }
         };
         auto insert_quad = [&](int4 const q, uint32_t row_bit, bool direct) {
             uint32_t const x = uint32_t(q.x);
@@ -3222,10 +3779,9 @@ static __device__ __noinline__ bool union_micro_candidate(
         };
         if constexpr (Window) {
             auto* const last_mask = reinterpret_cast<uint32_t*>(u.partial_mask[team]);
-            // Assign a whole row to each warp when the rows fill a team.
-            // Split the strips among all warps for shorter groups or a fifth row.
+            uint32_t const win_origin = uint32_t(u.meta[team][12]);
             auto commit_quad = [&](int4 const q, int r) {
-                uint32_t const x = uint32_t(q.x), b = x >> 2, rb = b - uint32_t(origin);
+                uint32_t const x = uint32_t(q.x), b = x >> 2, rb = b - win_origin;
                 bool const bad = ((x & 3u) | (uint32_t(q.y) ^ (x + 1u))
                     | (uint32_t(q.z) ^ (x + 2u)) | (uint32_t(q.w) ^ (x + 3u))) != 0;
                 if (bad || b >= max_blocks || rb >= (Short ? 2048u : 8192u)) { atomicExch(&u.meta[team][17], 1); }
@@ -3240,69 +3796,10 @@ static __device__ __noinline__ bool union_micro_candidate(
                     }
                 }
             };
-            auto add_quad = [&](int const* tokens, int i, int r, bool aligned) {
-                commit_quad(read_quad(tokens + i, aligned), r);
-            };
-            if (Short && WarpsPerTeam == 4 && len_cur == 8) {
-                // Each warp handles one row from each half of the group, covering 512 quads per row.
-                auto const* ptr0 = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
-                auto const* ptr1 = ptr0 + 4 * p.page_table_batch_stride;
-                bool const a0 = (reinterpret_cast<uintptr_t>(ptr0) & 15u) == 0u;
-                bool const a1 = (reinterpret_cast<uintptr_t>(ptr1) & 15u) == 0u;
-                if (gqa16) {
-                    #pragma unroll 1
-                    for (int batch = 0; batch < 16; batch += 2) {
-                        int const off = batch * 128 + lane * 4;
-                        int4 const q0a = read_quad(ptr0 + off, a0);
-                        int4 const q1a = read_quad(ptr1 + off, a1);
-                        int4 const q0b = read_quad(ptr0 + off + 128, a0);
-                        int4 const q1b = read_quad(ptr1 + off + 128, a1);
-                        commit_quad(q0a, team_warp);
-                        commit_quad(q1a, team_warp + 4);
-                        commit_quad(q0b, team_warp);
-                        commit_quad(q1b, team_warp + 4);
-                    }
-                } else {
-                    #pragma unroll 4
-                    for (int batch = 0; batch < 16; ++batch) {
-                        add_quad(ptr0, batch * 128 + lane * 4, team_warp, a0);
-                        add_quad(ptr1, batch * 128 + lane * 4, team_warp + 4, a1);
-                    }
-                }
-            } else if (pipeline_row) {
-                auto const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
-                bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                #pragma unroll 1
-                for (int i = 0; i < 2048; i += 512) {
-                    auto const* src = tokens + i + lane * 4;
-                    int4 const q0 = read_quad(src, aligned);
-                    int4 const q1 = read_quad(src + 128, aligned);
-                    int4 const q2 = read_quad(src + 256, aligned);
-                    int4 const q3 = read_quad(src + 384, aligned);
-                    commit_quad(q0, team_warp);
-                    commit_quad(q1, team_warp);
-                    commit_quad(q2, team_warp);
-                    commit_quad(q3, team_warp);
-                }
-            } else if (len_cur == WarpsPerTeam) {
-                auto const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
-                bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                #pragma unroll 4
-                for (int i = 0; i < 2048; i += 128) {
-                    add_quad(tokens, i + lane * 4, team_warp, aligned);
-                }
-            } else {
-                #pragma unroll 4
-                for (int strip = team_warp; strip < len_cur * 16; strip += WarpsPerTeam) {
-                    int const r = strip >> 4;
-                    auto const* tokens = p.page_table + int64_t(start_cur + r) * p.page_table_batch_stride;
-                    bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                    add_quad(tokens, ((strip & 15) * 32 + lane) * 4, r, aligned);
-                }
-            }
+            scan_all_rows([&](int4 q, int r) { commit_quad(q, r); });
             flash::named_barrier_sync(TeamThreads, team);
             uint32_t m[2][5], bits4[4];
-            bool const pair_halves = Short && p.h == 16 * p.h_k && w.mask_group_words == 8 && len_cur > 4;
+            bool const pair_halves = Short && !p.is_e4m3 && p.h == 16 * p.h_k && w.mask_group_words == 8 && len_cur > 4;
             // Packed counts: left/right/full use 11/11/10 bits, the three
             // N16 planes use 10 bits each and the two outside pairs use 16 each.
             uint32_t side_counts = 0;
@@ -3314,42 +3811,54 @@ static __device__ __noinline__ bool union_micro_candidate(
             if constexpr (Short) {
                 uint4 const data = reinterpret_cast<uint4 const*>(kv)[tid];
                 bits4[0] = data.x; bits4[1] = data.y; bits4[2] = data.z; bits4[3] = data.w;
-                #pragma unroll
-                for (int i = 0; i < 4; i++) {
-                    uint32_t y = bits4[i];
-                    val += __popc(y) << 16;
-                    // Count exact byte matches without carry between bytes.
-                    uint32_t const x = y ^ (full_mask * 0x01010101u);
-                    uint32_t const nz = ((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x;
-                    side_counts += uint32_t(__popc(~nz & 0x80808080u)) << 22;
-                    // One membership bit per nibble. Keep the original validation count.
-                    y |= y >> 2; y |= y >> 1;
-                    uint32_t const a = y & 0x01010101u;
-                    uint32_t const b = (y >> 4) & 0x01010101u;
-                    val += __popc(a | b);
-                    side_counts += __popc(a & ~b) + (__popc(b & ~a) << 11);
-                    uint32_t const row_pairs = bits4[i] | (bits4[i] >> 1);
-                    uint32_t const edge_bits = ~((row_pairs >> 2) | (row_pairs >> 4));
-                    edge_counts += __popc(a & ~b & edge_bits) + (__popc(b & ~a & edge_bits) << 16);
-                    uint32_t const crossing = a & b;
-                    // If a crossing quad misses both outer pairs, either plane
-                    // works. Use row 2 to distribute ties. Match take_last below.
-                    uint32_t const prefer_last = (row_pairs >> 6) | (bits4[i] >> 2);
-                    uint32_t const first_bits = crossing & ~(row_pairs >> 6) & (row_pairs | ~prefer_last);
-                    uint32_t const last_bits = crossing & ~row_pairs & prefer_last;
-                    uint32_t const middle_bits = crossing & ~((row_pairs >> 2) | (row_pairs >> 4));
-                    plane_counts += __popc(first_bits) + (__popc(last_bits) << 10) + (__popc(middle_bits) << 20);
+                if (pair_halves) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        uint32_t y = bits4[i];
+                        val += __popc(y) << 16;
+                        uint32_t const x = y ^ (full_mask * 0x01010101u);
+                        uint32_t const nz = ((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x;
+                        side_counts += uint32_t(__popc(~nz & 0x80808080u)) << 22;
+                        y |= y >> 2; y |= y >> 1;
+                        uint32_t const a = y & 0x01010101u;
+                        uint32_t const b = (y >> 4) & 0x01010101u;
+                        val += __popc(a | b);
+                        side_counts += __popc(a & ~b) + (__popc(b & ~a) << 11);
+                        uint32_t const row_pairs = bits4[i] | (bits4[i] >> 1);
+                        uint32_t const edge_bits = ~((row_pairs >> 2) | (row_pairs >> 4));
+                        edge_counts += __popc(a & ~b & edge_bits) + (__popc(b & ~a & edge_bits) << 16);
+                        uint32_t const crossing = a & b;
+                        uint32_t const prefer_last = (row_pairs >> 6) | (bits4[i] >> 2);
+                        uint32_t const first_bits = crossing & ~(row_pairs >> 6) & (row_pairs | ~prefer_last);
+                        uint32_t const last_bits = crossing & ~row_pairs & prefer_last;
+                        uint32_t const middle_bits = crossing & ~((row_pairs >> 2) | (row_pairs >> 4));
+                        plane_counts += __popc(first_bits) + (__popc(last_bits) << 10) + (__popc(middle_bits) << 20);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        uint32_t y = bits4[i];
+                        val += __popc(y) << 16;
+                        y |= y >> 2; y |= y >> 1;
+                        val += __popc((y | (y >> 4)) & 0x01010101u);
+                    }
                 }
             } else {
+                bool const has5 = len_cur > 4;
                 #pragma unroll
                 for (int k = 0; k < 2; ++k) {
                     int const idx = 2 * tid + k;
                     uint32_t all = 0;
                     #pragma unroll
-                    for (int r = 0; r < 5; ++r) {
-                        m[k][r] = r == 4 ? last_mask[idx] : kv[r * 256 + idx];
+                    for (int r = 0; r < 4; ++r) {
+                        m[k][r] = kv[r * 256 + idx];
                         all |= m[k][r];
                         val += __popc(m[k][r]) << 16;
+                    }
+                    m[k][4] = has5 ? last_mask[idx] : 0u;
+                    if (has5) {
+                        all |= m[k][4];
+                        val += __popc(m[k][4]) << 16;
                     }
                     before[k] = val & 0xffff;
                     val += __popc(all);
@@ -3364,19 +3873,25 @@ static __device__ __noinline__ bool union_micro_candidate(
                 int const a = __shfl_up_sync(0xffffffffu, sum, d);
                 if (lane >= d) { sum += a; }
                 if constexpr (Short) {
-                    uint32_t const b = __shfl_up_sync(0xffffffffu, side_scan, d);
-                    if (lane >= d) { side_scan += b; }
-                    uint32_t const planes_up = __shfl_up_sync(0xffffffffu, plane_scan, d);
-                    if (lane >= d) { plane_scan += planes_up; }
-                    uint32_t const edges_up = __shfl_up_sync(0xffffffffu, edge_scan, d);
-                    if (lane >= d) { edge_scan += edges_up; }
+                    if (pair_halves) {
+                        uint32_t const b = __shfl_up_sync(0xffffffffu, side_scan, d);
+                        if (lane >= d) { side_scan += b; }
+                        uint32_t const planes_up = __shfl_up_sync(0xffffffffu, plane_scan, d);
+                        if (lane >= d) { plane_scan += planes_up; }
+                        uint32_t const edges_up = __shfl_up_sync(0xffffffffu, edge_scan, d);
+                        if (lane >= d) { edge_scan += edges_up; }
+                    }
                 }
             }
             if (lane == 31) {
                 u.hist[team][team_warp] = sum;
-                if constexpr (Short) { u.hist[team][4 + team_warp] = side_scan; }
-                if constexpr (Short) { u.hist[team][8 + team_warp] = plane_scan; }
-                if constexpr (Short) { u.hist[team][12 + team_warp] = edge_scan; }
+                if constexpr (Short) {
+                    if (pair_halves) {
+                        u.hist[team][4 + team_warp] = side_scan;
+                        u.hist[team][8 + team_warp] = plane_scan;
+                        u.hist[team][12 + team_warp] = edge_scan;
+                    }
+                }
             }
             flash::named_barrier_sync(TeamThreads, team);
             int off = sum - val, totals = 0;
@@ -3388,16 +3903,18 @@ static __device__ __noinline__ bool union_micro_candidate(
                 int const n = u.hist[team][k];
                 if (team_warp > k) { off += n; }
                 if constexpr (Short) {
-                    uint32_t const pair = uint32_t(u.hist[team][k + 4]);
-                    if (team_warp > k) { side_off += pair; }
                     totals += n;
-                    side_totals += pair;
-                    uint32_t const planes = u.hist[team][k + 8];
-                    if (team_warp > k) { plane_off += planes; }
-                    plane_totals += planes;
-                    uint32_t const edges = u.hist[team][12 + k];
-                    if (team_warp > k) { edge_off += edges; }
-                    edge_totals += edges;
+                    if (pair_halves) {
+                        uint32_t const pair = uint32_t(u.hist[team][k + 4]);
+                        if (team_warp > k) { side_off += pair; }
+                        side_totals += pair;
+                        uint32_t const planes = u.hist[team][k + 8];
+                        if (team_warp > k) { plane_off += planes; }
+                        plane_totals += planes;
+                        uint32_t const edges = u.hist[team][12 + k];
+                        if (team_warp > k) { edge_off += edges; }
+                        edge_totals += edges;
+                    }
                 }
             }
             if (tid == 127) {
@@ -3407,85 +3924,94 @@ static __device__ __noinline__ bool union_micro_candidate(
             }
             off &= 0xffff;
             if constexpr (Short) {
-                int const num_quads = totals & 65535;
-                int na = side_totals & 2047u, nb = (side_totals >> 11) & 2047u;
-                int const full_quads = side_totals >> 22;
-                // Three N16 streams omit warps 6..7, 0..1 and 2..5 respectively.
-                // Reserve shared quads first. Edge-only quads can fill the third
-                // stream and must then be subtracted from their original side.
-                // Reserve complete octets only. All leftovers use normal masks.
-                bool const pack_triples = pair_halves && len_cur >= 7 && num_quads <= 1024 && full_quads >= 8;
-                int const left_edges = edge_totals & 65535u, right_edges = edge_totals >> 16;
-                int const shared_edges = (plane_totals >> 20) & 1023u;
-                int const max_triples = pack_triples
-                    ? min(31, min(int(plane_totals & 1023u), min(int((plane_totals >> 10) & 1023u),
-                        shared_edges + left_edges + right_edges)) >> 3)
-                    : 0;
-                // Do not consume an extra private octet if returning it can
-                // complete a balanced pair of N32 tiles on the independent sides.
-                int const excess = (max_triples << 3) - shared_edges;
-                int const triples = max_triples - int((excess >= 8 && ((na + nb - excess) & 8) != 0));
-                int const edge_need = max(0, triples * 8 - shared_edges);
-                int const take_left = max(max(0, edge_need - right_edges),
-                    min(min(edge_need, left_edges), (edge_need + na - nb + 1) >> 1));
-                int const take_right = edge_need - take_left;
-                int left_seen = edge_off & 65535u, right_seen = edge_off >> 16;
-                int const left_taken = min(left_seen, take_left), right_taken = min(right_seen, take_right);
-                na -= take_left; nb -= take_right;
-                int const plane_size = triples * 8;
-                int first_pos = plane_off & 1023u, last_pos = (plane_off >> 10) & 1023u, center_pos = (plane_off >> 20) & 1023u;
-                if (tid == 0) {
-                    u.hist[team][32] = pair_halves ? na + (nb << 16) : 0;
-                    u.hist[team][33] = pair_halves ? full_quads : 0;
-                    u.hist[team][35] = triples;
-                }
-                int const fa = na & ~7, fb = nb & ~7;
-                int const common = num_quads - na - nb - 3 * plane_size;
-                int ra = side_off & 2047u, rb = (side_off >> 11) & 2047u;
-                // Prefix ranks use the same reassignment as the write pass.
-                ra -= left_taken; rb -= right_taken; center_pos += left_taken + right_taken;
-                int full_pos = side_off >> 22;
-                first_pos = min(first_pos, plane_size);
-                last_pos = min(last_pos, plane_size);
-                center_pos = min(center_pos, plane_size);
-                int regular_pos = full_quads + off - ra - rb - full_pos - first_pos - last_pos - center_pos;
-                int j = off;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    uint32_t y = bits4[i];
-                    #pragma unroll 1
-                    while (y && j < limit_blocks) {
-                        int const n = (__ffs(y) - 1) >> 3;
-                        uint32_t const key = uint32_t(origin) + tid * 16 + i * 4 + n;
-                        uint32_t const mask = (y >> (n * 8)) & 255u;
-                        bool const left_edge = mask < 4u, right_edge = (mask & 63u) == 0;
-                        bool const left_only = mask < 16u, right_only = (mask & 15u) == 0;
-                        bool const left = left_only && !(left_edge && left_seen < take_left);
-                        bool const right = right_only && !(right_edge && right_seen < take_right);
-                        left_seen += int(left_edge); right_seen += int(right_edge);
-                        bool const full = mask == full_mask;
-                        int const left_slot = ra - fa + (ra < fa ? num_quads : common + nb - fb);
-                        int const right_slot = rb - fb + (rb < fb ? num_quads - fa : common);
-                        bool const both = !left && !right;
-                        // The last plane must miss rows 0 and 1. Take all
-                        // quads reaching rows 6 or 7, plus ties with row 2.
-                        bool const take_last = !(mask & 3u) && (mask & 196u);
-                        bool const first = (mask >= 16u && mask < 64u && (mask & 15u) && !take_last) && first_pos < plane_size;
-                        bool const last = !left_only && !right_only && take_last && last_pos < plane_size;
-                        bool const center = both && !(mask & 60u) && center_pos < plane_size;
-                        int const tbase = num_quads - fa - fb - 1;
-                        int const front = tbase - (8 * (last_pos >> 2) + (last_pos & 3));
-                        int const middle = tbase - (8 * (first_pos >> 2) + 4 + (first_pos & 3));
-                        int const back = tbase - (2 * plane_size + center_pos);
-                        int const sh = first ? middle : last ? front : center ? back : regular_pos;
-                        regular_pos += int(both && !full && !first && !last && !center);
-                        first_pos += int(first); last_pos += int(last); center_pos += int(center);
-                        int const slot = pair_halves
-                            ? (left ? left_slot : right ? right_slot : full ? full_pos : sh) : j;
-                        ra += int(left); rb += int(right); full_pos += int(full);
-                        if (uint32_t(slot) < uint32_t(limit_blocks)) { kv[BitmapWords + slot] = (key << 16) | mask; }
-                        ++j;
-                        y &= ~(255u << (8 * n));
+                if (pair_halves) {
+                    int const num_quads = totals & 65535;
+                    int na = side_totals & 2047u, nb = (side_totals >> 11) & 2047u;
+                    int const full_quads = side_totals >> 22;
+                    bool const pack_triples = len_cur >= 7 && num_quads <= 1024 && full_quads >= 8;
+                    int const left_edges = edge_totals & 65535u, right_edges = edge_totals >> 16;
+                    int const shared_edges = (plane_totals >> 20) & 1023u;
+                    int const max_triples = pack_triples
+                        ? min(31, min(int(plane_totals & 1023u), min(int((plane_totals >> 10) & 1023u),
+                            shared_edges + left_edges + right_edges)) >> 3)
+                        : 0;
+                    int const excess = (max_triples << 3) - shared_edges;
+                    int const triples = max_triples - int((excess >= 8 && ((na + nb - excess) & 8) != 0));
+                    int const edge_need = max(0, triples * 8 - shared_edges);
+                    int const take_left = max(max(0, edge_need - right_edges),
+                        min(min(edge_need, left_edges), (edge_need + na - nb + 1) >> 1));
+                    int const take_right = edge_need - take_left;
+                    int left_seen = edge_off & 65535u, right_seen = edge_off >> 16;
+                    int const left_taken = min(left_seen, take_left), right_taken = min(right_seen, take_right);
+                    na -= take_left; nb -= take_right;
+                    int const plane_size = triples * 8;
+                    int first_pos = plane_off & 1023u, last_pos = (plane_off >> 10) & 1023u, center_pos = (plane_off >> 20) & 1023u;
+                    if (tid == 0) {
+                        u.hist[team][32] = na + (nb << 16);
+                        u.hist[team][33] = full_quads;
+                        u.hist[team][35] = triples;
+                    }
+                    int const fa = na & ~7, fb = nb & ~7;
+                    int const common = num_quads - na - nb - 3 * plane_size;
+                    int ra = side_off & 2047u, rb = (side_off >> 11) & 2047u;
+                    ra -= left_taken; rb -= right_taken; center_pos += left_taken + right_taken;
+                    int full_pos = side_off >> 22;
+                    first_pos = min(first_pos, plane_size);
+                    last_pos = min(last_pos, plane_size);
+                    center_pos = min(center_pos, plane_size);
+                    int regular_pos = full_quads + off - ra - rb - full_pos - first_pos - last_pos - center_pos;
+                    int j = off;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t y = bits4[i];
+                        #pragma unroll 1
+                        while (y && j < limit_blocks) {
+                            int const n = (__ffs(y) - 1) >> 3;
+                            uint32_t const rb_idx = uint32_t(tid * 16 + i * 4 + n);
+                            uint32_t const mask = (y >> (n * 8)) & 255u;
+                            bool const left_edge = mask < 4u, right_edge = (mask & 63u) == 0;
+                            bool const left_only = mask < 16u, right_only = (mask & 15u) == 0;
+                            bool const left = left_only && !(left_edge && left_seen < take_left);
+                            bool const right = right_only && !(right_edge && right_seen < take_right);
+                            left_seen += int(left_edge); right_seen += int(right_edge);
+                            bool const full = mask == full_mask;
+                            int const left_slot = ra - fa + (ra < fa ? num_quads : common + nb - fb);
+                            int const right_slot = rb - fb + (rb < fb ? num_quads - fa : common);
+                            bool const both = !left && !right;
+                            bool const take_last = !(mask & 3u) && (mask & 196u);
+                            bool const first = (mask >= 16u && mask < 64u && (mask & 15u) && !take_last) && first_pos < plane_size;
+                            bool const last = !left_only && !right_only && take_last && last_pos < plane_size;
+                            bool const center = both && !(mask & 60u) && center_pos < plane_size;
+                            int const tbase = num_quads - fa - fb - 1;
+                            int const front = tbase - (8 * (last_pos >> 2) + (last_pos & 3));
+                            int const middle = tbase - (8 * (first_pos >> 2) + 4 + (first_pos & 3));
+                            int const back = tbase - (2 * plane_size + center_pos);
+                            int const sh = first ? middle : last ? front : center ? back : regular_pos;
+                            regular_pos += int(both && !full && !first && !last && !center);
+                            first_pos += int(first); last_pos += int(last); center_pos += int(center);
+                            int const slot = left ? left_slot : right ? right_slot : full ? full_pos : sh;
+                            ra += int(left); rb += int(right); full_pos += int(full);
+                            if (uint32_t(slot) < uint32_t(limit_blocks)) { kv[BitmapWords + slot] = (rb_idx << 16) | mask; }
+                            ++j;
+                            y &= ~(255u << (8 * n));
+                        }
+                    }
+                } else {
+                    if (tid == 0) { u.hist[team][32] = 0; u.hist[team][33] = 0; u.hist[team][35] = 0; }
+                    int j = off;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t const y = bits4[i];
+                        if (y) {
+                            uint32_t const base_rb = uint32_t(tid * 16 + i * 4);
+                            #pragma unroll
+                            for (int n = 0; n < 4; ++n) {
+                                uint32_t const mask = (y >> (n * 8)) & 255u;
+                                if (mask && j < limit_blocks) {
+                                    kv[BitmapWords + j++] = ((base_rb + uint32_t(n)) << 16) | mask;
+                                }
+                            }
+                        }
                     }
                 }
             } else {
@@ -3498,7 +4024,7 @@ static __device__ __noinline__ bool union_micro_candidate(
                         int const bit = __ffs(all) - 1;
                         uint32_t const code = (tid * 2 + k) * 32 + bit;
                         uint32_t const rb = (code >> 2) | ((code & 3u) << 11);
-                        uint32_t packed = (uint32_t(origin) + rb) << 16;
+                        uint32_t packed = rb << 16;
                         #pragma unroll
                         for (int r = 0; r < 5; ++r) { packed |= ((m[k][r] >> bit) & 1u) << r; }
                         kv[BitmapWords + j++] = packed;
@@ -3507,39 +4033,18 @@ static __device__ __noinline__ bool union_micro_candidate(
                 }
             }
         } else if (ranked) {
-            // Validate every quad before using its block number as a bit index.
-            auto mark_block = [&](int4 const q) {
+            // Validate every quad before using its block number as a relative bit index.
+            uint32_t const rank_origin = Ranked ? uint32_t(u.meta[team][12]) : 0u;
+            auto mark_block_rb = [&](int4 const q, int) {
                 uint32_t const x = uint32_t(q.x);
                 uint32_t const b = x >> 2;
+                uint32_t const rb = b - rank_origin;
                 bool const bad = ((x & 3u) | (uint32_t(q.y) ^ (x + 1u))
                     | (uint32_t(q.z) ^ (x + 2u)) | (uint32_t(q.w) ^ (x + 3u))) != 0;
-                if (bad || b >= max_blocks || b >= BitmapWords * 32u) { atomicExch(&u.meta[team][17], 1); }
-                else { atomicOr(&kv[b >> 5], 1u << (b & 31u)); }
+                if (bad || b >= max_blocks || rb >= BitmapWords * 32u) { atomicExch(&u.meta[team][17], 1); }
+                else { atomicOr(&kv[rb >> 5], 1u << (rb & 31u)); }
             };
-            if (pipeline_row) {
-                int const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
-                bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                #pragma unroll 1
-                for (int i = 0; i < 2048; i += 512) {
-                    auto const* src = tokens + i + lane * 4;
-                    int4 const q0 = read_quad(src, aligned);
-                    int4 const q1 = read_quad(src + 128, aligned);
-                    int4 const q2 = read_quad(src + 256, aligned);
-                    int4 const q3 = read_quad(src + 384, aligned);
-                    mark_block(q0);
-                    mark_block(q1);
-                    mark_block(q2);
-                    mark_block(q3);
-                }
-            } else {
-                for (int strip = team_warp; strip < len_cur * 16; strip += WarpsPerTeam) {
-                    int const r = strip >> 4;
-                    int const i = ((strip & 15) * 32 + lane) * 4;
-                    int const* tokens = p.page_table + int64_t(start_cur + r) * p.page_table_batch_stride;
-                    bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                    mark_block(read_quad(tokens + i, aligned));
-                }
-            }
+            scan_all_rows(mark_block_rb);
             flash::named_barrier_sync(TeamThreads, team);
             // Scan the bitmap in warp-sized chunks, then scan the 32 totals.
             for (int idx = tid; idx < BitmapWords; idx += TeamThreads) {
@@ -3567,68 +4072,62 @@ static __device__ __noinline__ bool union_micro_candidate(
             }
             flash::named_barrier_sync(TeamThreads, team);
             if (u.meta[team][17] || u.meta[team][16] > limit_blocks) { return false; }
-            // All warps must consume the validation result before any duplicate
-            // in the second pass can set meta[17] again.
-            flash::named_barrier_sync(TeamThreads, team);
-            auto mark_row = [&](uint32_t b, uint32_t bit) {
-                // A bit already set in this row indicates a duplicate quad.
-                uint32_t const prev = atomicOr(&kv[BitmapWords + rank_of(b)], (b << 16) | bit);
-                if (prev & bit) { atomicExch(&u.meta[team][17], 1); }
+            // Use meta[15] for pass-2 duplicates so pass-2 can start immediately without a second barrier.
+            auto mark_row_rb = [&](uint32_t rb, uint32_t bit) {
+                uint32_t const prev = atomicOr(&kv[BitmapWords + rank_of(rb)], (rb << 16) | bit);
+                if (prev & bit) { atomicExch(&u.meta[team][15], 1); }
             };
             if (pipeline_row) {
                 int const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
                 uint32_t const bit = 1u << team_warp;
-                #pragma unroll 1
-                for (int i = 0; i < 2048; i += 512) {
-                    auto const* src = tokens + i + lane * 4;
-                    uint32_t const b0 = uint32_t(__ldg(src)) >> 2;
-                    uint32_t const b1 = uint32_t(__ldg(src + 128)) >> 2;
-                    uint32_t const b2 = uint32_t(__ldg(src + 256)) >> 2;
-                    uint32_t const b3 = uint32_t(__ldg(src + 384)) >> 2;
-                    mark_row(b0, bit);
-                    mark_row(b1, bit);
-                    mark_row(b2, bit);
-                    mark_row(b3, bit);
+                if constexpr (Ranked) {
+                    #pragma unroll 1
+                    for (int i = 0; i < 2048; i += 1024) {
+                        auto const* src = tokens + i + lane * 4;
+                        uint32_t const rb0 = (uint32_t(__ldg(src)) >> 2) - rank_origin;
+                        uint32_t const rb1 = (uint32_t(__ldg(src + 128)) >> 2) - rank_origin;
+                        uint32_t const rb2 = (uint32_t(__ldg(src + 256)) >> 2) - rank_origin;
+                        uint32_t const rb3 = (uint32_t(__ldg(src + 384)) >> 2) - rank_origin;
+                        uint32_t const rb4 = (uint32_t(__ldg(src + 512)) >> 2) - rank_origin;
+                        uint32_t const rb5 = (uint32_t(__ldg(src + 640)) >> 2) - rank_origin;
+                        uint32_t const rb6 = (uint32_t(__ldg(src + 768)) >> 2) - rank_origin;
+                        uint32_t const rb7 = (uint32_t(__ldg(src + 896)) >> 2) - rank_origin;
+                        mark_row_rb(rb0, bit);
+                        mark_row_rb(rb1, bit);
+                        mark_row_rb(rb2, bit);
+                        mark_row_rb(rb3, bit);
+                        mark_row_rb(rb4, bit);
+                        mark_row_rb(rb5, bit);
+                        mark_row_rb(rb6, bit);
+                        mark_row_rb(rb7, bit);
+                    }
+                } else {
+                    #pragma unroll 1
+                    for (int i = 0; i < 2048; i += 512) {
+                        auto const* src = tokens + i + lane * 4;
+                        uint32_t const rb0 = (uint32_t(__ldg(src)) >> 2) - rank_origin;
+                        uint32_t const rb1 = (uint32_t(__ldg(src + 128)) >> 2) - rank_origin;
+                        uint32_t const rb2 = (uint32_t(__ldg(src + 256)) >> 2) - rank_origin;
+                        uint32_t const rb3 = (uint32_t(__ldg(src + 384)) >> 2) - rank_origin;
+                        mark_row_rb(rb0, bit);
+                        mark_row_rb(rb1, bit);
+                        mark_row_rb(rb2, bit);
+                        mark_row_rb(rb3, bit);
+                    }
                 }
             } else {
+                #pragma unroll 1
                 for (int strip = team_warp; strip < len_cur * 16; strip += WarpsPerTeam) {
                     int const r = strip >> 4;
                     int const i = ((strip & 15) * 32 + lane) * 4;
                     int const* tokens = p.page_table + int64_t(start_cur + r) * p.page_table_batch_stride;
-                    uint32_t const b = uint32_t(__ldg(tokens + i)) >> 2;
-                    mark_row(b, 1u << r);
+                    uint32_t const rb = (uint32_t(__ldg(tokens + i)) >> 2) - rank_origin;
+                    mark_row_rb(rb, 1u << r);
                 }
             }
         } else if (Direct || (HashCap == 2048 && !early_abort && u.meta[team][21])) {
-            if (pipeline_row) {
-                int const* tokens = p.page_table + int64_t(start_cur + team_warp) * p.page_table_batch_stride;
-                bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                uint32_t const row_bit = 1u << team_warp;
-                bool const direct = Direct || max_blocks <= HashCap;
-                #pragma unroll 1
-                for (int i = 0; i < 2048; i += 512) {
-                    auto const* src = tokens + i + lane * 4;
-                    int4 const q0 = read_quad(src, aligned);
-                    int4 const q1 = read_quad(src + 128, aligned);
-                    int4 const q2 = read_quad(src + 256, aligned);
-                    int4 const q3 = read_quad(src + 384, aligned);
-                    insert_quad(q0, row_bit, direct);
-                    insert_quad(q1, row_bit, direct);
-                    insert_quad(q2, row_bit, direct);
-                    insert_quad(q3, row_bit, direct);
-                }
-            } else {
-                // Each full row has 16 stripes of 32 quads. Distribute them
-                // across the team without restarting at each row boundary.
-                #pragma unroll 1
-                for (int strip = team_warp; strip < len_cur * 16; strip += WarpsPerTeam) {
-                    int const r = strip >> 4;
-                    int const i = ((strip & 15) * 32 + lane) * 4;
-                    int const* tokens = p.page_table + int64_t(start_cur + r) * p.page_table_batch_stride;
-                    bool const aligned = (reinterpret_cast<uintptr_t>(tokens) & 15u) == 0u;
-                    insert_quad(read_quad(tokens + i, aligned), 1u << r, Direct || max_blocks <= HashCap);
-                }
-            }
+            bool const direct = Direct || max_blocks <= HashCap;
+            scan_all_rows([&](int4 q, int r) { insert_quad(q, 1u << r, direct); });
         } else {
             #pragma unroll 1
             for (int r = 0; r < len_cur; ++r) {
@@ -3641,11 +4140,12 @@ static __device__ __noinline__ bool union_micro_candidate(
                 for (int pass = 0; pass < n_pass; ++pass) {
                     int const b_start = pass * 512;
                     int const b_end = (n_pass == 4 && pass < 3) ? min(full_k, b_start + 512) : full_k;
+                    int const sh = int((reinterpret_cast<uintptr_t>(tokens) & 15u) >> 2);
                     #pragma unroll 1
                     for (int base = b_start; base < b_end; base += TeamThreads * 4) {
                         int const i = base + tid * 4;
                         if (i < b_end) {
-                            insert_quad(load_token_quad(tokens, i, count), row_bit, false);
+                            insert_quad(read_quad_fast(tokens + i, sh), row_bit, false);
                         }
                     }
                     // Only the early-abort path needs a team-wide count between passes.
@@ -3704,7 +4204,7 @@ static __device__ __noinline__ bool union_micro_candidate(
                     || (k > 0 && tok == __ldg(tail)) || (k > 1 && tok == __ldg(tail + 1));
                 uint32_t const b = uint32_t(tok) >> 2;
                 if constexpr (Window) {
-                    uint32_t const rb = b - uint32_t(origin);
+                    uint32_t const rb = b - uint32_t(u.meta[team][12]);
                     if constexpr (Short) {
                         if (rb < 2048u && (u.team_mem[team].kv[rb >> 2] & (1u << (((rb & 3u) << 3) + r)))) { invalid = true; }
                     } else {
@@ -3714,8 +4214,9 @@ static __device__ __noinline__ bool union_micro_candidate(
                         if (rb < 8192u && ((bits[code >> 5] >> (code & 31)) & 1u)) { invalid = true; }
                     }
                 } else if (ranked) {
-                    if (!invalid && b < BitmapWords * 32u && (u.team_mem[team].kv[b >> 5] & (1u << (b & 31u)))) {
-                        invalid |= (u.team_mem[team].kv[BitmapWords + rank_of(b)] & bit) != 0;
+                    uint32_t const rb = b - (Ranked ? uint32_t(u.meta[team][12]) : 0u);
+                    if (!invalid && rb < BitmapWords * 32u && (u.team_mem[team].kv[rb >> 5] & (1u << (rb & 31u)))) {
+                        invalid |= (u.team_mem[team].kv[BitmapWords + rank_of(rb)] & bit) != 0;
                     }
                 } else {
                     uint32_t slot = hash_block(b) & HashMask;
@@ -3750,42 +4251,67 @@ static __device__ __noinline__ bool union_micro_candidate(
         }
         flash::named_barrier_sync(TeamThreads, team);
     }
-    if (u.meta[team][17] || u.meta[team][16] > limit_blocks) { return false; }
+    if (u.meta[team][15] || u.meta[team][17] || u.meta[team][16] > limit_blocks) { return false; }
 
-    bool const packed_masks = Short && ranked && p.h == 16 * p.h_k && w.mask_group_words == 8 && u.meta[team][20] > 4;
+    bool const packed_masks = Short && ranked && !p.is_e4m3 && p.h == 16 * p.h_k && w.mask_group_words == 8 && u.meta[team][20] > 4;
     if (ranked) {
+        int const comm_need = p.is_e4m3 ? 16 : 8;
         // Reserve one fully shared tile for the first softmax step. If the
-        // first 64 blocks have fewer than eight common quads, mask all tiles.
+        // first 64 blocks have fewer than comm_need common quads, mask all tiles.
         if (team_warp == 0) {
             uint32_t const all = u.meta[team][29];
+            int const win_origin = Ranked ? u.meta[team][12] : 0;
             int n = 0;
+            int const first_blk = win_origin + int(u.team_mem[team].kv[BitmapWords] >> 16);
             if (packed_masks) {
                 n = u.hist[team][33] >= 8 ? 8 : 0;
-                if (lane < n) { u.comm8[team][lane] = u.team_mem[team].kv[BitmapWords + lane] >> 16; }
+                if (lane < n) { u.comm8[team][lane] = win_origin + int(u.team_mem[team].kv[BitmapWords + lane] >> 16); }
                 if (!lane) {
                     u.meta[team][10] = n ? 255 : 0;
                     u.meta[team][11] = 0;
                 }
             } else {
-                #pragma unroll
-                for (int a = 0; a < 2; ++a) {
-                    uint32_t const e = u.team_mem[team].kv[BitmapWords + a * 32 + lane];
-                    uint32_t const peers = __ballot_sync(0xffffffffu, (e & 65535u) == all);
+                uint32_t t0 = 0u, t1 = 0u;
+                uint32_t const e0 = u.team_mem[team].kv[BitmapWords + lane];
+                uint32_t const e1 = u.team_mem[team].kv[BitmapWords + 32 + lane];
+                {
+                    uint32_t const peers = __ballot_sync(0xffffffffu, (e0 & 65535u) == all);
+                    int const rank = __popc(peers & ((1u << lane) - 1u));
+                    bool const active = rank < comm_need && (e0 & 65535u) == all;
+                    t0 = __ballot_sync(0xffffffffu, active);
+                    if (active) { u.comm8[team][rank] = win_origin + int(e0 >> 16); }
+                    n = __popc(t0);
+                }
+                {
+                    uint32_t const peers = __ballot_sync(0xffffffffu, (e1 & 65535u) == all);
                     int const rank = n + __popc(peers & ((1u << lane) - 1u));
-                    bool const active = rank < 8 && (e & 65535u) == all;
-                    uint32_t const take = __ballot_sync(0xffffffffu, active);
-                    if (active) { u.comm8[team][rank] = e >> 16; }
-                    if (lane == 0) { u.meta[team][10 + a] = take; }
-                    n += __popc(take);
+                    bool const active = rank < comm_need && (e1 & 65535u) == all;
+                    t1 = __ballot_sync(0xffffffffu, active);
+                    if (active) { u.comm8[team][rank] = win_origin + int(e1 >> 16); }
+                    n += __popc(t1);
+                }
+                if (n >= comm_need) {
+                    int const keep0_tot = 32 - __popc(t0);
+                    bool const keep0 = !((t0 >> lane) & 1u);
+                    bool const keep1 = !((t1 >> lane) & 1u);
+                    int const p0 = __popc((~t0) & ((1u << lane) - 1u));
+                    int const p1 = keep0_tot + __popc((~t1) & ((1u << lane) - 1u));
+                    __syncwarp();
+                    if (keep0) { u.team_mem[team].kv[BitmapWords + comm_need + p0] = e0; }
+                    if (keep1) { u.team_mem[team].kv[BitmapWords + comm_need + p1] = e1; }
+                }
+                if (lane == 0) {
+                    u.meta[team][10] = int(t0);
+                    u.meta[team][11] = int(t1);
                 }
             }
             if (lane == 0) {
-                u.meta[team][22] = (n >= 8 ? 8 : 0);
+                u.meta[team][22] = (n >= comm_need ? comm_need : 0);
                 // Padding must read a valid selected token even without a
                 // common tile or a tail. Unused cache pages may contain NaNs.
-                u.meta[team][23] = int(u.team_mem[team].kv[BitmapWords] >> 16);
+                u.meta[team][23] = first_blk;
                 int extra_common = 0;
-                if (Short && n >= 8 && w.mask_group_words == 8 && u.meta[team][20] > 4) {
+                if (packed_masks && n >= 8) {
                     int const counts = u.hist[team][32];
                     int const priv = ((counts & 65535) >> 3) + (counts >> 19) + 3*u.hist[team][35];
                     int const tiles = (4 * u.meta[team][16] + u.meta[team][18] + 31) >> 5;
@@ -3793,7 +4319,7 @@ static __device__ __noinline__ bool union_micro_candidate(
                     int const room = priv ? max(1, tiles - priv - 2) : tiles;
                     extra_common = 8 * max(0, min(u.hist[team][33] >> 3, room) - 1);
                 }
-                u.meta[team][25] = u.meta[team][16] - (n >= 8 ? 8 : 0) - extra_common;
+                u.meta[team][25] = u.meta[team][16] - (n >= comm_need ? comm_need : 0) - extra_common;
                 u.meta[team][26] = extra_common;
                 u.meta[team][27] = 1;
                 u.meta[team][28] = 0;
@@ -3809,7 +4335,7 @@ static __device__ __noinline__ bool union_micro_candidate(
         // across common and partial blocks from 24K tokens on this path.
         int const sort_threshold = !FullGroup && p.h == 16 * p.h_k ? 4096
             : (p.h == 24 && p.h_k == 2) ? 24576 : 32768;
-        bool const use_64bkt = !Direct && span >= 2048u && int64_t(p.num_pages) * p.page_size >= sort_threshold;
+        bool const use_64bkt = !p.is_e4m3 && !Direct && span >= 2048u && int64_t(p.num_pages) * p.page_size >= sort_threshold;
         uint32_t const bkt_limit = use_64bkt ? 64u : 32u;
         int shift = 0;
         while ((span >> shift) >= bkt_limit) { ++shift; }
@@ -3821,6 +4347,7 @@ static __device__ __noinline__ bool union_micro_candidate(
         }
         flash::named_barrier_sync(TeamThreads, team);
         uint16_t const all_mask = uint16_t(u.meta[team][29]);
+        int const comm_need = p.is_e4m3 ? 16 : 8;
         #pragma unroll 1
         for (int idx = tid; idx < HashCap; idx += TeamThreads) {
             uint32_t const entry = kv[idx];
@@ -3828,9 +4355,9 @@ static __device__ __noinline__ bool union_micro_candidate(
                 int32_t const b = int32_t(entry >> HashRowBits);
                 uint16_t const m = uint16_t(entry & HashRows);
                 bool reserved = false;
-                if (m == all_mask && *static_cast<volatile int*>(&u.meta[team][22]) < 8) {
+                if (m == all_mask && *static_cast<volatile int*>(&u.meta[team][22]) < comm_need) {
                     int const cs = atomicAdd(&u.meta[team][22], 1);
-                    if (cs < 8) {
+                    if (cs < comm_need) {
                         u.comm8[team][cs] = b;
                         kv[idx] = 0u;
                         reserved = true;
@@ -3846,57 +4373,64 @@ static __device__ __noinline__ bool union_micro_candidate(
         }
     }
     flash::named_barrier_sync(TeamThreads, team);
-    if (!ranked && team_warp < 2) {
-        int const h_off = team_warp * 32;
-        int const c_cnt = u.hist[team][h_off + lane];
-        int s = c_cnt;
-        #pragma unroll
-        for (int d = 1; d < 32; d <<= 1) {
-            int const up = __shfl_up_sync(0xffffffffu, s, d);
-            if (lane >= d) { s += up; }
-        }
-        if (lane == 31) {
-            if (team_warp == 0) { u.meta[team][25] = s; }
-            else { u.meta[team][26] = s; }
-        }
-        u.hist[team][h_off + lane] = s - c_cnt;
-        int const U_comm = min(8, u.meta[team][22]);
-        if (tid == 0) { u.meta[team][22] = U_comm; }
-        if (team_warp == 0 && lane < 8) {
-            int32_t x = (lane < U_comm) ? u.comm8[team][lane] : INT_MAX;
-            for (int kk = 2; kk <= 8; kk <<= 1) {
-                for (int jj = kk >> 1; jj > 0; jj >>= 1) {
-                    int32_t const pval = __shfl_xor_sync(0xffu, x, jj, 8);
-                    bool const dir = ((lane & kk) == 0);
-                    x = ((lane & jj) == 0) ? (dir ? min(x, pval) : max(x, pval)) : (dir ? max(x, pval) : min(x, pval));
-                }
+    if (!ranked) {
+        if (team_warp < 2) {
+            int const h_off = team_warp * 32;
+            int const c_cnt = u.hist[team][h_off + lane];
+            int s = c_cnt;
+            #pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                int const up = __shfl_up_sync(0xffffffffu, s, d);
+                if (lane >= d) { s += up; }
             }
-            u.comm8[team][lane] = x;
+            if (lane == 31) {
+                if (team_warp == 0) { u.meta[team][25] = s; }
+                else { u.meta[team][26] = s; }
+            }
+            u.hist[team][h_off + lane] = s - c_cnt;
+            int const comm_need = p.is_e4m3 ? 16 : 8;
+            int const U_comm = min(comm_need, u.meta[team][22]);
+            if (tid == 0) { u.meta[team][22] = U_comm; }
+            if (team_warp == 0 && lane < comm_need) {
+                uint32_t const sort_mask = p.is_e4m3 ? 0xffffu : 0xffu;
+                int32_t x = (lane < U_comm) ? u.comm8[team][lane] : INT_MAX;
+                for (int kk = 2; kk <= comm_need; kk <<= 1) {
+                    for (int jj = kk >> 1; jj > 0; jj >>= 1) {
+                        int32_t const pval = __shfl_xor_sync(sort_mask, x, jj, comm_need);
+                        bool const dir = ((lane & kk) == 0);
+                        x = ((lane & jj) == 0) ? (dir ? min(x, pval) : max(x, pval)) : (dir ? max(x, pval) : min(x, pval));
+                    }
+                }
+                u.comm8[team][lane] = x;
+            }
         }
+        flash::named_barrier_sync(TeamThreads, team);
     }
-    flash::named_barrier_sync(TeamThreads, team);
 
     {
+        int const comm_need = p.is_e4m3 ? 16 : 8;
+        int const comm_shift = p.is_e4m3 ? 4 : 3;
+        int const tile_tok = p.is_e4m3 ? 64 : 32;
         int const U_comm_total = u.meta[team][22];
-        int const take_comm = (U_comm_total >= 8) ? 8 : 0;
+        int const take_comm = (U_comm_total >= comm_need) ? comm_need : 0;
         bool const single_sorted = (u.meta[team][27] != 0);
         int const s0_total = u.meta[team][25];
         int const s1_total = u.meta[team][26];
         int const non_comm8 = single_sorted ? (s0_total + s1_total) : 0;
-        int const common_rem = (take_comm == 8 && !single_sorted) ? s0_total : 0;
+        int const common_rem = (take_comm == comm_need && !single_sorted) ? s0_total : 0;
         int const common_total = U_comm_total + (single_sorted ? non_comm8 : common_rem);
         int const extra_common = Short && ranked ? u.meta[team][26] : 0;
-        int const pure_comm_nblocks = (take_comm == 8) ? (single_sorted ? 1 + (extra_common >> 3) : (common_total >> 3)) : 0;
-        int const comm_in_part = (take_comm == 8) ? (single_sorted ? 0 : (common_rem & 7)) : U_comm_total;
+        int const pure_comm_tiles = (take_comm == comm_need) ? (single_sorted ? 1 + (extra_common >> comm_shift) : (common_total >> comm_shift)) : 0;
+        int const comm_in_part = (take_comm == comm_need) ? (single_sorted ? 0 : (common_rem & (comm_need - 1))) : U_comm_total;
         int const partial_cnt = single_sorted ? non_comm8 - extra_common : s1_total;
         int const tail_n = u.meta[team][18];
-        int const cap_tokens = w.micro_pt_stride & ~31;
+        int const cap_tokens = w.micro_pt_stride & ~(tile_tok - 1);
         int const total_unique = single_sorted ? common_total : (common_total + partial_cnt);
         int const total_tokens = total_unique * 4 + tail_n;
-        int const total_tiles = (total_tokens + 31) / 32;
-        int const U_pad = total_tiles * 32;
-        int const partial_nblocks = total_tiles - pure_comm_nblocks;
-        int const part_pad = partial_nblocks * 32;
+        int const total_tiles = (total_tokens + tile_tok - 1) / tile_tok;
+        int const U_pad = total_tiles * tile_tok;
+        int const partial_tiles = total_tiles - pure_comm_tiles;
+        int const part_pad = partial_tiles * tile_tok;
         if (total_tokens <= 0 || U_pad > cap_tokens
             || partial_cnt > MaxPartial
             || total_unique > (MaxPartial >= UnionMicroSmem::WideQuads ? UnionMicroSmem::WideQuads : UnionMicroSmem::MaxUnique)) {
@@ -3907,16 +4441,18 @@ static __device__ __noinline__ bool union_micro_candidate(
             u.meta[team][30] = U_pad;
             u.meta[team][31] = take_comm;
         }
-        flash::named_barrier_sync(TeamThreads, team);
 
         uint32_t* kv = u.team_mem[team].kv;
         int32_t const min_b = u.meta[team][23];
         int const shift = u.meta[team][28];
         uint16_t const all_mask = uint16_t(u.meta[team][29]);
-        int* dst_tok = reinterpret_cast<int*>(w.k) + int64_t(existing_groups + c) * w.micro_pt_stride;
+        int* dst_tok = reinterpret_cast<int*>(w.k) + int64_t(base_group + c) * w.micro_pt_stride;
         int4* dst_tok4 = reinterpret_cast<int4*>(dst_tok);
-        uint32_t* dst_mask_base = w.micro_mask + int64_t(existing_groups + c) * w.mask_row_u32;
+        uint32_t* dst_mask_base = w.micro_mask + int64_t(base_group + c) * w.mask_row_u32;
 
+        int const win_origin = Ranked ? u.meta[team][12] : 0;
+        bool const fuse_ranked_mask = (Layout::Teams == 4) && Ranked && !packed_masks
+            && (Short ? (w.mask_group_words == 8) : (w.mask_group_words == 4 || w.mask_group_words == 5));
         if (packed_masks) {
             // Consume the reversed list in output order. Any reserved first
             // eight quads are emitted separately by the existing comm8 path.
@@ -3926,7 +4462,7 @@ static __device__ __noinline__ bool union_micro_candidate(
                 uint32_t const entry = out_quad < non_comm8 ? kv[BitmapWords + total_unique - 1 - out_quad] : 0u;
                 if (out_quad < non_comm8) {
                     int const pos = out_quad >= partial_cnt ? out_quad + (U_pad >> 2) - total_unique : out_quad;
-                    int const v = (entry >> 16) << 2;
+                    int const v = (win_origin + int(entry >> 16)) << 2;
                     dst_tok4[pos] = make_int4(v, v + 1, v + 2, v + 3);
                     if (out_quad >= whole_quads && out_quad < partial_cnt) {
                         u.partial_mask[team][out_quad] = uint16_t(entry);
@@ -3948,23 +4484,69 @@ static __device__ __noinline__ bool union_micro_candidate(
                 }
             }
         } else if (ranked) {
-            for (int idx = tid; idx < total_unique; idx += TeamThreads) {
-                int out = idx - take_comm;
-                if (take_comm && idx < 64) {
-                    uint32_t const take = u.meta[team][10 + (idx >> 5)];
-                    if ((take >> lane) & 1u) { continue; }
-                    out = idx - __popc(take & ((1u << lane) - 1));
-                    if (idx >= 32) { out -= __popc(uint32_t(u.meta[team][10])); }
+            int const mask_rows = w.mask_group_words;
+            int const whole_quads = fuse_ranked_mask ? (Short ? (non_comm8 & ~7) : ((non_comm8 >> 5) << 5)) : 0;
+            for (int quad_base = team_warp * 32; quad_base < non_comm8; quad_base += TeamThreads) {
+                int const out_quad = quad_base + lane;
+                uint32_t entry = 0u;
+                if (out_quad < non_comm8) {
+                    int const src_idx = Window ? (take_comm + non_comm8 - 1 - out_quad) : (take_comm + out_quad);
+                    entry = kv[BitmapWords + src_idx];
+                    int const v = (win_origin + int(entry >> 16)) << 2;
+                    dst_tok4[out_quad] = make_int4(v, v + 1, v + 2, v + 3);
+                    if (!fuse_ranked_mask || out_quad >= whole_quads) {
+                        u.partial_mask[team][out_quad] = uint16_t(entry);
+                    }
                 }
-                // Group4Prefix consumes KV tiles backwards. Keep adjacent
-                // groups traversing the same physical stripes in forward order.
-                if constexpr (Window) { out = total_unique - take_comm - 1 - out; }
-                uint32_t const e = kv[BitmapWords + idx];
-                int const v = (e >> 16) << 2;
-                // Insert tail tokens and alignment padding before the dense run.
-                int const dest_quad = Short && out >= partial_cnt ? out + (U_pad >> 2) - total_unique : out;
-                dst_tok4[dest_quad] = make_int4(v, v + 1, v + 2, v + 3);
-                if (!Short || out < partial_cnt) { u.partial_mask[team][out] = uint16_t(e); }
+                if (fuse_ranked_mask && quad_base < whole_quads) {
+                    if constexpr (Short) {
+                        uint32_t row_bits = entry & 255u;
+                        #pragma unroll
+                        for (int d = 1; d <= 4; d <<= 1) {
+                            uint32_t const low = d == 1 ? 0x55u : (d == 2 ? 0x33u : 0x0fu);
+                            uint32_t const peer = __shfl_xor_sync(0xffffffffu, row_bits, d);
+                            row_bits = (lane & d) ? ((row_bits & (low << d)) | ((peer >> d) & low))
+                                            : ((row_bits & low) | ((peer & low) << d));
+                        }
+                        row_bits = (row_bits | (row_bits << 12)) & 0x000f000fu;
+                        row_bits = (row_bits | (row_bits << 6)) & 0x03030303u;
+                        row_bits = (row_bits | (row_bits << 3)) & 0x11111111u;
+                        if (out_quad < whole_quads) { dst_mask_base[out_quad] = row_bits * 15u; }
+                    } else {
+                        int const nb = quad_base >> 3;
+                        if (mask_rows == 4) {
+                            uint32_t const a = __ballot_sync(0xffffffffu, entry & 1u);
+                            uint32_t const b = __ballot_sync(0xffffffffu, entry & 2u);
+                            uint32_t const c0 = __ballot_sync(0xffffffffu, entry & 4u);
+                            uint32_t const d0 = __ballot_sync(0xffffffffu, entry & 8u);
+                            if (lane < 16) {
+                                uint32_t const bits = (lane & 2) ? ((lane & 1) ? d0 : c0) : ((lane & 1) ? b : a);
+                                uint32_t v = (bits >> (((lane >> 2) & 3) * 8)) & 0xffu;
+                                v = (v | (v << 12)) & 0x000F000Fu;
+                                v = (v | (v << 6)) & 0x03030303u;
+                                v = (v | (v << 3)) & 0x11111111u;
+                                dst_mask_base[4 * nb + lane] = v * 15u;
+                            }
+                        } else {
+                            uint32_t const b0 = __ballot_sync(0xffffffffu, entry & 1u);
+                            uint32_t const b1 = __ballot_sync(0xffffffffu, entry & 2u);
+                            uint32_t const b2 = __ballot_sync(0xffffffffu, entry & 4u);
+                            uint32_t const b3 = __ballot_sync(0xffffffffu, entry & 8u);
+                            uint32_t const b4 = __ballot_sync(0xffffffffu, entry & 16u);
+                            int const tile_idx = nb + (lane >> 3);
+                            int const row_idx = lane & 7;
+                            if (row_idx < 5) {
+                                uint32_t const ballot = (row_idx == 0) ? b0 : (row_idx == 1) ? b1
+                                    : (row_idx == 2) ? b2 : (row_idx == 3) ? b3 : b4;
+                                uint32_t v = (ballot >> ((lane >> 3) * 8)) & 0xFFu;
+                                v = (v | (v << 12)) & 0x000F000Fu;
+                                v = (v | (v << 6)) & 0x03030303u;
+                                v = (v | (v << 3)) & 0x11111111u;
+                                dst_mask_base[5 * tile_idx + row_idx] = v * 15u;
+                            }
+                        }
+                    }
+                }
             }
         } else {
             #pragma unroll 1
@@ -4000,10 +4582,10 @@ static __device__ __noinline__ bool union_micro_candidate(
             : ((tail_n > 0) ? u.tail_tok[team][0] : (min_b << 2));
         #pragma unroll 1
         for (int i = tail_start + tail_n + tid; i < part_pad; i += TeamThreads) { dst_tok[i] = safe_tok; }
-        if (take_comm == 8) {
-            if (tid < 8) {
+        if (take_comm == comm_need) {
+            if (tid < comm_need) {
                 int32_t const v0 = u.comm8[team][tid] << 2;
-                reinterpret_cast<int4*>(dst_tok + U_pad - 32)[tid] = make_int4(v0, v0 + 1, v0 + 2, v0 + 3);
+                reinterpret_cast<int4*>(dst_tok + U_pad - tile_tok)[tid] = make_int4(v0, v0 + 1, v0 + 2, v0 + 3);
             }
         } else if (tid < U_comm_total) {
             int32_t const v0 = u.comm8[team][tid] << 2;
@@ -4013,14 +4595,17 @@ static __device__ __noinline__ bool union_micro_candidate(
     flash::named_barrier_sync(TeamThreads, team);
 
     {
+        int const comm_need = p.is_e4m3 ? 16 : 8;
+        int const comm_shift = p.is_e4m3 ? 4 : 3;
         int const U_comm_total = u.meta[team][22];
         int const take_comm = u.meta[team][31];
         bool const single_sorted = (u.meta[team][27] != 0);
         int const non_comm8 = single_sorted ? (u.meta[team][25] + u.meta[team][26]) : 0;
-        int const common_rem = (take_comm == 8 && !single_sorted) ? u.meta[team][25] : 0;
+        int const common_rem = (take_comm == comm_need && !single_sorted) ? u.meta[team][25] : 0;
         int const common_total = U_comm_total + (single_sorted ? non_comm8 : common_rem);
         int const extra_common = Short && ranked ? u.meta[team][26] : 0;
-        int const pure_comm_nblocks = (take_comm == 8) ? (single_sorted ? 1 + (extra_common >> 3) : (common_total >> 3)) : 0;
+        int const pure_comm_tiles = (take_comm == comm_need) ? (single_sorted ? 1 + (extra_common >> comm_shift) : (common_total >> comm_shift)) : 0;
+        int const pure_comm_n32 = pure_comm_tiles << (p.is_e4m3 ? 1 : 0);
         int const comm_in_part = u.meta[team][24];
         int const non_tail_blocks = single_sorted ? non_comm8 - extra_common : u.meta[team][26];
         int const tail_n = u.meta[team][18];
@@ -4030,8 +4615,8 @@ static __device__ __noinline__ bool union_micro_candidate(
         int const partial_tok = non_tail_blocks * 4;
         int const tail_start = (non_tail_blocks + comm_in_part) * 4;
         int const tail_end = tail_start + tail_n;
-        int const partial_nblocks = (U_pad >> 5) - pure_comm_nblocks;
-        uint32_t* dst_mask_base = w.micro_mask + int64_t(existing_groups + c) * w.mask_row_u32;
+        int const partial_nblocks = (U_pad >> 5) - pure_comm_n32;
+        uint32_t* dst_mask_base = w.micro_mask + int64_t(base_group + c) * w.mask_row_u32;
 
         if (partial_nblocks > 0) {
             bool const fast_four = !FullGroup && (w.mask_group_words == 4 && len_cur == 4
@@ -4040,11 +4625,13 @@ static __device__ __noinline__ bool union_micro_candidate(
             // One lane per quad handles four whole tiles in a single warp.
             // The scalar-token loop below covers incomplete tiles and tails.
             int const mask_rows = w.mask_group_words;
-            int const fast_tiles = packed_masks ? (non_tail_blocks >> 3)
+            bool const pre_emitted_fast = packed_masks
+                || ((Layout::Teams == 4) && Ranked && (Short ? (mask_rows == 8) : (mask_rows == 4 || mask_rows == 5)));
+            int const fast_tiles = (packed_masks || ((Layout::Teams == 4) && Short && mask_rows == 8)) ? (non_tail_blocks >> 3)
                 : mask_rows >= 4 ? (non_tail_blocks >> 5) * 4 : 0;
             // Four ballots cover 32 quads. Lanes 0..15 store four contiguous tiles of four words.
-            // Packed masks already cover all complete tiles.
-            if (!packed_masks && mask_rows == 4) {
+            // Packed masks and fused ranked masks already cover all complete tiles.
+            if (!pre_emitted_fast && mask_rows == 4) {
                 #pragma unroll 1
                 for (int nb = team_warp * 4; nb < fast_tiles; nb += WarpsPerTeam * 4) {
                     uint32_t const m = u.partial_mask[team][nb * 8 + lane];
@@ -4059,7 +4646,7 @@ static __device__ __noinline__ bool union_micro_candidate(
                     v = (v | (v << 3)) & 0x11111111u;
                     if (lane < 16) { dst_mask_base[4 * nb + lane] = v * 15u; }
                 }
-            } else if (!packed_masks) {
+            } else if (!pre_emitted_fast) {
                 #pragma unroll 1
                 for (int nb = team_warp * 4; nb < fast_tiles; nb += WarpsPerTeam * 4) {
                     uint16_t const mask = u.partial_mask[team][nb * 8 + lane];
@@ -4141,12 +4728,12 @@ static __device__ __noinline__ bool union_micro_candidate(
             }
         }
         if (tid == 0) {
-            dst_mask_base[w.mask_row_u32 - 1] = (take_comm == 8)
+            dst_mask_base[w.mask_row_u32 - 1] = (take_comm == comm_need)
                 ? uint32_t(partial_nblocks)
                 : (0x80000000u | uint32_t(partial_nblocks));
             // One unmasked head tile seeds both softmax accumulators.
             // Partially filled private tiles stay in the shared span.
-            if (Short && ranked && p.h == 16 * p.h_k && take_comm == 8 && w.mask_group_words == 8
+            if (packed_masks && take_comm == comm_need
                     && len_cur >= 5 && U_pad - tail_n <= 4127 && partial_nblocks < 256) {
                 uint32_t const counts = u.hist[team][32];
                 uint32_t const a = (counts & 65535u) >> 3, b = counts >> 19;
@@ -4253,13 +4840,34 @@ static __device__ __forceinline__ bool try_full_union(unsigned address) {
     cooperative_groups::this_grid().sync();
     if (load(w.flags + 74)) { return false; }
     for (int r = int(blockIdx.x) * Threads + threadIdx.x; r < rows; r += int(gridDim.x) * Threads) {
-        w.fallback_q[r] = 0;
+        w.fallback[r] = w.fallback_q[r] = 0;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         w.flags[70] = count;
         w.flags[1] = w.flags[14] = w.flags[15] = w.flags[16] = w.flags[75] = 0;
     }
     return true;
+}
+
+__device__ __forceinline__ void suffix_range_and_origin(
+    MaskedPreparation const& w, int c, int2& out_range, int& out_origin
+) {
+    int const reqs = w.requests;
+    int r = 0;
+    for (int k = 1; k < reqs; ++k) {
+        if (c >= w.suffix_meta[k]) { r = k; }
+    }
+    int const width = w.union_max_group;
+    int const balanced = (width - 1) * (width - 2);
+    int const j = c - w.suffix_meta[r];
+    int const n = w.suffix_meta[32 + r];
+    int const groups = w.suffix_meta[48 + r];
+    int const short_n = width * groups - n;
+    int const a = n >= balanced ? j * width - (width == 4 ? min(j, short_n) : max(0, j - groups + short_n)) : min(j * width, n - 2);
+    int const b = n >= balanced ? min(n, (j + 1) * width - (width == 4 ? min(j + 1, short_n) : max(0, j + 1 - groups + short_n)))
+                                : (j + 1 == groups ? n : min((j + 1) * width, n - 2));
+    out_range = make_int2(w.suffix_meta[16 + r] + a, b - a);
+    out_origin = w.suffix_meta[64 + r];
 }
 
 __device__ __forceinline__ void build_union_micro(unsigned address) {
@@ -4293,7 +4901,7 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
         && remaining > 0 && fit < max_group
         && (remaining + fit - 1) / fit <= room_slots ? fit : max_group;
     bool const all_native_counted = (load(w.flags + 1) == p.total_q);
-    bool fast_uniform = (existing_groups == 0 && requests == 1
+    bool fast_uniform = (!w.descale_grp && existing_groups == 0 && requests == 1
         && (all_native_counted || (!load(w.flags + 2) && !load(w.flags + 3) && !load(w.flags + 4) && !load(w.flags + 8) && load(w.flags + 1) > 0))
         // Only the counted path has a completed empty-row check here.
         // Other blocks may already be setting this flag in the scan below.
@@ -4354,70 +4962,87 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
         grid.sync();
         if (load(w.flags + 21)) { fast_uniform = false; }
     }
-    // Masked tiles consume a contiguous prefix in each request. Partition
-    // each remaining suffix independently. Singletons stay on the native
-    // path. Balance larger suffixes between full and one-row-short groups.
-    bool const suffixes = loc && requests > 1 && requests <= 16 && load(w.flags + 75)
-        && (max_group == 4 || max_group == 8 || max_group == 5) && !existing_groups && load(w.flags + 8);
-    bool const local_window = suffixes && p.num_pages % requests == 0
-        && int64_t(p.num_pages) * p.page_size <= 262144
-        && int64_t(p.num_pages / requests) * p.page_size <= 32768
-        && (w.mask_group_words == 4 || w.mask_group_words == 5 || (w.mask_group_words == 8 && int64_t(p.num_pages / requests) * p.page_size <= 8192));
-    bool complete_suffixes = suffixes;
+    // Masked tiles consume a contiguous prefix in each request (or 0 rows for chunked-prefill
+    // batches with flags[8] == 0). Partition each remaining suffix independently into Window/Short/Ranked.
+    bool const suffixes = !w.descale_grp && loc && ((requests > 1 && requests <= 16 && load(w.flags + 75) == 1)
+            || (requests == 1 && load(w.flags + 75) == 3 && load(w.flags + 8)))
+        && (max_group == 4 || max_group == 8 || max_group == 5) && !existing_groups;
+    if (!suffixes) {
+        if (threadIdx.x == 0) { w.suffix_meta[81] = 0; w.suffix_meta[82] = 0; }
+        __syncthreads();
+    }
     if (suffixes) {
-        MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
-        int const width = max_group;
-        int const balanced = (width - 1) * (width - 2);
-        int offset = 0, extra = 0, available = 0;
-        for (int r = 0; r < requests; ++r) {
-            int const n = load(loc + r + 1) - load(loc + r) - load(mw.used_q_masked + r);
-            int const count = n < 2 ? 0 : (n + width - 1) / width;
-            extra += count;
-            if (n >= balanced) { available += n / (width - 1) - count; }
-        }
-        // Limit extra balancing work to one Prepare grid.
-        int const wave_size = min(int(gridDim.x), max(1, 2 * int(gridDim.x) / p.h_k));
-        int const target = (extra + wave_size - 1) / wave_size * wave_size;
-        extra = target <= room_slots && target - extra <= available ? target - extra : 0;
-        for (int r = 0; r < requests; ++r) {
-            int const begin = load(loc + r) + load(mw.used_q_masked + r);
-            int const n = load(loc + r + 1) - begin;
-            int groups = n >= 2 ? (n + width - 1) / width : 0;
-            if (n >= balanced) {
-                int const add = min(extra, n / (width - 1) - groups);
-                groups += add;
-                extra -= add;
+        if (threadIdx.x == 0) {
+            bool const has_masked = load(w.flags + 8) != 0;
+            MaskedWorkspace mw(p.total_q, requests, w.chunk_keys);
+            int const width = max_group;
+            int const balanced = (width - 1) * (width - 2);
+            int offset = 0, extra = 0, available = 0;
+            for (int r = 0; r < requests; ++r) {
+                int const uq = has_masked ? load(mw.used_q_masked + r) : 0;
+                int const beg = load(loc + r) + uq;
+                int const n = load(loc + r + 1) - beg;
+                w.suffix_meta[16 + r] = beg;
+                w.suffix_meta[32 + r] = n;
+                int const count = n < 2 ? 0 : (n + width - 1) / width;
+                extra += count;
+                if (n >= balanced) { available += n / (width - 1) - count; }
             }
-            if (n == 1) { complete_suffixes = false; }
-            int const short_n = width * groups - n;
-            int const step = int(gridDim.x);
-            int const first = local_window ? (int(blockIdx.x) + step - (offset % step)) % step + int(threadIdx.x) * step
-                                           : int(blockIdx.x) * Threads + threadIdx.x;
-            for (int j = first; j < groups && offset + j < room_slots; j += step * Threads) {
-                int const c = offset + j;
-                int const a = n >= balanced ? j * width - (width == 4 ? min(j, short_n) : max(0, j - groups + short_n)) : min(j * width, n - 2);
-                int const b = n >= balanced ? min(n, (j + 1) * width - (width == 4 ? min(j + 1, short_n) : max(0, j + 1 - groups + short_n)))
-                                            : (j + 1 == groups ? n : min((j + 1) * width, n - 2));
-                // Temporary origin in quads. A page outside the assumed window
-                // rejects only this group. Publication will overwrite micro_lead.
-                int64_t const span = int64_t(p.num_pages / requests) * p.page_size;
-                bool const small = span <= 32768 || (load(mw.used_q_masked + r) > 0
-                    && int64_t(load(mw.used_k_masked + r)) + n <= 32768);
-                w.micro_lead[c] = small ? int(span * r / 4) : -1;
-                w.cand_start[c] = begin + a;
-                w.cand_len[c] = b - a;
+            int const wave_size = min(int(gridDim.x), max(1, 2 * int(gridDim.x) / p.h_k));
+            int const target = (extra + wave_size - 1) / wave_size * wave_size;
+            extra = target <= room_slots && target - extra <= available ? target - extra : 0;
+            bool comp = true;
+            int64_t const span = int64_t(p.num_pages / requests) * p.page_size;
+            for (int r = 0; r < requests; ++r) {
+                int const n = w.suffix_meta[32 + r];
+                int groups = n >= 2 ? (n + width - 1) / width : 0;
+                if (n >= balanced) {
+                    int const add = min(extra, n / (width - 1) - groups);
+                    groups += add;
+                    extra -= add;
+                }
+                if (n == 1) { comp = false; }
+                w.suffix_meta[r] = offset;
+                w.suffix_meta[48 + r] = groups;
+                int const orig = int((span * r) >> 2);
+                int64_t const end_blk_full = (span * (r + 1) - 1) >> 2;
+                bool const uq_pos = has_masked && load(mw.used_q_masked + r) > 0;
+                int64_t const uk_end = int64_t(uq_pos ? load(mw.used_k_masked + r) : 0) + n;
+                bool const small = (span <= 32768 && end_blk_full - orig < 8192)
+                    || (uq_pos && uk_end <= 32768 && ((span * r + uk_end - 1) >> 2) - orig < 8192);
+                bool const can_ranked = !small && (
+                    (span <= 131072 && end_blk_full - orig < 32768)
+                    || (uq_pos && uk_end <= 131072 && ((span * r + uk_end - 1) >> 2) - orig < 32768));
+                w.suffix_meta[64 + r] = small ? orig : can_ranked ? (orig | (1 << 30)) : -1;
+                offset += groups;
+            }
+            int const cands = min(room_slots, offset);
+            comp &= cands == offset;
+            bool const sw_ok = p.num_pages % requests == 0
+                && int64_t(p.num_pages) * p.page_size <= (1LL << 31) - 4
+                && (w.mask_group_words == 4 || w.mask_group_words == 5
+                    || (w.mask_group_words == 8 && span <= 8192));
+            w.suffix_meta[80] = cands;
+            w.suffix_meta[81] = comp ? 1 : 0;
+            w.suffix_meta[82] = sw_ok ? 1 : 0;
+            if (blockIdx.x == 0) {
+                w.flags[71] = cands;
+                w.flags[77] = w.flags[79] = 0;
+            }
+        }
+        __syncthreads();
+        candidates = w.suffix_meta[80];
+        if (!candidates) { return; }
+        if (!w.suffix_meta[82]) {
+            for (int c = int(blockIdx.x) * Threads + threadIdx.x; c < candidates; c += int(gridDim.x) * Threads) {
+                int2 range; int origin;
+                suffix_range_and_origin(w, c, range, origin);
+                w.cand_start[c] = range.x;
+                w.cand_len[c] = range.y;
                 w.routes[c] = 0;
             }
-            offset += groups;
+            grid.sync();
         }
-        candidates = min(room_slots, offset);
-        complete_suffixes &= candidates == offset;
-        if (blockIdx.x == 0 && threadIdx.x == 0) {
-            w.flags[71] = candidates;
-            w.flags[77] = w.flags[79] = 0;
-        }
-        if (local_window && candidates) { __syncthreads(); } else { grid.sync(); }
-        if (!candidates) { return; }
     } else if (!fast_uniform) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             w.flags[71] = 0;
@@ -4440,7 +5065,8 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
             int const req = active ? ((requests <= 1) ? 0 : request_for_row(loc, requests, row, p.total_q)) : -1;
             uint32_t const active_mask = __ballot_sync(0xffffffffu, active);
             int const prev_req = __shfl_up_sync(0xffffffffu, req, 1);
-            bool const cont = active && scan_lane > 0 && (req == prev_req);
+            bool const cont = active && scan_lane > 0 && (req == prev_req)
+                && (!w.descale_grp || descale_same_at(w.descale_grp, row));
             uint32_t const cont_mask = __ballot_sync(0xffffffffu, cont);
             int cnt = 0;
             if (scan_lane == 0) {
@@ -4562,7 +5188,7 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
                             ? ((idx / gap) * sample_stride + 1 + (idx % gap))
                             : (probe_n * sample_stride + (idx - interleaved))));
                 bool const ok = union_micro_candidate(w, u_layout, first + c, existing_groups, team, tid, team_warp, t_lane, early_abort);
-                if (!ok && tid == 0 && (fast_uniform || complete_suffixes)) { atomicExch(w.flags + 76, 1); }
+                if (!ok && tid == 0 && (fast_uniform || w.suffix_meta[81])) { atomicExch(w.flags + 76, 1); }
                 if (phase == 0 && use_probe && ok && tid == 0) {
                     atomicOr(w.flags + 77, 1);
                 }
@@ -4580,7 +5206,7 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
     bool const single_gqa16 = requests == 1 && gqa == 16 && !existing_groups && candidates > 0;
     bool const single_short_gqa16 = (single_gqa16 && w.mask_group_words == 8 && capacity <= 8192)
         || (requests == 1 && gqa == 12 && !existing_groups && candidates > 0 && w.mask_group_words == 5 && capacity <= 32768);
-    if (single_gqa16 && !__ppu_read_firstlane(load(w.flags + 79)) && w.mask_group_words == 4 && capacity <= 131072) {
+    if (single_gqa16 && !__ppu_read_firstlane(load(w.flags + 79)) && w.mask_group_words == 4 && capacity <= 131072 && !w.suffix_meta[82]) {
         int const team = threadIdx.x / 128;
         int const tid = threadIdx.x % 128;
         bool const window = capacity <= 32768;
@@ -4589,8 +5215,6 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
             int2 const range{load(w.cand_start + c), load(w.cand_len + c)};
             bool sorted;
             if (window) {
-                if (tid == 0) { w.micro_lead[c] = 0; }
-                flash::named_barrier_sync(128, team);
                 sorted = union_micro_candidate<UnionPath::Window>(
                     w, w.u.u4, c, 0, team, tid, tid >> 5, tid & 31, false, range);
             } else {
@@ -4605,35 +5229,50 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
             }
         }
         run_ok = true;
-    } else if ((single_short_gqa16 && !__ppu_read_firstlane(load(w.flags + 79))) || (suffixes && p.num_pages % requests == 0 && capacity <= 262144
-        && (w.mask_group_words == 4 || w.mask_group_words == 5 || (w.mask_group_words == 8 && int64_t(p.num_pages / requests) * p.page_size <= 8192)))) {
+    } else if (w.suffix_meta[82] || (single_short_gqa16 && !__ppu_read_firstlane(load(w.flags + 79)))) {
         int const team = threadIdx.x / 128;
         int const tid = threadIdx.x % 128;
+        bool const sw_ok = w.suffix_meta[82] != 0;
+        int64_t const span_req = int64_t(p.num_pages / requests) * p.page_size;
         for (int c = team * wave + int(blockIdx.x); c < candidates; c += 4 * wave) {
-            int2 const range{load(w.cand_start + c), load(w.cand_len + c)};
-            if (single_short_gqa16) {
-                if (tid == 0) { w.micro_lead[c] = 0; }
-                flash::named_barrier_sync(128, team);
+            int2 range;
+            int origin_meta = 0;
+            if (sw_ok) {
+                suffix_range_and_origin(w, c, range, origin_meta);
+            } else {
+                range = make_int2(load(w.cand_start + c), load(w.cand_len + c));
             }
-            bool const small = single_short_gqa16 || load(w.micro_lead + c) >= 0;
-            // Only request zero has an origin of zero. Its absolute
-            // block IDs can still fit the bitmap in a larger padded batch.
-            bool const ranked_first = !small && range.x < load(loc + 1)
-                && int64_t(p.num_pages / requests) * p.page_size <= 131072;
-            bool const sorted = small && int64_t(p.num_pages / requests) * p.page_size <= 8192 ?
+            bool const small = !sw_ok || (origin_meta >= 0 && !(origin_meta & (1 << 30)));
+            bool const ranked_ok = !small && origin_meta >= 0;
+            int const origin = origin_meta >= 0 ? (origin_meta & ((1 << 30) - 1)) : 0;
+            bool const use_short = small && span_req <= 8192 && (origin == 0 || (span_req & 3) == 0 || span_req <= 8188);
+            bool const sorted = use_short ?
                 union_micro_candidate<UnionPath::Short>(
-                    w, w.u.u4, c, 0, team, tid, tid >> 5, tid & 31, false, range)
+                    w, w.u.u4, c, origin, team, tid, tid >> 5, tid & 31, false, range)
                 : small ? union_micro_candidate<UnionPath::Window>(
-                    w, w.u.u4, c, 0, team, tid, tid >> 5, tid & 31, false, range)
-                : ranked_first && union_micro_candidate<UnionPath::Ranked>(
-                    w, w.u.u4, c, 0, team, tid, tid >> 5, tid & 31, false, range);
+                    w, w.u.u4, c, origin, team, tid, tid >> 5, tid & 31, false, range)
+                : ranked_ok && union_micro_candidate<UnionPath::Ranked>(
+                    w, w.u.u4, c, origin, team, tid, tid >> 5, tid & 31, false, range);
             if (sorted) {
                 if (tid == 0) { w.routes[c] = load(w.micro_max + c); }
-            } else if (single_short_gqa16 || (!small && !ranked_first)) {
-                bool const early_abort = single_short_gqa16 && load(w.flags + 79) != 0;
+            } else if (!sw_ok || (!small && !ranked_ok)) {
+                if (sw_ok) {
+                    if (tid == 0) { w.cand_start[c] = range.x; w.cand_len[c] = range.y; w.routes[c] = 0; }
+                    flash::named_barrier_sync(128, team);
+                }
+                bool const early_abort = !sw_ok && load(w.flags + 79) != 0;
                 bool const ok = union_micro_candidate(w, w.u.u4, c, 0, team, tid, tid >> 5, tid & 31, early_abort);
-                if (!ok && tid == 0 && (!single_short_gqa16 || fast_uniform)) { atomicExch(w.flags + 76, 1); }
+                if (ok && sw_ok && tid == 0) {
+                    w.micro_start[c] = range.x;
+                    w.micro_len[c] = range.y;
+                    w.micro_lead[c] = -1 - 2 * c;
+                    w.micro_max[c] = load(w.routes + c);
+                } else if (!ok && tid == 0) {
+                    w.routes[c] = 0;
+                    if (sw_ok || fast_uniform) { atomicExch(w.flags + 76, 1); }
+                }
             } else if (tid == 0) {
+                w.routes[c] = 0;
                 atomicExch(w.flags + 76, 1);
             }
         }
@@ -4652,15 +5291,15 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
     grid.sync();
     // Uniform groups or masked prefixes plus complete suffixes cover
     // every row. Any rejected group still requires compaction and fallback.
-    if (((fast_uniform && candidates * group_rows >= p.total_q) || complete_suffixes)
+    if (((fast_uniform && candidates * group_rows >= p.total_q) || w.suffix_meta[81])
         && !load(w.flags + 76)) {
-        if (!local_window) for (int c = int(blockIdx.x) * Threads + threadIdx.x; c < candidates; c += int(gridDim.x) * Threads) {
+        if (!w.suffix_meta[82]) for (int c = int(blockIdx.x) * Threads + threadIdx.x; c < candidates; c += int(gridDim.x) * Threads) {
             w.micro_start[c] = load(w.cand_start + c);
             w.micro_len[c] = load(w.cand_len + c);
             w.micro_lead[c] = -1 - 2 * c;
             w.micro_max[c] = load(w.routes + c);
         }
-        for (int r = int(blockIdx.x) * Threads + threadIdx.x; r < p.total_q; r += int(gridDim.x) * Threads) { w.fallback_q[r] = 0; }
+        for (int r = int(blockIdx.x) * Threads + threadIdx.x; r < p.total_q; r += int(gridDim.x) * Threads) { w.fallback[r] = w.fallback_q[r] = 0; }
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             w.flags[71] = 0;
             w.flags[70] = candidates;
@@ -4670,11 +5309,20 @@ __device__ __forceinline__ void build_union_micro(unsigned address) {
         return;
     }
 
+    if (w.suffix_meta[82]) {
+        for (int c = int(blockIdx.x) * Threads + threadIdx.x; c < candidates; c += int(gridDim.x) * Threads) {
+            int2 range; int origin;
+            suffix_range_and_origin(w, c, range, origin);
+            w.cand_start[c] = range.x;
+            w.cand_len[c] = range.y;
+        }
+        grid.sync();
+    }
     int const warp = threadIdx.x >> 5;
     for (int c = int(blockIdx.x) * Warps + warp; c < candidates; c += int(gridDim.x) * Warps) {
         if (load(w.routes + c) <= 0) { continue; }
         int const start = load(w.cand_start + c), len = load(w.cand_len + c);
-        for (int r = lane; r < len; r += 32) { w.fallback_q[start + r] = 0; }
+        for (int r = lane; r < len; r += 32) { w.fallback[start + r] = w.fallback_q[start + r] = 0; }
     }
     if (blockIdx.x == 0) {
         int accepted_so_far = 0;
@@ -4762,8 +5410,8 @@ __device__ __forceinline__ void prepare_fallback(unsigned address, bool ran_dete
         }
         if (!load(w.flags + 14)) {
             if (!reuse_early) {
-                masked_anchors(address);
-                grid.sync();
+                bool const pre_init = w.loc != nullptr && requests > 1 && load(w.flags + 75) == 1;
+                masked_anchors_and_guard(address, false, pre_init, true);
                 guard_masked(address);
                 grid.sync();
             }
@@ -4782,7 +5430,7 @@ __device__ __forceinline__ void prepare_fallback(unsigned address, bool ran_dete
         w.flags[9] = w.flags[10] = 0;
     }
     if (!force_fallback && !load(w.flags + 1)) { return; }
-    bool const valid_micro = load(w.flags) && p.h / p.h_k <= PrefixRows / 2 && p.contiguous;
+    bool const valid_micro = load(w.flags) && p.h / p.h_k <= (p.is_e4m3 ? 16 : PrefixRows / 2) && p.contiguous;
     auto prepare_prefix_groups = [&] {
         if (blockIdx.x == 0 && threadIdx.x == 0) { w.flags[21] = 0; }
         if (valid_micro) {
@@ -4854,7 +5502,7 @@ __device__ __forceinline__ void prepare_fallback(unsigned address, bool ran_dete
                 if (threadIdx.x % 32 == 0 && native) { atomicAdd(w.flags + 1, native); }
                 grid.sync();
                 int const native_rows = load(w.flags + 1);
-                if (valid_micro && groups > 0 && native_rows > 0 && groups + native_rows <= p.total_q / 2) {
+                if (!p.is_e4m3 && valid_micro && groups > 0 && native_rows > 0 && groups + native_rows <= p.total_q / 2) {
                     detect_micro_remainders(p, w);
                     grid.sync();
                     if (blockIdx.x == 0 && threadIdx.x == 0) { w.flags[1] = load(w.flags + 71); }
@@ -4887,7 +5535,7 @@ __device__ __forceinline__ void prepare_fallback(unsigned address, bool ran_dete
         w.flags[73] = (has_m && !dense_only) ? 1 : 0;
         w.flags[71] = has_m;
     }
-    if (load(w.flags + 4)) {
+    if (!p.is_e4m3 && load(w.flags + 4)) {
         int64_t const work = int64_t(load(w.flags + 2)) * p.h_k * (w.width / 32);
         for (int64_t idx = blockIdx.x; idx < work; idx += gridDim.x) {
             int const tile = idx % (w.width / 32);
@@ -4906,6 +5554,7 @@ __device__ __forceinline__ void init_masked(Flash_fwd_params const& p, int const
     m.params.page_table_batch_stride = p.page_table_batch_stride; m.params.page_table = p.page_table;
     m.params.contiguous = p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
+    m.params.is_e4m3 = p.is_e4m3;
     m.params.k_batch_stride = p.k_batch_stride; m.params.k_row_stride = p.k_row_stride;
     m.params.k_head_stride = p.k_head_stride; m.params.v_batch_stride = p.v_batch_stride;
     m.params.v_row_stride = p.v_row_stride; m.params.v_head_stride = p.v_head_stride;
@@ -4919,6 +5568,7 @@ __device__ __forceinline__ void init_masked(Flash_fwd_params const& p, int const
     m.micro_lead = w.micro_lead; m.micro_max = w.micro_max;
     m.cand_start = w.cand_start; m.cand_len = w.cand_len;
     m.chunks = w.chunks; m.sources = w.sources; m.shared = w.shared;
+    m.descale_grp = (p.is_e4m3 && load(w.flags + 80) == 2) ? w.descale_grp : nullptr;
     m.k = w.k; m.v = w.v; m.width = width;
     m.mask_stride = w.mask_stride; m.max_mask_words = w.max_mask_words;
     m.micro_mask = w.micro_mask; m.micro_pt_stride = w.micro_pt_stride;
@@ -4941,14 +5591,63 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
     init_validate(p, loc, requests, w);
     grid.sync();
+    if (union_has_batch_descale(p)) {
+        int const n_slots = min(int(gridDim.x), 512);
+        int local_bits = threadIdx.x < n_slots ? load(w.descale_same + p.total_q + threadIdx.x) : 0;
+        bool const need_grp = __syncthreads_or((local_bits & 2) != 0);
+        if (need_grp) {
+            if (blockIdx.x == 0) {
+                int* s_warp_sums = reinterpret_cast<int*>(s.reduce.ranks);
+                int& s_carry = s.carry;
+                if (threadIdx.x == 0) {
+                    s_carry = 0;
+                    w.flags[80] = 2;
+                    if (load(w.flags + 16) == 2) {
+                        w.flags[16] = 0;
+                        w.flags[11] = 0;
+                        w.flags[13] = 0;
+                    }
+                }
+                __syncthreads();
+                int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+                for (int base = 0; base < p.total_q; base += Threads) {
+                    int const row = base + threadIdx.x;
+                    int val = row < p.total_q ? load(w.descale_same + row) : 0;
+                    #pragma unroll
+                    for (int d = 1; d < 32; d <<= 1) {
+                        int const up = __shfl_up_sync(0xffffffffu, val, d);
+                        if (lane >= d) { val += up; }
+                    }
+                    if (lane == 31) { s_warp_sums[warp] = val; }
+                    __syncthreads();
+                    if (warp == 0) {
+                        int wv = lane < Warps ? s_warp_sums[lane] : 0;
+                        #pragma unroll
+                        for (int d = 1; d < Warps; d <<= 1) {
+                            int const up = __shfl_up_sync(0xffffffffu, wv, d);
+                            if (lane >= d) { wv += up; }
+                        }
+                        if (lane < Warps) { s_warp_sums[lane] = wv; }
+                    }
+                    __syncthreads();
+                    int const warp_off = warp > 0 ? s_warp_sums[warp - 1] : 0;
+                    if (row < p.total_q) { w.descale_grp[row] = s_carry + warp_off + val; }
+                    __syncthreads();
+                    if (threadIdx.x == Threads - 1) { s_carry += s_warp_sums[Warps - 1]; }
+                    __syncthreads();
+                }
+            }
+            grid.sync();
+        }
+    }
     if (can_early && load(w.flags)) {
         init_masked(p, loc, requests, w, width, slots, s.masked);
         __syncthreads();
         if (prepare_early_masked(cute::cast_smem_ptr_to_uint(&s.masked))) { return; }
-        if (load(w.flags + 75) == 2 && try_full_union(cute::cast_smem_ptr_to_uint(&s.masked))) { return; }
+        if (load(w.flags + 75) == 2 && load(w.flags + 80) != 2 && try_full_union(cute::cast_smem_ptr_to_uint(&s.masked))) { return; }
     }
-    bool const need_probe = can_early && load(w.flags) && loc && requests == 1 && p.total_q >= 64
-        && load(w.selected) >= 2048 && !(load(w.flags + 15) && load(w.flags + 16));
+    bool const need_probe = !p.is_e4m3 && can_early && load(w.flags) && loc && requests == 1 && p.total_q >= 64
+        && load(w.selected) >= 2048 && !(load(w.flags + 15) && load(w.flags + 16)) && !load(w.flags + 75);
     if (need_probe) {
         int const mid = p.total_q >> 1;
         if (gridDim.x >= 2) {
@@ -4966,7 +5665,7 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
         }
         grid.sync();
     }
-    bool const skip_val = (load(w.flags + 15) && load(w.flags + 16)) || (load(w.flags + 78) >= 2);
+    bool const skip_val = p.is_e4m3 || (load(w.flags + 15) && load(w.flags + 16)) || (load(w.flags + 78) >= 2);
     PrefixParams const pp{p.total_q, p.seqlen_q, p.seqlen_k, p.num_pages, p.page_size,
                           p.page_table_batch_stride, p.page_table, p.cu_seqlens_q};
     PrefixWorkspace const pw{w.flags, w.fallback, w.routes, w.private_counts, w.chunks,
@@ -5046,8 +5745,10 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
         }
     }
     if (force_fb || load(w.flags + 1)) {
-        init_masked(p, loc, requests, w, width, slots, s.masked);
-        __syncthreads();
+        if (!(can_early && load(w.flags) && (p.is_e4m3 || load(w.flags + 75)))) {
+            init_masked(p, loc, requests, w, width, slots, s.masked);
+            __syncthreads();
+        }
         prepare_fallback(cute::cast_smem_ptr_to_uint(&s.masked), !force_fb && (load(w.flags + 5) != 0), force_fb);
         return;
     }
@@ -5082,14 +5783,19 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
 template<int HashSize>
 void launch_prepare(Flash_fwd_params const& p, int const* loc, int requests, Workspace w,
     flash::QsaUnionWorkspaceLayout const& l, hggcStream_t stream) {
-    int device, active;
-    hggcDeviceProp properties;
+    struct PrepLaunchCache { int device = -1, blocks = 0; };
+    static thread_local PrepLaunchCache cache;
+    int device;
     CHECK_CUDA(hggcGetDevice(&device));
-    CHECK_CUDA(hggcGetDeviceProperties(&properties, device));
-    CHECK_CUDA(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, qsa_union_prepare_sm89<HashSize>, Threads, 0));
-    CHECK_CUDA(active > 0 ? hggcSuccess : hggcErrorInvalidConfiguration);
-    int const resident_blocks = active * properties.multiProcessorCount;
-    int const blocks = resident_blocks;
+    if (cache.device != device || cache.blocks <= 0) {
+        int active = 0;
+        hggcDeviceProp properties;
+        CHECK_CUDA(hggcGetDeviceProperties(&properties, device));
+        CHECK_CUDA(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, qsa_union_prepare_sm89<HashSize>, Threads, 0));
+        CHECK_CUDA(active > 0 ? hggcSuccess : hggcErrorInvalidConfiguration);
+        cache = {device, active * properties.multiProcessorCount};
+    }
+    int const blocks = cache.blocks;
     auto params = p;
     int chunks = l.num_chunks, sets = l.max_set_chunks, width = l.kv_width, slots = l.max_kv_slots, private_width = l.private_width;
     bool allow_partial = l.max_priv_rows > 0;
@@ -5143,10 +5849,23 @@ inline void launch_dense_causal(Flash_fwd_params& p, hggcStream_t stream) {
 struct RunConfig : flash::QsaConfig {
     static constexpr bool SingleTile = true, CombinePrivate = true;
 };
+struct Fp8MaskedCausalM64 : flash::QsaConfig {
+    static constexpr int M = 64, N = 64, Warps = 4, Stages = 2;
+    static constexpr bool SingleTile = true, QRegs = true, Bitmask = true;
+};
 template<class Element>
 inline void launch_runs(Flash_fwd_params& p, hggcStream_t stream) {
     run_flash_fwd<89, 256, 256, 1, Element, Element, false, false, false, true, false, false, 16, false, false,
         true, false, false, false, false, false, false, RunConfig, true>(p, stream);
+}
+inline void launch_masked_fp8(Flash_fwd_params& p, hggcStream_t stream) {
+#ifdef FLASHATTENTION_QSA_FP8
+    run_flash_fwd<89, 256, 256, 1, cutlass::float_e4m3_t, cutlass::bfloat16_t,
+        true, false, false, true, false, false, 16, false, false,
+        true, false, false, false, false, false, false, Fp8MaskedCausalM64, false>(p, stream);
+#else
+    (void)p; (void)stream;
+#endif
 }
 }
 
@@ -5160,18 +5879,29 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
         && p.num_pages % requests == 0 && int64_t(p.num_pages / requests) * p.page_size <= short_limit;
     bool const short_single = loc && requests == 1 && cap <= (p.h_k == 1 ? 6400 : 8192)
         && p.total_q >= (cap <= 6000 ? 2048 : (cap <= 6400 ? 4096 : 4608));
-    bool const long_gqa16 = p.h_k > 0 && p.h == 16 * p.h_k && !(short_multi || short_single);
+    bool const long_gqa16 = p.h_k > 0 && p.h == 16 * p.h_k && (p.is_e4m3 || !(short_multi || short_single));
     Workspace w(buffer, l, p, max_segments, long_gqa16);
     if (l.hash_size == 4096) { launch_prepare<4096>(p, loc, requests, w, l, stream); }
     else { launch_prepare<16384>(p, loc, requests, w, l, stream); }
-    auto fallback = p;
+    bool const has_batch_descale = union_has_batch_descale(p);
+    auto p_eff = p;
+    if (p_eff.is_e4m3 && !has_batch_descale) {
+        p_eff.q_descale_batch_stride = 0;
+        p_eff.k_descale_batch_stride = 0;
+        p_eff.v_descale_batch_stride = 0;
+    }
+    auto fallback = p_eff;
     fallback.b = p.total_q; fallback.seqlen_q = 1; fallback.cu_seqlens_q = w.row_cu;
     fallback.num_splits_dynamic_ptr = nullptr; fallback.tile_count_semaphore = w.flags + 6;
     fallback.skip_scheduler_metadata_computation = true;
     fallback.seqused_q = w.fallback_q; fallback.seqused_k = w.fallback;
     fallback.qsa_any_fallback_ptr = w.flags + 1;
+    if (p.is_e4m3) {
+        fallback.is_varlen_q = true;
+        if (has_batch_descale) { fallback.seqlens_rotary = w.row_req; }
+    }
     run_mha_fwd(fallback, stream);
-    if (l.max_priv_rows) {
+    if (!p.is_e4m3 && l.max_priv_rows) {
         fallback.seqused_q = nullptr;
         fallback.o_ptr = w.priv; fallback.softmax_lse_ptr = w.priv_lse;
         fallback.page_table = w.private_table; fallback.page_table_batch_stride = l.private_width;
@@ -5179,39 +5909,46 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
         fallback.qsa_any_fallback_ptr = w.flags + 3; fallback.tile_count_semaphore = w.flags + 38;
         run_mha_fwd(fallback, stream);
     }
-    auto micro = p;
-    micro.b = p.total_q / 2; micro.seqlen_q = 1; micro.num_splits = 1;
-    micro.seqlen_k = std::max(p.seqlen_k, w.micro_pt_stride);
-    micro.cu_seqlens_q = w.micro_start; micro.seqused_q = w.micro_len; micro.seqused_k = w.micro_max;
-    micro.kv_batch_idx = w.micro_lead; micro.b_k = p.total_q;
-    micro.is_causal = false; micro.window_size_left = micro.window_size_right = -1;
-    micro.num_splits_dynamic_ptr = w.flags + 70; micro.tile_count_semaphore = nullptr;
-    micro.skip_scheduler_metadata_computation = true; micro.qsa_any_fallback_ptr = w.flags + 70;
-    micro.q_descale_ptr = reinterpret_cast<float*>(w.selected);
-    micro.v_descale_ptr = reinterpret_cast<float*>(w.k);
-    micro.v_descale_batch_stride = w.micro_pt_stride;
-    micro.v_descale_head_stride = 0;
-    micro.k_descale_ptr = reinterpret_cast<float*>(w.micro_mask);
-    micro.k_descale_batch_stride = w.mask_row_u32;
-    micro.k_descale_head_stride = w.mask_group_words;
-    launch_micro(micro, stream);
-    auto runs = p;
-    runs.is_qsa = false; runs.is_causal = false; runs.window_size_left = runs.window_size_right = -1;
-    runs.b = l.max_kv_slots; runs.seqlen_q = p.total_q; runs.seqlen_k = l.kv_width;
-    runs.total_k = l.max_kv_slots * l.kv_width;
-    runs.k_ptr = w.k; runs.v_ptr = w.v; runs.page_table = nullptr;
-    runs.cu_seqlens_q = w.cu_q; runs.cu_seqlens_k = w.cu_k;
-    runs.seqused_q = w.used_q; runs.seqused_k = w.used_k; runs.is_varlen_q = true;
-    runs.k_row_stride = runs.v_row_stride = p.h_k * 256; runs.k_head_stride = runs.v_head_stride = 256;
-    runs.k_batch_stride = runs.v_batch_stride = 0;
-    runs.num_splits_dynamic_ptr = w.tiles; runs.tile_count_semaphore = w.flags + 74;
-    runs.skip_scheduler_metadata_computation = true; runs.qsa_any_fallback_ptr = w.flags + 4;
-    runs.qsa_combine_priv_ptr = w.priv; runs.qsa_combine_priv_lse_ptr = w.priv_lse;
-    runs.qsa_combine_routes_ptr = w.routes; runs.qsa_any_private_ptr = w.flags + 3;
-    launch_runs<cutlass::bfloat16_t>(runs, stream);
+    bool const contiguous_kv = p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
+        && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
+    if (contiguous_kv && p.h / p.h_k <= (p.is_e4m3 ? 16 : PrefixRows / 2)) {
+        auto micro = p_eff;
+        micro.b = p.total_q / 2; micro.seqlen_q = 1; micro.num_splits = 1;
+        micro.seqlen_k = std::max(p.seqlen_k, w.micro_pt_stride);
+        micro.cu_seqlens_q = w.micro_start; micro.seqused_q = w.micro_len; micro.seqused_k = w.micro_max;
+        micro.kv_batch_idx = w.micro_lead; micro.b_k = p.total_q;
+        micro.is_causal = false; micro.window_size_left = micro.window_size_right = -1;
+        micro.num_splits_dynamic_ptr = w.flags + 70; micro.tile_count_semaphore = nullptr;
+        micro.skip_scheduler_metadata_computation = true; micro.qsa_any_fallback_ptr = w.flags + 70;
+        micro.rotary_cos_ptr = w.selected;
+        micro.vnew_ptr = w.k;
+        micro.vnew_row_stride = w.micro_pt_stride;
+        micro.vnew_head_stride = 0;
+        micro.knew_ptr = w.micro_mask;
+        micro.knew_row_stride = w.mask_row_u32;
+        micro.knew_head_stride = w.mask_group_words;
+        if (has_batch_descale) { micro.seqlens_rotary = w.row_req; }
+        launch_micro(micro, stream);
+    }
+    if (!p.is_e4m3) {
+        auto runs = p;
+        runs.is_qsa = false; runs.is_causal = false; runs.window_size_left = runs.window_size_right = -1;
+        runs.b = l.max_kv_slots; runs.seqlen_q = p.total_q; runs.seqlen_k = l.kv_width;
+        runs.total_k = l.max_kv_slots * l.kv_width;
+        runs.k_ptr = w.k; runs.v_ptr = w.v; runs.page_table = nullptr;
+        runs.cu_seqlens_q = w.cu_q; runs.cu_seqlens_k = w.cu_k;
+        runs.seqused_q = w.used_q; runs.seqused_k = w.used_k; runs.is_varlen_q = true;
+        runs.k_row_stride = runs.v_row_stride = p.h_k * 256; runs.k_head_stride = runs.v_head_stride = 256;
+        runs.k_batch_stride = runs.v_batch_stride = 0;
+        runs.num_splits_dynamic_ptr = w.tiles; runs.tile_count_semaphore = w.flags + 74;
+        runs.skip_scheduler_metadata_computation = true; runs.qsa_any_fallback_ptr = w.flags + 4;
+        runs.qsa_combine_priv_ptr = w.priv; runs.qsa_combine_priv_lse_ptr = w.priv_lse;
+        runs.qsa_combine_routes_ptr = w.routes; runs.qsa_any_private_ptr = w.flags + 3;
+        launch_runs<cutlass::bfloat16_t>(runs, stream);
+    }
     if (w.max_mask_words) {
         MaskedWorkspace mw(p.total_q, max_segments, w.chunk_keys);
-        auto masked = p;
+        auto masked = p_eff;
         masked.is_qsa = false; masked.is_causal = true; masked.is_local = false; masked.page_table = nullptr;
         masked.b = max_segments; masked.seqlen_q = p.total_q; masked.seqlen_k = w.mask_stride * 64;
         masked.total_k = int64_t(p.num_pages) * p.page_size;
@@ -5220,17 +5957,37 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
         masked.is_varlen_q = true; masked.num_splits = 1;
         masked.num_splits_dynamic_ptr = mw.tiles_masked; masked.tile_count_semaphore = w.flags + 75;
         masked.skip_scheduler_metadata_computation = true; masked.qsa_any_fallback_ptr = w.flags + 73;
-        masked.q_descale_ptr = reinterpret_cast<float*>(mw.mask_offsets);
-        masked.k_descale_ptr = reinterpret_cast<float*>(mw.mask_bits);
-        masked.k_descale_batch_stride = w.mask_stride; masked.k_descale_head_stride = 0;
+        masked.rotary_cos_ptr = mw.mask_offsets;
+        masked.knew_ptr = mw.mask_bits;
+        masked.knew_row_stride = w.mask_stride; masked.knew_head_stride = 0;
         masked.window_size_left = -1; masked.window_size_right = 0;
-        if (int64_t(p.num_pages) * p.page_size > 2048) {
-            launch_masked(masked, stream);
+        if (p.is_e4m3) {
+            if (has_batch_descale) { masked.seqlens_rotary = w.row_req; }
+            if (cap > 2048 && cap <= 4096 && p.total_q <= 2048 && p.h_k == 1) {
+                // The bitmask kernel also handles dense rows (offset -1).
+                masked.qsa_any_fallback_ptr = w.flags + 8;
+                launch_masked_fp8(masked, stream);
+                CHECK_CUDA_KERNEL_LAUNCH();
+                return;
+            }
+            if (cap > 2048) {
+                launch_masked_fp8(masked, stream);
+            }
+            auto dense_c = masked;
+            dense_c.qsa_any_fallback_ptr = w.flags + 72;
+            dense_c.tile_count_semaphore = w.flags + 76;
+            dense_c.knew_ptr = nullptr;
+            dense_c.rotary_cos_ptr = nullptr;
+            launch_masked_fp8(dense_c, stream);
+        } else {
+            if (int64_t(p.num_pages) * p.page_size > 2048) {
+                launch_masked(masked, stream);
+            }
+            auto dense_c = masked;
+            dense_c.qsa_any_fallback_ptr = w.flags + 72;
+            dense_c.tile_count_semaphore = w.flags + 76;
+            launch_dense_causal(dense_c, stream);
         }
-        auto dense_c = masked;
-        dense_c.qsa_any_fallback_ptr = w.flags + 72;
-        dense_c.tile_count_semaphore = w.flags + 76;
-        launch_dense_causal(dense_c, stream);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
 }

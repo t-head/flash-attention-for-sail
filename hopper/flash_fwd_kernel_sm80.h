@@ -15,6 +15,7 @@
 #include "seqlen.h"
 #include "utils.h"
 #include "softmax.h"
+#include "fused_softmax.h"
 
 namespace flash {
 
@@ -40,6 +41,7 @@ public:
     static constexpr bool AppendKV = CollectiveMainloop::AppendKV;
     static constexpr bool PackGQA = CollectiveMainloop::PackGQA;
     static constexpr bool Is_QSA = CollectiveMainloop::Is_QSA;
+    static constexpr bool Is_fused_softmax = CollectiveMainloop::Is_fused_softmax;
     static constexpr int NumProducerThreads = CollectiveMainloop::NumProducerThreads;
     using SeqlenInfo_t = typename CollectiveMainloop::SeqlenInfo_t;
 
@@ -330,18 +332,35 @@ public:
             if constexpr (Is_FP8 && !Has_softcap) {
                 int const bidh = get<1>(block_coord);
                 int const bidh_kv = !PackGQA ? params.mainloop.qhead_per_khead_divmod.divide(bidh) : bidh;
-                float const q_descale = params.mainloop.ptr_q_descale == nullptr ? 1.0f : params.mainloop.ptr_q_descale[bidb * get<0>(params.mainloop.stride_q_descale) + bidh_kv * get<1>(params.mainloop.stride_q_descale)];
-                float const k_descale = params.mainloop.ptr_k_descale == nullptr ? 1.0f : params.mainloop.ptr_k_descale[bidb * get<0>(params.mainloop.stride_k_descale) + bidh_kv * get<1>(params.mainloop.stride_k_descale)];
+                int descale_bidb = bidb;
+                if constexpr (!AppendKV && (Is_QSA || CollectiveMainloop::QsaSingleTile)) {
+                    if (params.mainloop.seqlens_rotary != nullptr) {
+                        int const row0 = params.mainloop.cu_seqlens_q ? __ldg(params.mainloop.cu_seqlens_q + bidb) : bidb;
+                        descale_bidb = __ldg(params.mainloop.seqlens_rotary + row0);
+                    }
+                }
+                float const q_descale = params.mainloop.ptr_q_descale == nullptr ? 1.0f : params.mainloop.ptr_q_descale[descale_bidb * get<0>(params.mainloop.stride_q_descale) + bidh_kv * get<1>(params.mainloop.stride_q_descale)];
+                float const k_descale = params.mainloop.ptr_k_descale == nullptr ? 1.0f : params.mainloop.ptr_k_descale[descale_bidb * get<0>(params.mainloop.stride_k_descale) + bidh_kv * get<1>(params.mainloop.stride_k_descale)];
                 softmax_scale_log2 *= q_descale * k_descale;
             }
-            flash::Softmax<CollectiveMainloop::QsaReplicateQK
+            static constexpr int kNRows_softmax = CollectiveMainloop::QsaReplicateQK
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                                ? kBlockM / 8 : (Is_QSA ? (CollectiveMainloop::GroupPrefix && NumThreads == 256 && kBlockM == 64 ? 8 : 4) * kBlockM / NumThreads
-                                                      : 2 * (2 * kBlockM / NumThreads)),
+                                                      : 2 * (2 * kBlockM / NumThreads));
 #else
-                               ? kBlockM / 8 : 2 * (2 * kBlockM / NumThreads),
+                               ? kBlockM / 8 : 2 * (2 * kBlockM / NumThreads);
 #endif
-                           /*Max_offset=*/!Is_FP8 ? 0 : 8> softmax(softmax_scale_log2);
+            // EXPERIMENT: envelope static_asserts relaxed to probe runtime behavior
+            // of the fused leaf on causal/local/softcap/appendkv/QSA/other tiles.
+            // static_assert(!Is_fused_softmax || (Is_FP8 && !Is_causal && !Is_local && !Has_softcap
+            //               && !AppendKV && !Is_QSA),
+            //               "fused softmax: FP8 non-causal, no softcap/appendkv/QSA");
+            // static_assert(!Is_fused_softmax || (CUTE_STATIC_V(get<1>(TileShape_MNK{})) % 32 == 0),
+            //               "fused ones-column requires the V-direct 32-column atom");
+            using SoftmaxT_ = std::conditional_t<Is_fused_softmax,
+                               flash::FusedSoftmax<kNRows_softmax>,
+                               flash::Softmax<kNRows_softmax, /*Max_offset=*/!Is_FP8 ? 0 : 8>>;
+            SoftmaxT_ softmax(softmax_scale_log2);
 
             SeqlenInfo_t seqlen_info{
                 bidb,

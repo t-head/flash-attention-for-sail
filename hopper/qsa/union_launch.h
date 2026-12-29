@@ -20,7 +20,25 @@ struct QsaUnionWorkspaceLayout {
     int64_t micro_start_offset, micro_len_offset, micro_lead_offset, micro_max_offset;
     int64_t cand_start_offset, cand_len_offset;
     int64_t row_cu_offset, fallback_q_offset, selected_offset, shared_offset, set_bits_offset, chunk_keys_offset, chunk_indices_offset, private_table_offset;
+    int64_t row_req_offset, descale_same_offset, descale_grp_offset;
     int64_t kv_offset, kv_bytes, private_offset, private_bytes, private_lse_offset, bytes;
+
+    static int64_t compute_kv_bytes(Flash_fwd_params const& p, int requests, int kv_width, int max_kv_slots) {
+        int64_t const elem_bytes = p.is_e4m3 ? 1 : 2;
+        int64_t const base_bytes = int64_t(max_kv_slots) * kv_width * p.h_k * 256 * elem_bytes;
+        if (!p.is_e4m3) { return base_bytes; }
+        int const gqa = p.h_k > 0 ? p.h / p.h_k : 1;
+        int const max_group = (gqa > 0 && gqa <= 16) ? std::min(10, 64 / gqa) : 1;
+        int const gqa_cap = gqa == 16 ? 3584 : gqa == 12 ? 3840 : gqa == 8 ? 4352 : 4864;
+        int const pt_stride = std::max(kv_width, std::min(gqa_cap, max_group * kv_width));
+        int const mask_group = std::max(1, max_group);
+        int const mask_u32 = ((pt_stride + 31) / 32) * mask_group + 1;
+        int64_t const est_slots = std::min<int64_t>(p.total_q / 2,
+            int64_t(p.total_q + max_group - 1) / max_group + requests + 4);
+        int64_t const row_bytes = (int64_t(pt_stride) + int64_t(mask_u32)) * 4LL;
+        int64_t const floor_total = std::min<int64_t>(256LL << 20, est_slots * row_bytes + (3LL * p.total_q + 2048LL) * 4LL);
+        return std::max(base_bytes, (floor_total + 1) / 2);
+    }
 
     QsaUnionWorkspaceLayout(Flash_fwd_params const& p, int requests)
         : kv_width((p.seqlen_k + 63) / 64 * 64)
@@ -28,12 +46,12 @@ struct QsaUnionWorkspaceLayout {
         , num_chunks((p.total_q + chunk_queries - 1) / chunk_queries + (requests == 1 ? 0 : requests))
         , max_set_chunks(std::min(num_chunks, int((32LL << 20) / ((kv_width + set_splits * (kv_width / 32 + 2) + 2 * hash_size) * 4LL))))
         , max_kv_slots(std::max(1, std::min({num_chunks, 256,
-              int((256LL << 20) / (2LL * kv_width * p.h_k * 512))})))
-        , max_priv_rows(p.total_q <= (128LL << 20) / (p.h * 516LL)
+              int((256LL << 20) / (2LL * kv_width * p.h_k * (p.is_e4m3 ? 256LL : 512LL)))})))
+        , max_priv_rows(!p.is_e4m3 && p.total_q <= (128LL << 20) / (p.h * 516LL)
               && int64_t(p.total_q) * (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) * 4 <= (64LL << 20) ? p.total_q : 0)
         , private_width(max_priv_rows > 0 ? (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) : 0)
         , valid_offset(0)
-        , fallback_offset(80)
+        , fallback_offset(84)
         , routes_offset(fallback_offset + p.total_q)
         , token_offsets_offset(routes_offset + p.total_q)
         , chunks_offset(token_offsets_offset + p.total_q)
@@ -59,8 +77,11 @@ struct QsaUnionWorkspaceLayout {
         , private_table_offset(std::max<int64_t>(chunk_indices_offset + int64_t(max_set_chunks) * hash_size,
               chunk_keys_offset + ((int64_t(p.total_q) + 5LL * std::max(requests, std::min(p.total_q, 256)) + 4) / 2 * 2)
               + (int64_t(p.total_q) * mask_stride(p.h / p.h_k) + 1) / 2))
-        , kv_offset(((private_table_offset + int64_t(max_priv_rows) * private_width) * 4 + 15) / 16 * 16)
-        , kv_bytes(int64_t(max_kv_slots) * kv_width * p.h_k * 256 * 2)
+        , row_req_offset(private_table_offset + int64_t(max_priv_rows) * private_width)
+        , descale_same_offset(row_req_offset + (p.is_e4m3 ? int64_t(p.total_q) + 1 : 0))
+        , descale_grp_offset(descale_same_offset + (p.is_e4m3 ? int64_t(p.total_q) + 512 : 0))
+        , kv_offset(((descale_grp_offset + (p.is_e4m3 ? int64_t(p.total_q) : 0)) * 4 + 15) / 16 * 16)
+        , kv_bytes(compute_kv_bytes(p, requests, kv_width, max_kv_slots))
         , private_offset(kv_offset + 2 * kv_bytes)
         , private_bytes(int64_t(max_priv_rows) * p.h * 256 * 2)
         , private_lse_offset(private_offset + private_bytes)

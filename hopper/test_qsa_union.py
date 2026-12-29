@@ -639,3 +639,153 @@ def test_qsa_union_zero_softmax_scale():
     for row_idx, sel in enumerate((32, 64, 96, 128)):
         expected = v_flat[:sel, 0].mean(dim=0, keepdim=True).expand(heads, 256)
         torch.testing.assert_close(actual[0][row_idx].float(), expected, atol=2e-2, rtol=8e-3)
+
+
+def _fp8_qsa_union_make_inputs(rows, heads, kv_heads, width, capacity=16384, seed=17):
+    torch.manual_seed(seed)
+    q = (torch.randn(rows, heads, 256, device="cuda", dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
+    native_q = torch.empty(rows, heads + 1, 256, device="cuda", dtype=torch.float8_e4m3fn)[:, :heads]
+    native_q.copy_(q)
+    k = (torch.randn(capacity // 16, 16, kv_heads, 256, device="cuda", dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
+    v = (torch.randn(capacity // 16, 16, kv_heads, 256, device="cuda", dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
+    table = torch.empty(rows, 1, width, device="cuda", dtype=torch.int32)
+    counts = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    qd = torch.full((rows, kv_heads), 1.125, device="cuda", dtype=torch.float32)
+    kd = torch.full((rows, kv_heads), 0.875, device="cuda", dtype=torch.float32)
+    vd = torch.full((rows, kv_heads), 1.25, device="cuda", dtype=torch.float32)
+    return dict(
+        q=q, _native_q=native_q, k_cache=k, v_cache=v, page_table=table,
+        cache_seqlens=counts, cu_seqlens_q=cu, max_seqlen_q=1, causal=True,
+        q_descale=qd, k_descale=kd, v_descale=vd, num_splits=0, pack_gqa=True,
+        return_softmax_lse=True,
+    )
+
+
+def _fp8_qsa_union_check(inputs, actual, atol=3e-2, rtol=3e-2):
+    from flash_attn_interface import flash_attn_with_kvcache
+
+    ref_in = {k: v for k, v in inputs.items() if not k.startswith("_") and k != "qsa_query_loc"}
+    ref_in["q"] = inputs["_native_q"]
+    ref_in["num_splits"] = 1
+    native = flash_attn_with_kvcache(**ref_in)
+    counts = inputs["cache_seqlens"]
+    nz = counts > 0
+    assert torch.isfinite(actual[0]).all()
+    assert torch.equal(torch.isneginf(actual[1]), torch.isneginf(native[1]))
+    if (~nz).any():
+        assert torch.count_nonzero(actual[0][~nz]) == 0
+    if nz.any():
+        diff = (actual[0][nz].float() - native[0][nz].float())
+        rel_l2 = diff.norm().item() / max(native[0][nz].float().norm().item(), 1e-6)
+        assert rel_l2 <= 0.04, f"FP8 union rel_l2={rel_l2:.5f} max_abs={diff.abs().max().item():.5f}"
+        torch.testing.assert_close(actual[0][nz].float(), native[0][nz].float(), atol=atol, rtol=rtol)
+        torch.testing.assert_close(actual[1][:, nz], native[1][:, nz], atol=2.5e-2, rtol=5e-3)
+
+
+@pytest.mark.parametrize("heads,kv_heads", [(3, 1), (6, 1), (8, 1), (12, 1), (16, 1), (32, 2)])
+@pytest.mark.parametrize("mode", ["dense", "masked", "micro_overlap", "non_uniform_descale"])
+@torch.no_grad()
+def test_fp8_qsa_union_modes_and_gqa(heads, kv_heads, mode):
+    from flash_attn_interface import flash_attn_with_kvcache
+
+    rows = 256
+    width = 256 if mode == "dense" else 2051
+    capacity = 16384
+    inputs = _fp8_qsa_union_make_inputs(rows, heads, kv_heads, width, capacity=capacity)
+    pos = torch.arange(width, device="cuda")[None, :]
+    row = torch.arange(rows, device="cuda")[:, None]
+    if mode == "dense":
+        # Strictly causal prefix within <=2048
+        counts = torch.clamp(torch.arange(1, rows + 1, device="cuda", dtype=torch.int32), max=width)
+        counts[::31] = 0
+        inputs["cache_seqlens"].copy_(counts)
+        inputs["page_table"].copy_(pos.expand(rows, -1).unsqueeze(1).int())
+        loc = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    elif mode == "masked":
+        # Two requests with contiguous causal prefixes spanning >2048 -> Fp8MaskedCausalM64
+        inputs["page_table"].copy_(pos.expand(rows, -1).unsqueeze(1).int())
+        inputs["cache_seqlens"][::29] = 0
+        loc = torch.tensor([0, 128, rows], device="cuda", dtype=torch.int32)
+    else:
+        # High-overlap (87%) sparse suffix -> Fp8Group4PrefixM64 (or per-batch descale split)
+        shared = (width * 87 // 100) & ~3
+        priv_cnt = width - shared
+        suffix = shared + ((row // 4) * 128 + (pos - shared)) % (capacity - shared)
+        values = torch.where(pos < shared, pos, suffix)
+        inputs["page_table"].copy_(values.unsqueeze(1).int())
+        inputs["cache_seqlens"][::37] = 0
+        loc = torch.tensor([0, 128, rows], device="cuda", dtype=torch.int32)
+        if mode == "non_uniform_descale":
+            # Distinct per-request and intra-request descales exercise fused 78-block validation.
+            inputs["q_descale"][128:].mul_(1.5)
+            inputs["k_descale"][64:128].mul_(0.75)
+            inputs["v_descale"][::5].mul_(1.25)
+
+    call_in = {k: v for k, v in inputs.items() if not k.startswith("_")}
+    actual = flash_attn_with_kvcache(**call_in, qsa_query_loc=loc)
+    _fp8_qsa_union_check(inputs, actual)
+
+
+@torch.no_grad()
+def test_fp8_qsa_union_const_v_determinism_and_graph():
+    from flash_attn_interface import flash_attn_with_kvcache
+
+    rows, heads, kv_heads, width, capacity = 256, 16, 1, 2051, 16384
+    inputs = _fp8_qsa_union_make_inputs(rows, heads, kv_heads, width, capacity=capacity, seed=42)
+    pos = torch.arange(width, device="cuda")[None, :]
+    row = torch.arange(rows, device="cuda")[:, None]
+    loc = torch.tensor([0, 64, 64, rows], device="cuda", dtype=torch.int32)
+
+    def set_mode(kind):
+        inputs["cache_seqlens"].fill_(width)
+        if kind == "dense":
+            inputs["cache_seqlens"].copy_(torch.clamp(torch.arange(1, rows + 1, device="cuda", dtype=torch.int32), max=512))
+            inputs["page_table"].copy_(pos.expand(rows, -1).unsqueeze(1).int())
+        elif kind == "micro":
+            shared = (width * 87 // 100) & ~3
+            suffix = shared + ((row // 4) * 128 + (pos - shared)) % (capacity - shared)
+            inputs["page_table"].copy_(torch.where(pos < shared, pos, suffix).unsqueeze(1).int())
+        elif kind == "permuted":
+            blocks = width // 4
+            ids = (torch.arange(blocks, device="cuda")[None, :] + row * 13) % blocks
+            vals = (ids[..., None] * 4 + torch.arange(4, device="cuda")).reshape(rows, -1)
+            vals = torch.cat((vals, pos[:, blocks * 4:].expand(rows, -1)), dim=1)
+            inputs["page_table"].copy_(vals.unsqueeze(1).int())
+        elif kind == "invalid":
+            loc[1] = rows + 1
+            return
+        loc.copy_(torch.tensor([0, 64, 64, rows], device="cuda", dtype=torch.int32))
+
+    call_in = {k: v for k, v in inputs.items() if not k.startswith("_")}
+
+    # 1. Exact constant-V preservation (v=2.0 in E4M3, v_descale=0.5 -> exact 1.0)
+    v_const = torch.full_like(inputs["v_cache"].float(), 2.0).to(torch.float8_e4m3fn)
+    vd_half = torch.full_like(inputs["v_descale"], 0.5)
+    for kind in ("dense", "micro", "permuted"):
+        set_mode(kind)
+        inputs["cache_seqlens"][::23] = 0
+        out_c = flash_attn_with_kvcache(**dict(call_in, v_cache=v_const, v_descale=vd_half), qsa_query_loc=loc)[0]
+        nz = inputs["cache_seqlens"] > 0
+        assert torch.equal(out_c[nz], torch.ones_like(out_c[nz])), f"constV failed on {kind}"
+        assert torch.count_nonzero(out_c[~nz]) == 0
+
+    # 2. Repeat-call bitwise determinism
+    set_mode("micro")
+    first = flash_attn_with_kvcache(**call_in, qsa_query_loc=loc)
+    _fp8_qsa_union_check(inputs, first)
+    for _ in range(15):
+        again = flash_attn_with_kvcache(**call_in, qsa_query_loc=loc)
+        assert torch.equal(again[0], first[0]) and torch.equal(again[1], first[1])
+
+    # 3. CUDA Graph capture & replay across modes including invalid loc fallback
+    for _ in range(2):
+        flash_attn_with_kvcache(**call_in, qsa_query_loc=loc)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = flash_attn_with_kvcache(**call_in, qsa_query_loc=loc)
+    for kind in ("micro", "dense", "permuted", "invalid", "micro"):
+        set_mode(kind)
+        graph.replay()
+        _fp8_qsa_union_check(inputs, captured)
