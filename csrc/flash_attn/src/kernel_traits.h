@@ -163,11 +163,9 @@ struct Flash_fwd_kernel_traits : public Base {
     using GmemLayoutAtom = Layout<Shape <Int<kNThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
                                   Stride<Int<kGmemThreadsPerRow>, _1>>;
 
-    // We use CACHEGLOBAL instead of CACHEALWAYS for both Q and K/V, since we won't be reading
-    // from the same address by the same threadblock. This is slightly faster.
     using Gmem_copy_struct = std::conditional_t<
         Has_cp_async,
-        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>,
+        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>,
         AutoVectorizingCopyWithAssumedAlignment<128>
     >;
     using GmemTiledCopyQKV = decltype(
@@ -381,11 +379,9 @@ struct Flash_bwd_kernel_traits : public Base {
     using GmemLayoutAtom = Layout<Shape <Int<kNThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
                                   Stride<Int<kGmemThreadsPerRow>, _1>>;
 
-    // We use CACHEGLOBAL instead of CACHEALWAYS for both Q and K/V, since we won't be reading
-    // from the same address by the same threadblock. This is slightly faster.
     using Gmem_copy_struct = std::conditional_t<
         Has_cp_async,
-        PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>,
+        PPU_CP_ASYNC_CACHEREADONLY<cute::uint128_t>,
         AutoVectorizingCopyWithAssumedAlignment<128>
     >;
 #if USE_AIU
