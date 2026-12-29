@@ -50,7 +50,7 @@ public:
     static_assert(MaxThreadsPerBlock % kGmemThreadsPerRow == 0, "MaxThreadsPerBlock must be a multiple of kGmemThreadsPerRow");
     using GmemCopyAtom = std::conditional_t<
         Has_cp_async,
-        cute::Copy_Atom<PPU_CP_ASYNC_CACHEGLOBAL<uint128_t>, ElementPartial>,
+        cute::Copy_Atom<PPU_CP_ASYNC_CACHEREADONLY<uint128_t>, ElementPartial>,
         cute::Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementPartial>
     >;
     using GmemLayoutAtom = Layout<Shape <Int<MaxThreadsPerBlock / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
