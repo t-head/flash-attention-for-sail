@@ -148,8 +148,11 @@ struct Flash_fwd_params : public Qkv_params {
     bool is_bf16;
     bool is_fp32;
     bool is_e4m3;
+    bool is_e5m2;
     bool is_causal;
     bool is_local;
+
+    bool is_fp8() const { return is_e4m3 || is_e5m2; }
 
     bool is_rotary_interleaved;
 

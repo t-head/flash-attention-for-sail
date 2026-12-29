@@ -1755,7 +1755,8 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p,
     static_assert(decltype(size<0>(acc))::value == 8, "acc atom C fragment size mismatch");
     static_assert(decltype(size<1>(acc))::value == MMA_M, "acc MMA_M mismatch");
     static_assert(decltype(size<2>(acc))::value == MMA_N, "acc MMA_N mismatch");
-    using Element = cutlass::float_e4m3_t;
+    using ElementA = typename TiledMma::ValTypeA;
+    using ElementB = typename TiledMma::ValTypeB;
     const int lane = threadIdx.x % 32;
     const uint8_t* p_base = reinterpret_cast<const uint8_t*>(smem_p);
     Tensor sVraw = make_tensor(make_smem_ptr(reinterpret_cast<uint8_t const*>(smem_v)), SmemLayoutVRaw{});
@@ -1839,12 +1840,12 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p,
         }
 #endif
     } else {
-    Tensor tCrA = make_tensor<Element>(Shape<Shape<_4, _2, _2>, Int<MMA_M>, Int<MMA_K>>{});
+    Tensor tCrA = make_tensor<ElementA>(Shape<Shape<_4, _2, _2>, Int<MMA_M>, Int<MMA_K>>{});
     Tensor tCrA32 = recast<uint32_t>(tCrA);
     // b16 element view of the raw sV cube: CUBE_W in b16 units = kBlockKGmem/2.
     using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, kBlockN, kBlockKGmem / 2,
                                             true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
-    Tensor tCrB = make_tensor<Element>(Shape<Shape<_4, _2, _2>, Int<MMA_N>, Int<MMA_K>>{});
+    Tensor tCrB = make_tensor<ElementB>(Shape<Shape<_4, _2, _2>, Int<MMA_N>, Int<MMA_K>>{});
     Tensor tCrB32 = recast<uint32_t>(tCrB);
     #pragma hggc mmatiestrictly
     {

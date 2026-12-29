@@ -647,6 +647,13 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA>
 void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     static_assert(sizeof(T) == 2 || sizeof(T) == 1, "Only 16bit and 8bit are supported");
+#if defined(FLASHATTENTION_PPU_SM89) && defined(FLASHATTENTION_ENABLE_FP8_E5M2) && !defined(FLASHATTENTION_DISABLE_FP8)
+    if constexpr (Arch == 89 && cute::is_same_v<T, cutlass::float_e4m3_t> && !Is_QSA) {
+        if (params.is_e5m2) {
+            return run_mha_fwd_<Arch, cutlass::float_e5m2_t, kHeadDim, kHeadDimV, Split, PagedKVNonTMA, Has_softcap, PackGQA, Is_QSA>(params, stream);
+        }
+    }
+#endif
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED

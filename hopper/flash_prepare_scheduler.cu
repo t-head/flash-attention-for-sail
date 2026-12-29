@@ -520,13 +520,13 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, hggcStream_t stream, bo
     int const num_n_blocks = (seqlen_k_loaded + blockN - 1) / blockN;
     int const num_m_blocks = (seqlen_q_packgqa + blockM - 1) / blockM;
     int total_mblocks = params.b * params.h_k * ((params.total_q / params.b * (params.h / params.h_k) + blockM - 1) / blockM);
-    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_e4m3 ? 1 : 2);
+    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_fp8() ? 1 : 2);
 #ifndef FA3_HLLM_BUILD
     bool const use_ppu_decode = use_ppu_decode_split_heuristic(
         params.arch, params.seqlen_q, seqlen_k_loaded, total_mblocks,
         params.d_rounded, params.dv_rounded, params.page_table != nullptr, params.page_size,
         params.is_qsa, params.is_local);
-    int const eff_occ = ppu_effective_decode_occ(occ, params.d_rounded, params.is_e4m3);
+    int const eff_occ = ppu_effective_decode_occ(occ, params.d_rounded, params.is_fp8());
     int num_splits_average = use_ppu_decode
         ? num_splits_heuristic_ppu_decode(
               total_mblocks, params.num_sm, eff_occ, num_n_blocks, 128)
