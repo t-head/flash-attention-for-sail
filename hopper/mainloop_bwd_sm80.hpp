@@ -195,7 +195,7 @@ template <int Stages, int Stages_dO, class TileShape_MNK_, class Element_, class
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=8, int AtomLayoutMdQ=1,
-        bool V_in_regs=false>
+        bool V_in_regs=false, bool CacheKt=true>
 struct CollectiveMainloopBwdSm80 {
 
     static constexpr int kStages = Stages;
@@ -244,10 +244,11 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool Use_CVT_SWZL_LD = false;
 #endif
 
-    // The PPU 64x128 HD128 tiles fit two CTAs per CU by sharing the P/dS
+    // The PPU HD128 tiles fit two CTAs per CU by sharing the P/dS
     // buffer and reading the padded LSE and dPsum directly from global memory.
 #ifdef USE_PPU
-    static constexpr bool AliasPdS = kBlockM == 64 && kBlockN == 128 && kHeadDim == 128
+    static constexpr bool AliasPdS = kBlockM == 64 && kHeadDim == 128
+        && (kBlockN == 128 || (!CacheKt && (kBlockN == 64 || kBlockN == 96)))
         && (Use_CVT_SWZL_LD || ArchTag::kMinComputeCapability == 80);
 #else
     static constexpr bool AliasPdS = false;
@@ -258,10 +259,10 @@ struct CollectiveMainloopBwdSm80 {
     static constexpr bool OverlapExpInDP = AliasPdS && !Has_softcap && kStages == 2 && kStages_dO == 1;
     static constexpr bool OverlapDSInDV = AliasPdS && !Use_CVT_SWZL_LD && !Has_softcap && kStages == 2 && kStages_dO == 1;
     static constexpr bool TightDetLock = OverlapDSInDV && Deterministic;
-    // A fixed-length BF16 window can also keep P in the idle Q stage.
+    // A narrow tile or a fixed-length BF16 window can keep P in the idle Q stage.
     // Varlen windows retain the shared P/dS buffer.
     static constexpr bool UnorderedBF16 = !Deterministic && std::is_same_v<Element, cutlass::bfloat16_t>;
-    static constexpr bool Sm80RetileKV = OverlapDSInDV && (!Is_local || (!Varlen && UnorderedBF16));
+    static constexpr bool Sm80RetileKV = OverlapDSInDV && (kBlockN < 128 || !Is_local || (!Varlen && UnorderedBF16));
     static constexpr bool GroupDetDQ = Sm80RetileKV && Deterministic;
     static constexpr bool AliasPQ = Sm80RetileKV;
 
@@ -947,7 +948,7 @@ struct CollectiveMainloopBwdSm80 {
         Tensor sKt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutKt{});
         static_assert(!AliasPQ || (kStages == 2
             && cute::cosize_v<SmemLayoutQ> == 2 * kBlockM * kHeadDim
-            && cute::cosize_v<SmemLayoutPdS> == kBlockM * kHeadDim));
+            && kBlockN <= kHeadDim && cute::cosize_v<SmemLayoutPdS> == kBlockM * kBlockN));
         auto* smem_p = [&] {
             if constexpr (AliasPQ) { return shared_storage.tensors.mainloop.smem_q.data(); }
             else if constexpr (AliasPdS) { return shared_storage.tensors.mainloop.smem_ds.data(); }
@@ -1712,7 +1713,7 @@ struct CollectiveMainloopBwdSm80 {
 
         // The key tile stays fixed across query tiles. Reuse two transposed
         // K fragments for dQ, including unordered BF16 variable-length sequences.
-        static constexpr bool ReuseKt = Sm80RetileKV && !Is_causal && (!Varlen || UnorderedBF16);
+        static constexpr bool ReuseKt = CacheKt && Sm80RetileKV && !Is_causal && (!Varlen || UnorderedBF16);
         using KtTile = decltype(mma_partition_fragment_AB</*A=*/dQ_swapAB>(thr_mma_dQ, sKt));
         std::conditional_t<ReuseKt, KtTile, std::nullptr_t> kt_cache;
 

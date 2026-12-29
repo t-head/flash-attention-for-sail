@@ -36,7 +36,7 @@ template <int Arch, int kHeadDim, int kBlockM, int kBlockN, typename Element,
           int Stages_dO=2, int Stages_dS_or_QSm80=2,
           bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
           int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-          bool V_in_regs=false>
+          bool V_in_regs=false, bool CacheKt=true>
 void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Is_causal and Is_local cannot be true at the same time.");
     using ElementAccum = float;
@@ -46,6 +46,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using ArchTag = std::conditional_t<Arch >= 90, cutlass::arch::PPU0015, cutlass::arch::PPU0010>;
 #endif
 
+    // Only the fixed-length SM80 prefetch variants change the compute tile.
+    // K/V accumulation and the public gradient buffers keep the original 128-row pitch.
+    constexpr bool Narrow = !CacheKt && kBlockN < 128;
     int const total_q_padded_rounded = cute::round_up(params.total_q + params.b * kBlockM, kBlockM);
     int const total_k_padded_rounded = cute::round_up(params.total_k + params.b * kBlockN, kBlockN);
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -70,13 +73,13 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, CacheKt>
     >;
 #else
     using CollectiveMainloop =
         flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs, CacheKt>;
 #endif
     constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
@@ -114,11 +117,11 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
     >;
 #ifdef USE_PPU
-    // Fixed dense SM80 HD128 tiles advance consecutive key blocks
-    // for each query head to reuse the same query rows.
-    constexpr bool HeadInner = Arch == 80 && kHeadDim == 128 && !Has_softcap
-        && ((Is_causal && !Is_local) || (!Deterministic && (Varlen || Is_local)));
-    constexpr bool UseLPTScheduler = Is_causal && !Varlen && !(Arch == 80 && kHeadDim == 128 && Deterministic && !Has_softcap);
+    // The original dense kernel reuses query rows across consecutive K tiles.
+    // On small grids the uncached N128 variant can interleave heads instead.
+    constexpr bool HeadInner = Arch == 80 && kHeadDim == 128 && !Has_softcap && !Narrow
+        && ((Is_causal && !Is_local) || (!Deterministic && (Varlen || Is_local || !CacheKt)));
+    constexpr bool UseLPTScheduler = !Narrow && Is_causal && !Varlen && !(Arch == 80 && kHeadDim == 128 && Deterministic && !Has_softcap);
 #else
     constexpr bool HeadInner = false;
     constexpr bool UseLPTScheduler = Is_causal && !Varlen;
@@ -190,7 +193,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             if constexpr (!GQA) {
                 return typename CollectiveEpilogue::ShapedKV {seqlen_k, params.d, params.h, batch_k};  // shape_dK
             } else {
-                return typename CollectiveEpilogue::ShapedKV {seqlen_k_rounded * params.d_rounded, params.h_k, batch_k};  // shape_dKaccum
+                return typename CollectiveEpilogue::ShapedKV {(Narrow ? seqlen_k : seqlen_k_rounded) * params.d_rounded, params.h_k, batch_k};  // shape_dKaccum
             }
         }(),
         [&] {
@@ -205,7 +208,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             if constexpr (!GQA) {
                 return typename CollectiveEpilogue::ShapedKV {seqlen_k, params.dv, params.h, batch_k};  // shape_dV
             } else {
-                return typename CollectiveEpilogue::ShapedKV {seqlen_k_rounded * params.dv_rounded, params.h_k, batch_k};  // shape_dVaccum
+                return typename CollectiveEpilogue::ShapedKV {(Narrow ? seqlen_k : seqlen_k_rounded) * params.dv_rounded, params.h_k, batch_k};  // shape_dVaccum
             }
         }(),
         [&] {
@@ -298,14 +301,16 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     int num_m_block_postprocess = cute::ceil_div(params.seqlen_q, get<0>(TileShape_MK{}));
     dim3 grid_m_postprocess(num_m_block_postprocess, params.h, params.b);
     int smem_size_postprocess = PostprocessKernel::SharedStorageSize;
-    if (smem_size_postprocess >= 48 * 1024) {
-        CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKernel>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
+    if constexpr (!Narrow || !GQA) {
+        if (smem_size_postprocess >= 48 * 1024) {
+            CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKernel>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
+        }
+        cutlass::kernel_launch<PostprocessKernel>(grid_m_postprocess, PostprocessKernel::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_params, false /*launch_with_pdl*/);
+        CHECK_CUDA_KERNEL_LAUNCH();
     }
-    cutlass::kernel_launch<PostprocessKernel>(grid_m_postprocess, PostprocessKernel::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_params, false /*launch_with_pdl*/);
-    CHECK_CUDA_KERNEL_LAUNCH();
 
     if constexpr (GQA) {
-        using TileShape_NK = cute::Shape<Int<kBlockN>, Int<kHeadDim>>;
+        using TileShape_NK = cute::Shape<Int<Narrow ? 64 : kBlockN>, Int<kHeadDim>>;
         using PostprocessKerneldKV = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_NK, Element, ElementAccum, ArchTag,
             AttnKernel::CollectiveEpilogue::NumEpilogueThreads,
             typename AttnKernel::CollectiveMainloop::TiledMmadKV,
@@ -339,18 +344,58 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
         };
         typename PostprocessKerneldKV::Params postprocess_dV_params = PostprocessKerneldKV::to_underlying_arguments(postprocess_dV_args);
         int num_n_block_postprocess = cute::ceil_div(params.seqlen_k, get<0>(TileShape_NK{}));
-        dim3 grid_n_postprocess(num_n_block_postprocess, params.h_k, params.b);
-        int smem_size_postprocess = PostprocessKerneldKV::SharedStorageSize;
-        if (smem_size_postprocess >= 48 * 1024) {
-            CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKerneldKV>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
+        if constexpr (Narrow) {
+            using Convert = flash::BwdConvertQKV<PostprocessKernel, PostprocessKerneldKV>;
+            int const nq = num_m_block_postprocess * params.h;
+            int const nk = num_n_block_postprocess * params.h_k;
+            typename Convert::Params args{postprocess_params, postprocess_dK_params, postprocess_dV_params, nq, nk,
+                cutlass::FastDivmod(num_m_block_postprocess), cutlass::FastDivmod(num_n_block_postprocess)};
+            dim3 grid(nq + 2 * nk, 1, params.b);
+            if (Convert::SharedStorageSize >= 48 * 1024) {
+                CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<Convert>, hggcFuncAttributeMaxDynamicSharedMemorySize, Convert::SharedStorageSize));
+            }
+            cutlass::kernel_launch<Convert>(grid, Convert::MaxThreadsPerBlock, Convert::SharedStorageSize, stream, args, false);
+            CHECK_CUDA_KERNEL_LAUNCH();
+        } else {
+            dim3 grid_n_postprocess(num_n_block_postprocess, params.h_k, params.b);
+            int smem_size_postprocess = PostprocessKerneldKV::SharedStorageSize;
+            if (smem_size_postprocess >= 48 * 1024) {
+                CHECK_CUDA(hggcFuncSetAttribute(cutlass::device_kernel<PostprocessKerneldKV>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_postprocess));
+            }
+            cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_dK_params, false /*launch_with_pdl*/);
+            CHECK_CUDA_KERNEL_LAUNCH();
+            cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_dV_params, false /*launch_with_pdl*/);
+            CHECK_CUDA_KERNEL_LAUNCH();
         }
-        cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_dK_params, false /*launch_with_pdl*/);
-        CHECK_CUDA_KERNEL_LAUNCH();
-        cutlass::kernel_launch<PostprocessKerneldKV>(grid_n_postprocess, PostprocessKerneldKV::MaxThreadsPerBlock, smem_size_postprocess, stream, postprocess_dV_params, false /*launch_with_pdl*/);
-        CHECK_CUDA_KERNEL_LAUNCH();
     }
 
 }
+
+#ifdef USE_PPU
+// Two HD128 CTAs fit per SM. Preserve both the number of waves and the
+// one-CTA-per-SM tier, which matters for long, independent K columns.
+// A nonzero width requests the prefetch pipeline. Zero retains the original policy.
+inline int sm80_bwd_tile(int q, int k, int64_t heads, int num_sm, bool causal, bool local, bool gqa, bool bf16) {
+    constexpr int M = 64;
+    int64_t const sm = std::max(num_sm, 1), wave = 2 * sm;
+    int64_t const grid = heads * cutlass::ceil_div(k, 128);
+    int64_t const alt = heads * cutlass::ceil_div(k, 96);
+    if (gqa) {
+        // Amortize the fused conversion when short windows fill a wave.
+        if (local && q <= 2 * M && k > 128 && grid >= wave && alt == grid) { return 96; }
+    } else if (!local) {
+        if (k <= 96 && (!causal || q <= 2 * M)) { return k <= 64 ? 64 : 96; }
+        bool const single = grid <= sm ? alt <= sm : alt <= wave;
+        // In the second wave, a thin tail can cost more than the saved MMA work.
+        bool const full_tail = grid > wave && alt > wave + sm && alt <= 2 * wave;
+        if (!causal && (alt == grid || single || (q >= 64 * M && q > k && full_tail))) { return 96; }
+    }
+    if (local && (gqa || !bf16)) { return 0; }
+    // For a short Q loop, prefetch dQ operands instead of retaining K across iterations.
+    if (!causal && q <= 16 * M && grid > sm && grid <= 2 * wave && (!gqa || grid > wave)) { return 128; }
+    return 0;  // Original dispatch
+}
+#endif
 
 template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_causal, bool Is_local, bool Has_softcap,
          int Stages_dO=2, int Stages_dS_or_QSm80=2,
@@ -364,6 +409,28 @@ void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
             // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
             // local attention non-deterministic until that is implemented.
             BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
+#ifdef USE_PPU
+                if constexpr (Arch == 80 && kHeadDim == 128 && !Has_softcap && !Varlen && !Deterministic) {
+                    if (!params.deterministic && params.d == 128 && params.dv == 128) {
+                        int const tile = sm80_bwd_tile(params.seqlen_q, params.seqlen_k, int64_t(params.b) * params.h,
+                                                      params.num_sm, Is_causal, Is_local, GQA, std::is_same_v<T, cutlass::bfloat16_t>);
+                        auto launch = [&](auto width) {
+                            constexpr int N = decltype(width)::value;
+                            run_flash_bwd<Arch, 128, 64, N, T, Is_causal, Is_local, false, false, false, GQA,
+                                          1, 2, false, false, false, 2, N == 96 ? 4 : 2, 4, 2, false, false>(params, stream);
+                        };
+                        if constexpr (!GQA && !Is_local) {
+                            if (tile == 64) { return launch(Int<64>{}); }
+                        }
+                        if constexpr ((!GQA && !Is_local) || (GQA && Is_local)) {
+                            if (tile == 96) { return launch(Int<96>{}); }
+                        }
+                        if constexpr (!Is_causal && (!Is_local || (!GQA && std::is_same_v<T, cutlass::bfloat16_t>))) {
+                            if (tile == 128) { return launch(Int<128>{}); }
+                        }
+                    }
+                }
+#endif
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });

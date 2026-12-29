@@ -97,7 +97,8 @@ public:
     // tile drops it to keep the complete allocation at 128 KB.
     using SharedStorage = std::conditional_t<CollectiveMainloop::AliasPdS,
         SharedStorageNoScheduler, SharedStorageWithScheduler>;
-    static_assert(!CollectiveMainloop::AliasPdS || sizeof(SharedStorage) == 128 * 1024);
+    static_assert(!CollectiveMainloop::AliasPdS || (CollectiveMainloop::kBlockN < 128
+                  ? sizeof(SharedStorage) <= 128 * 1024 : sizeof(SharedStorage) == 128 * 1024));
 
     // Pad the per-block dynamic smem request up to the arch's budget; never shrink below
     // what SharedStorage actually occupies.

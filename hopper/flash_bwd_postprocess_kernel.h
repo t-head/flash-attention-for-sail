@@ -172,8 +172,13 @@ public:
     }
 
     CUTLASS_DEVICE
-    void
-    operator()(Params const& params, char* smem_buf) {
+    void operator()(Params const& params, char* smem_buf) {
+        convert<false>(params, smem_buf, blockIdx.x, blockIdx.y);
+    }
+
+    template <bool Direct, bool Half = false>
+    CUTLASS_DEVICE
+    void convert(Params const& params, char* smem_buf, int m_block, int bidh) {
 
         static constexpr int kBlockM = get<0>(TileShape_MK{});
         SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
@@ -184,8 +189,6 @@ public:
         Tensor sdQt = make_tensor(make_smem_ptr(shared_storage.smem_dq.data()), SmemLayoutdQt{});
 
         int const thread_idx = threadIdx.x;
-        int const m_block = blockIdx.x;
-        int const bidh = blockIdx.y;
         int const bidb = blockIdx.z;
 
         flash::SeqlenInfo<true /*Varlen*/, kBlockM> seqlen_info(bidb, size<0>(params.shape_dQ), params.cu_seqlens, params.seqused);
@@ -208,7 +211,9 @@ public:
             }
             __syncthreads();
             shared_storage.barrier_dQaccum.wait(0);
-        } else {
+        } else
+#endif
+        if constexpr (!Direct) {
             G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
             auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
             Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
@@ -216,14 +221,6 @@ public:
             cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
             __syncthreads();
         }
-#else
-        G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
-            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
-            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
-            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
-            __syncthreads();
-#endif
 
         // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
 
@@ -238,7 +235,20 @@ public:
         // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(taccdQrdQaccum); }
         CUTE_STATIC_ASSERT_V(size(taccdQrdQaccum) == size(tdQsdQaccum));
         Tensor tdQrdQaccum = s2r_thr_copy_dQaccum.retile_D(taccdQrdQaccum);
-        cute::copy(s2r_tiled_copy_dQaccum, tdQsdQaccum, tdQrdQaccum);
+        if constexpr (Direct) {
+            // On SM80 both layouts are lane-major. The 4x2 K/V workspace
+            // interleaves 64-row halves in groups of eight registers.
+            static_assert(ArchTag::kMinComputeCapability == 80 && kHeadDim == 128
+                          && kBlockM == 64 && kNThreads == 256);
+            int64_t const base = int64_t(Half ? m_block / 2 * 128 : m_block * 64) * kHeadDim + thread_idx;
+            #pragma unroll
+            for (int i = 0; i < size(tdQrdQaccum); ++i) {
+                int const reg = Half ? i + (i / 8 + m_block % 2) * 8 : i;
+                tdQrdQaccum(i) = mdQaccum(base + reg * kNThreads);
+            }
+        } else {
+            cute::copy(s2r_tiled_copy_dQaccum, tdQsdQaccum, tdQrdQaccum);
+        }
         #pragma unroll
         for (int i = 0; i < size(taccdQrdQaccum); ++i) { taccdQrdQaccum(i) *= params.softmax_scale; }
         // Convert tdQrdQ from fp32 to fp16
@@ -292,6 +302,38 @@ public:
         );
     }
 
+};
+
+// A short GQA backward otherwise needs three small conversion grids. The CTA
+// owns exactly one (tensor, batch, head, row tile), with no cross-CTA dependency.
+template <class Q, class KV>
+struct BwdConvertQKV {
+    using ArchTag = typename Q::ArchTag;
+    static constexpr int MinBlocksPerMultiprocessor = 1;
+    static constexpr int MaxThreadsPerBlock = Q::MaxThreadsPerBlock;
+    static_assert(MaxThreadsPerBlock == KV::MaxThreadsPerBlock);
+    static constexpr int SharedStorageSize = Q::SharedStorageSize;
+    static_assert(KV::SharedStorageSize == SharedStorageSize);
+
+    struct Params {
+        typename Q::Params q;
+        typename KV::Params k, v;
+        int q_size, kv_size;
+        cutlass::FastDivmod q_div, kv_div;
+    };
+
+    CUTLASS_DEVICE void operator()(Params const& p, char* smem) {
+        int x = blockIdx.x, m;
+        if (x < p.q_size) {
+            int const head = p.q_div.divmod(m, x);
+            Q{}.template convert<true>(p.q, smem, m, head);
+        } else {
+            x -= p.q_size;
+            bool const is_v = x >= p.kv_size;
+            int const head = p.kv_div.divmod(m, is_v ? x - p.kv_size : x);
+            KV{}.template convert<true, true>(is_v ? p.v : p.k, smem, m, head);
+        }
+    }
 };
 
 } // namespace flash
