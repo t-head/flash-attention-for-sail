@@ -860,11 +860,9 @@ struct CollectiveMainloopFwdSm80 {
     using SmemCopyAtomKVt = SmemCopyAtomTransposed;
 #endif
 
-    // We use CACHEGLOBAL instead of CACHEALWAYS for both Q and K/V, since we won't be reading
-    // from the same address by the same threadblock. This is slightly faster.
     using GmemCopyAtom = Copy_Atom<std::conditional_t<
         Has_cp_async,
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>,
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>,
         AutoVectorizingCopyWithAssumedAlignment<128>
     >, Element>;
 
@@ -1449,7 +1447,7 @@ struct CollectiveMainloopFwdSm80 {
                 #pragma unroll
                 for (int k = 0; k < 2; ++k) {
                     auto const* src = reinterpret_cast<cute::uint128_t const*>(q_ptr + uint64_t(k * 128));
-                    cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
+                    cute::PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>::copy(
                         *src, *reinterpret_cast<cute::uint128_t*>(dst_q + m * 2048 + k * 8192), valid);
                 }
             }
