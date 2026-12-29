@@ -1229,13 +1229,37 @@ CUTLASS_DEVICE void gemm_rs_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tenso
 //          Device-verified byte-for-byte identical to the TSM pair
 //          (hopper/test_tsm_trans_semantics.cu phase 5, all four tiles).
 //          The byte_perm assembly + per-atom MMA emission below is shared.
+template<bool ZeroC, class A>
+CUTLASS_DEVICE void pv_rowsum_mma(A const &a, float (&c)[4], uint32_t one8, float zero) {
+    auto aa = cute::recast<uint32_t>(a);
+    static_assert(decltype(cute::size(aa))::value == 4);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    if constexpr (ZeroC) {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%8}, {%9,%9,%9,%9};\n"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(aa(0)), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(one8), "f"(zero));
+    } else {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%8}, {%0,%1,%2,%3};\n"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(aa(0)), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(one8));
+    }
+#else
+    assert(false && "PV row-sum column requires PPU0015");
+#endif
+}
+
 #ifdef USE_PPU
 template<int kBlockN, int kHeadDimV, int kBlockKGmem,
-         bool UseTsmLd, typename SmemLayoutVRaw,
+         bool UseTsmLd, bool WithRowSum, typename SmemLayoutVRaw,
          bool QsaFp32Promo = false, bool SixHead = false, bool IsFirst = false,
          typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
 CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_vdirect(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB,
-                                                void *smem_v, int stage, TiledMma tiled_mma) {
+                                                void *smem_v, int stage, TiledMma tiled_mma,
+                                                float (*lacc)[4]) {
     static_assert(kBlockN % 32 == 0 && kHeadDimV % 32 == 0 && kHeadDimV % kBlockKGmem == 0);
     static_assert(decltype(size<2>(tCrA))::value == kBlockN / 32, "tCrA MMA_K mismatch");
     constexpr int MMA_K = kBlockN / 32;
@@ -1359,6 +1383,22 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_vdirect(Tensor0 &acc, Tensor1 &tCrA, Ten
                                             true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
     Tensor tCrB32 = cute::recast<uint32_t>(tCrB);
     CUTE_STATIC_ASSERT_V(size<0>(tCrB32) == Int<4>{});
+    if constexpr (WithRowSum) {
+        constexpr int MMA_M = decltype(size<1>(acc))::value;
+        const uint32_t one8 = 0x38383838u;  // e4m3 1.0 in all four bytes
+        const float zero = 0.f;
+        #pragma unroll
+        for (int m = 0; m < MMA_M; ++m) {
+            flash::pv_rowsum_mma</*ZeroC=*/true>(tCrA(_, m, _0{}), lacc[m], one8, zero);
+        }
+        #pragma unroll
+        for (int mk = 1; mk < MMA_K; ++mk) {
+            #pragma unroll
+            for (int m = 0; m < MMA_M; ++m) {
+                flash::pv_rowsum_mma</*ZeroC=*/false>(tCrA(_, m, mk), lacc[m], one8, zero);
+            }
+        }
+    }
     #pragma hggc mmatiestrictly
     {
     #pragma unroll
@@ -1494,7 +1534,7 @@ CUTLASS_DEVICE void write_scale_to_smem(char* scale_base, float scale0, float sc
 // (m = p + 8*v1, n = 2q + v0 + 8*v2); after convert_layout_acc_rowcol the row
 // mode is (v1, MMA_M), so flat row index mi = v1 + 2*m_atom covers
 // row = 16*m_atom + p + 8*v1.
-template<typename Tensor0>
+template<bool SkipUnity=false, typename Tensor0>
 CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
     const int lane = threadIdx.x % 32;
     const int p = lane / 4;
@@ -1512,6 +1552,12 @@ CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
         scales[mi] = scale_smem[16 * m_atom + p + 8 * v1];
     }
     // Step 2: pure register multiplies, no TSM dependency.
+    if constexpr (SkipUnity) {
+        bool skip = true;
+        #pragma unroll
+        for (int mi = 0; mi < kNRows; ++mi) { skip &= (scales[mi] == 1.f); }
+        if (skip) { return; }
+    }
     #pragma unroll
     for (int mi = 0; mi < kNRows; ++mi) {
         #pragma unroll
