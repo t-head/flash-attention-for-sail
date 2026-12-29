@@ -222,6 +222,13 @@ inline bool is_d256_training_fwd_shape(Flash_fwd_params const& params) {
 bool try_d256_training_fwd(Flash_fwd_params& params, hggcStream_t stream);
 #endif
 
+#if defined(FLASHATTENTION_PPU_SM89) && defined(USE_PPU) && USE_AIU && !defined(FA3_HLLM_BUILD) \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM192) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && defined(FLASHATTENTION_DISABLE_SM90)
+#define FLASHATTENTION_HAS_D192_TEAM
+bool try_d192_team_fwd(Flash_fwd_params& params, hggcStream_t stream);
+#endif
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 struct Flash_bwd_params : public Flash_fwd_params {

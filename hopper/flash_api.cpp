@@ -2234,6 +2234,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             launched = try_d256_training_fwd(params, stream);
         }
 #endif
+#ifdef FLASHATTENTION_HAS_D192_TEAM
+        if (!launched && params.d == 192 && params.dv == 128 && sm_margin == 0
+                && !pack_gqa_.value_or(false) && !using_prepared_plan) {
+            launched = try_d192_team_fwd(params, stream);
+        }
+#endif
         if (!launched) {
             if (defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
             run_mha_fwd(params, stream);
