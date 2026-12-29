@@ -5000,6 +5000,7 @@ struct CollectiveMainloopFwdSm80 {
             };
 
             bool use_max = false;
+            bool retried = false;
             auto speculative_softmax = [&](int n) {
                 auto prev = make_fragment_like(softmax.row_sum);
                 cute::copy(softmax.row_sum, prev);
@@ -5025,7 +5026,8 @@ struct CollectiveMainloopFwdSm80 {
                 convert_p();
                 if (__builtin_expect(__ballot_sync(0xffffffff, retry) != 0, 0)) {
                     __ppu_sched_bound();
-                    use_max = true;
+                    use_max = retried;
+                    retried = true;
                     cute::copy(prev, softmax.row_sum);
                     replay_qk(n);
 #ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
@@ -5063,17 +5065,26 @@ struct CollectiveMainloopFwdSm80 {
                         return;
                     }
                 }
+#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
                 if constexpr (decltype(speculate)::value) {
                     speculative_softmax(n);
                 } else {
-#ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
                     shared_softmax(cute::false_type{});
                     convert_p();
-#else
-                    update_dense_scores(scores, softmax, output);
-                    convert_p();
-#endif
                 }
+#else
+                if constexpr (decltype(speculate)::value) {
+                    // Check the first full tile after the masked tail before
+                    // speculating. A high first maximum alone does not imply
+                    // that subsequent tiles will require rescaling.
+                    if (__builtin_expect(n != n_max - 2, 1)) { speculative_softmax(n); return; }
+                }
+                update_dense_scores(scores, softmax, output);
+                convert_p();
+                if constexpr (decltype(speculate)::value) {
+                    use_max = __ballot_sync(0xffffffff, softmax.need_rescale) != 0;
+                }
+#endif
             };
             auto step = [&](int n, auto local_edge) { run_step(n, local_edge, cute::false_type{}); };
             --n;
@@ -5091,23 +5102,19 @@ struct CollectiveMainloopFwdSm80 {
                 for (; n >= n_min; --n) { step(n, cute::false_type{}); }
             } else {
                 if constexpr (!Varlen) {
-#ifndef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
-                    // Large initial logits predict frequent rescaling. Avoid replaying
-                    // QK for these warps and go directly to the regular loop.
-                    bool high = false;
-                    #pragma unroll
-                    for (int i = 0; i < size(softmax.row_max); ++i) {
-                        high |= !(fabsf(softmax.row_max(i)) * softmax.softmax_scale_log2 < 8.f);
-                    }
-                    use_max = __ballot_sync(0xffffffff, high) != 0;
-#endif
-                    // Switch back to the standard max check after the first
-                    // group of tiles that needs to replay. Each warp keeps
-                    // exactly the same tile order and barrier count.
+                    // Allow an isolated replay. After a second replay, switch
+                    // to regular max checks at the next loop exit. Warps keep
+                    // the same K tile order and the same number of barriers.
                     CUTLASS_PRAGMA_NO_UNROLL
                     for (; n >= n_min + 1 && !use_max; n -= 2) {
                         run_step(n - 0, cute::false_type{}, cute::true_type{});
+                        if (use_max) { --n; break; }
                         run_step(n - 1, cute::false_type{}, cute::true_type{});
+                    }
+                    CUTLASS_PRAGMA_NO_UNROLL
+                    for (; n >= n_min + 1; n -= 2) {
+                        step(n - 0, cute::false_type{});
+                        step(n - 1, cute::false_type{});
                     }
                 } else {
                     CUTLASS_PRAGMA_NO_UNROLL

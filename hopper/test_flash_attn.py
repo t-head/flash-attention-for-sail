@@ -1546,6 +1546,18 @@ def test_flash_attn_hd128_shared_softmax_replay(heads, dtype):
     k[:, sk // 2, 0, 0] = 0
     k[:, sk // 2, 0, 1] = 64
     k[:, sk // 2, 0, 2] = 1
+    # Different replay decisions must preserve the barrier order.
+    # Exercise sustained rescaling, one isolated jump, two separated jumps
+    # and a high first maximum that never changes. K tiles run in reverse.
+    q[:, :, 1:5] = 0
+    q[:, :, 1:5, 0] = 1
+    k[:, :, 1:5] = 0
+    blocks = torch.arange(sk // 64 - 1, -1, -1, device="cuda", dtype=torch.float32)
+    k[:, :, 1, 0] = (blocks * 128).repeat_interleave(64)
+    k[:, sk // 2, 2, 0] = 128
+    k[:, 3 * sk // 4, 3, 0] = 128
+    k[:, sk // 4, 3, 0] = 256
+    k[:, -64:, 4, 0] = 128
     opts = dict(softmax_scale=math.log(2) / 8, num_splits=1, return_attn_probs=True)
     cu_q = torch.tensor([0, sq], device="cuda", dtype=torch.int32)
     cu_k = torch.tensor([0, sk], device="cuda", dtype=torch.int32)
