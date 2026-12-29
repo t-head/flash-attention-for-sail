@@ -22,6 +22,7 @@
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
 #include "paired_kv_fwd_sm80.hpp"
 #endif
+#include "fused_softmax.h"
 #ifdef FLASHATTENTION_QSA_FP8
 #include "qsa/fp8_mma.h"
 #endif
@@ -540,6 +541,13 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool Fp8VDirect = Is_FP8 && !V_colmajor && (ArchTag::kMinComputeCapability >= 89);
 #else
     static constexpr bool Fp8VDirect = false;
+#endif
+#ifdef FLASHATTENTION_ENABLE_FUSED_SOFTMAX
+    static constexpr bool Is_fused_softmax =
+        Fp8VDirect && ArchTag::kMinComputeCapability == 89 && !Is_QSA && !Fp8UnionQsa
+        && cute::is_same_v<Element, cutlass::float_e4m3_t>;
+#else
+    static constexpr bool Is_fused_softmax = false;
 #endif
 
     // N-split PV path. The PV GEMM warps split
@@ -3552,12 +3560,14 @@ struct CollectiveMainloopFwdSm80 {
             // multiplies with the exp2f/FMA latency gaps of softmax.
             if constexpr (Fp8PvNsplit) {
                 sync_threads();  // K safety: all warps done reading the read-stage K
-                char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data())
-                                 + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
-                float* scale_ptr = reinterpret_cast<float*>(bcast_base + kBlockM * kBlockN);
-                flash::write_scale_to_smem<kBlockM>(
-                    reinterpret_cast<char*>(scale_ptr), scores_scale(0), scores_scale(1), warp_idx, lane);
-                sync_threads();  // scale visible to all warps
+                if constexpr (!Is_fused_softmax) {
+                    char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data())
+                                     + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
+                    float* scale_ptr = reinterpret_cast<float*>(bcast_base + kBlockM * kBlockN);
+                    flash::write_scale_to_smem<kBlockM>(
+                        reinterpret_cast<char*>(scale_ptr), scores_scale(0), scores_scale(1), warp_idx, lane);
+                    sync_threads();  // scale visible to all warps
+                }
             }
 #endif
 #ifdef FLASHATTENTION_QSA_FP8
@@ -3576,8 +3586,12 @@ struct CollectiveMainloopFwdSm80 {
             } else if constexpr (Fp8PvNsplit && !Is_first_iter && !Is_QSA_FP8) {
                 char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data())
                                  + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
-                const float* scale_ptr = reinterpret_cast<const float*>(bcast_base + kBlockM * kBlockN);
-                softmax.template online_softmax_rescale_o_nsplit<Check_inf, false, !Fp8UnionQsa>(tSrS, tOrO, scale_ptr);
+                float* scale_ptr = reinterpret_cast<float*>(bcast_base + kBlockM * kBlockN);
+                if constexpr (Is_fused_softmax) {
+                    softmax.template online_softmax_nsplit<Check_inf>(tSrS, scale_ptr);
+                } else {
+                    softmax.template online_softmax_rescale_o_nsplit<Check_inf, false, !Fp8UnionQsa>(tSrS, tOrO, scale_ptr);
+                }
             } else
 #endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
@@ -3673,11 +3687,23 @@ struct CollectiveMainloopFwdSm80 {
             } else
 #endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
-            if constexpr (ArchTag::kMinComputeCapability >= 89 && !Is_QSA_FP8 && !UseScheduledPv && !OverlapSoftmaxPV) { convert_type_out(tOrP_acc, tOrP); }
+            if constexpr (ArchTag::kMinComputeCapability >= 89 && !Is_QSA_FP8 && !UseScheduledPv && !OverlapSoftmaxPV) {
+                if constexpr (Is_fused_softmax) {
+                    flash::convert_type_out_e4m3x2(tOrP_acc, tOrP);
+                } else {
+                    convert_type_out(tOrP_acc, tOrP);
+                }
+            }
             // FIXME: Revisit the first-iteration rowsum dependency for D192/V192.
             // It reduced stack from 160 B to 16 B and latency by about 1% on fixed and packed inputs.
 #else
-            if constexpr (ArchTag::kMinComputeCapability >= 89 && !Is_QSA_FP8) { convert_type_out(tOrP_acc, tOrP); }
+            if constexpr (ArchTag::kMinComputeCapability >= 89 && !Is_QSA_FP8) {
+                if constexpr (Is_fused_softmax) {
+                    flash::convert_type_out_e4m3x2(tOrP_acc, tOrP);
+                } else {
+                    convert_type_out(tOrP_acc, tOrP);
+                }
+            }
 #endif
 #else
             Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMma>(tSrS.layout()));
@@ -3794,10 +3820,10 @@ struct CollectiveMainloopFwdSm80 {
                 {
                     // Zero-pad swizzled sV with LDSM_T + Per-N64 FP32 promo (NO .ftz, NO XOR).
                     flash::gemm_rs_sm80_pv_fp8_vdirect<kBlockN, kHeadDimV, kBlockKGmem,
-                                                       false /*UseTsmLd*/, SmemLayoutV,
+                                                       false /*UseTsmLd*/, false /*WithRowSum*/, SmemLayoutV,
                                                        true /*QsaFp32Promo*/, TrimHighRows /*SixHead*/, Is_first_iter>(
                         tOrO, qsa_fp8_p, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
-                        kStages > 1 ? smem_pipe_read : 0, tiled_mma);
+                        kStages > 1 ? smem_pipe_read : 0, tiled_mma, nullptr);
                 }
             } else
 #endif
@@ -3811,6 +3837,17 @@ struct CollectiveMainloopFwdSm80 {
                               "P + scale broadcast region must fit in one K stage");
                 char* bcast_base = reinterpret_cast<char*>(shared_storage.tensors.mainloop.smem_k.data())
                                  + (kStages > 1 ? smem_pipe_read : 0) * (kBlockN * kHeadDim * sizeof(Element));
+                constexpr bool kGemmSum = flash::uses_gemm_row_sum<Softmax>::value;
+                float lacc[1][4];
+                if constexpr (kGemmSum) {
+                    const uint32_t one8 = 0x38383838u;
+                    const float zero = 0.f;
+                    flash::pv_rowsum_mma</*ZeroC=*/true>(tOrP(_, 0, _0{}), lacc[0], one8, zero);
+                    #pragma unroll
+                    for (int mk = 1; mk < kBlockN / 32; ++mk) {
+                        flash::pv_rowsum_mma</*ZeroC=*/false>(tOrP(_, 0, mk), lacc[0], one8, zero);
+                    }
+                }
                 // All-gather P into the dead K stage and accumulate E4M3-rounded row_sum
                 // from packed tOrP in the cp_async_wait shadow before the P/V barrier.
                 flash::write_P_to_smem<kBlockM, kBlockN>(bcast_base, tOrP, warp_idx);
@@ -3821,7 +3858,11 @@ struct CollectiveMainloopFwdSm80 {
 #endif
                 // One merged barrier for P visibility and V readiness.
                 flash::cp_async_wait<kStages * 2 - 2>();
-                sync_threads();  // P visible to all warps + read-stage V g2s complete
+                sync_threads();  // P, fused scales and V are ready
+                if constexpr (Is_fused_softmax && !Is_first_iter) {
+                    float* scale_ptr = reinterpret_cast<float*>(bcast_base + kBlockM * kBlockN);
+                    flash::rescale_o_nsplit</*SkipUnity=*/true>(tOrO, scale_ptr);
+                }
                 // N-split PV: warp w accumulates its own contiguous column
                 // slab { w*COLS + 16*ni + [0,16) | ni in [0, COLS/16) } with
                 // COLS = kHeadDimV/kNWarps (the gemm's B smem reads select
@@ -3865,6 +3906,7 @@ struct CollectiveMainloopFwdSm80 {
                         tOrO, bcast_base, shared_storage.tensors.mainloop.smem_v.data(),
                         kStages > 1 ? smem_pipe_read : 0, warp_idx, tiled_mma);
                 }
+                if constexpr (kGemmSum) { softmax.gemm_sum_accumulate(lacc); }
                 sync_threads();  // barrier C: all P reads done, safe for load_K_next to refill this K stage
                 if constexpr (Fp8MaskedM64 && Is_first_iter) { issue_v_refill(); }
             } else
@@ -3878,10 +3920,17 @@ struct CollectiveMainloopFwdSm80 {
                 // row layout (for paged non-AIU FP8, SmemLayoutV is that raw
                 // row layout); SmemLayoutV is passed because it is declared
                 // in all build configurations.
+                constexpr bool kGemmSum = flash::uses_gemm_row_sum<Softmax>::value;
+                static_assert(!kGemmSum || Fp8VDirect,
+                              "fused row sum needs the FP8 V-direct path");
+                constexpr int kLaccM = decltype(size<1>(tOrO))::value;
+                float lacc[kLaccM][4];
                 flash::gemm_rs_sm80_pv_fp8_vdirect<kBlockN, kHeadDimV, kBlockKGmem,
-                                                   (!PagedKV || PagedKVAiu), SmemLayoutV>(
+                                                   (!PagedKV || PagedKVAiu), kGemmSum,
+                                                   SmemLayoutV>(
                     tOrO, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
-                    kStages > 1 ? smem_pipe_read : 0, tiled_mma);
+                    kStages > 1 ? smem_pipe_read : 0, tiled_mma, lacc);
+                if constexpr (kGemmSum) { softmax.gemm_sum_accumulate(lacc); }
             } else {
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
                 if constexpr (Group4PairedV) {
