@@ -116,7 +116,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
     // Schedule independent heads on the inner grid axis for SM80 HD128 non-softcap tiles
     // outside fixed dense deterministic GQA so heads advance the same key tile concurrently.
-    constexpr bool HeadInner = Arch == 80 && kHeadDim == 128 && !Has_softcap && (!Deterministic || (Is_causal && !Is_local));
+    // Reuse the same grid for ordered HD256 windows so that consecutive CTAs
+    // can make progress on different dQ counters before advancing K.
+    constexpr bool HeadInner = (Arch == 80 && kHeadDim == 128 && !Has_softcap && (!Deterministic || (Is_causal && !Is_local)))
+        || (Arch == 89 && kHeadDim == 256 && Is_local && Deterministic);
     constexpr bool UseLPTScheduler = Is_causal && !Varlen && !(Arch == 80 && kHeadDim == 128 && Deterministic && !Has_softcap);
 #else
     constexpr bool HeadInner = false;
@@ -359,10 +362,13 @@ template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_c
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
     VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
         BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
-            // Sliding-window (local) tiles skip a different m_block range per n_block, which the
-            // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
-            // local attention non-deterministic until that is implemented.
-            BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
+            // Only the SM89 HD256 path ranks the K tiles intersecting each local Q tile.
+#if defined(USE_PPU) && USE_AIU
+            static constexpr bool OrderedWindow = Arch == 89 && kHeadDim == 256 && kBlockM == 64 && kBlockN == 128;
+#else
+            static constexpr bool OrderedWindow = false;
+#endif
+            BOOL_SWITCH(params.deterministic && (!Is_local || OrderedWindow), Deterministic, [&] {
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });
