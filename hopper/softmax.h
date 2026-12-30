@@ -247,12 +247,40 @@ struct Softmax {
         return scores_scale;
     };
 
-    template<bool Is_first, bool Check_inf=false, bool QsaFp8=false, typename Tensor0>
+    template<bool Is_first, bool Check_inf=false, bool QsaFp8=false, bool HalfM=false, typename Tensor0>
     __forceinline__ __device__ TensorT max_get_scale(Tensor0 &acc_s) {
         // Reshape acc_s from ((2, 2, V), MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, V, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
         static_assert(CUTE_STATIC_V(size<0>(scores)) == kNRows);
         TensorT scores_scale;
+        if constexpr (HalfM) {
+            MaxOp<float> max_op;
+            #pragma unroll
+            for (int mi = 0; mi < size(row_max); ++mi) {
+                if (mi & 1) {
+                    if constexpr (Is_first) { row_max(mi) = -INFINITY; }
+                    scores_scale(mi) = 1.f;
+                    continue;
+                }
+                float const prev = row_max(mi);
+                float cur = Is_first ? scores(mi, 0) : max_op(prev, scores(mi, 0));
+                #pragma unroll
+                for (int ni = 1; ni < size<1>(scores); ++ni) {
+                    cur = max_op(cur, scores(mi, ni));
+                }
+                cur = max_op(cur, __shfl_xor_sync(0xffffffffu, cur, 2));
+                cur = max_op(cur, __shfl_xor_sync(0xffffffffu, cur, 1));
+                row_max(mi) = cur;
+                if constexpr (Is_first) {
+                    scores_scale(mi) = 1.f;
+                } else {
+                    float const max_cur = (!Check_inf || cur != -INFINITY) ? cur : 0.f;
+                    scores_scale(mi) = prev == max_cur ? 1.f : exp2f((prev - max_cur) * softmax_scale_log2);
+                    row_sum(mi) *= scores_scale(mi);
+                }
+            }
+            return scores_scale;
+        }
         if constexpr (Is_first) {
             flash::template reduce_max</*zero_init=*/true>(scores, row_max);
             cute::fill(scores_scale, 1.f);
@@ -279,7 +307,7 @@ struct Softmax {
         return scores_scale;
     };
 
-    template<bool Is_first, bool Check_inf=false, bool SeparateExp2=false, bool QsaFp8=false, typename Tensor0>
+    template<bool Is_first, bool Check_inf=false, bool SeparateExp2=false, bool QsaFp8=false, bool ComputeSum=true, typename Tensor0>
     __forceinline__ __device__ void online_softmax(Tensor0 &acc_s) {
         // Reshape acc_s from ((2, 2, V), MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, V, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
@@ -287,16 +315,39 @@ struct Softmax {
         flash::template scale_apply_exp2</*Scale_max=*/true, Check_inf, Max_offset, SeparateExp2>(scores, row_max, softmax_scale_log2);
         // We don't do the reduce across threads here since we don't need to use the row_sum.
         // We do that reduce at the end when we need to normalize the softmax.
+        if constexpr (!ComputeSum) { return; }
 #ifdef FLASHATTENTION_QSA_FP8
         if constexpr (QsaFp8 && Max_offset == 8) {
             // The numerator multiplies E4M3-rounded probabilities. Normalize
             // the same values, preserving unit mass (and constant V).
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(PPU_FP8_CVT_ENABLED)
+            static_assert(CUTE_STATIC_V(size<1>(scores)) % 2 == 0);
+            #pragma unroll
+            for (int mi = 0; mi < size<0>(scores); ++mi) {
+                float sum0 = 0.f, sum1 = 0.f;
+                #pragma unroll
+                for (int ni = 0; ni < size<1>(scores); ni += 2) {
+                    uint16_t e4m3_pair;
+                    uint32_t f16_pair;
+                    asm volatile("ppu.cvt.rtte.satfinite.e4m3x2.f32 %0, %1, %2;"
+                                 : "=h"(e4m3_pair) : "f"(scores(mi, ni + 1)), "f"(scores(mi, ni)));
+                    asm volatile("ppu.cvt.rtte.f16x2.e4m3x2 %0, %1;"
+                                 : "=r"(f16_pair) : "h"(e4m3_pair));
+                    float2 const f2 = __half22float2(*reinterpret_cast<__half2 const*>(&f16_pair));
+                    sum0 += f2.x;
+                    sum1 += f2.y;
+                }
+                if constexpr (Is_first) { row_sum(mi) = sum0 + sum1; }
+                else { row_sum(mi) += sum0 + sum1; }
+            }
+#else
             auto rounded = make_fragment_like(scores);
             #pragma unroll
             for (int i = 0; i < size(scores); ++i) {
                 rounded(i) = float(cutlass::float_e4m3_t(scores(i)));
             }
             flash::reduce_sum</*zero_init=*/Is_first, /*warp_reduce=*/false>(rounded, row_sum);
+#endif
         } else
 #endif
         {
@@ -304,6 +355,201 @@ struct Softmax {
         }
     };
 
+#ifdef FLASHATTENTION_QSA_FP8
+    template<bool Is_first, bool Check_inf=false, bool SeparateExp2=true, bool HalfM=false, typename TensorS, typename TensorP>
+    __forceinline__ __device__ void online_softmax_qsa_fp8(TensorS &acc_s, TensorP &tOrP) {
+        // Reshape acc_s from ((2, 2, 2), MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, 2, MMA_N))
+        Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+        static_assert(CUTE_STATIC_V(size<0>(scores)) == kNRows);
+        static_assert(Max_offset == 8);
+        // Single-pass fused exp2 + P quant (E4M3x2 directly into permute_Cregs_fp8-mapped tOrP)
+        // + exact E4M3->FP16->FP32 dequant for row_sum (preserves unit mass & constant V).
+        Tensor p_u32 = cute::recast<uint32_t>(tOrP);
+        constexpr int MMA_M = decltype(size<1>(p_u32))::value;
+        constexpr int MMA_K = decltype(size<2>(p_u32))::value;
+        static_assert(CUTE_STATIC_V(size<0>(p_u32)) == 4);
+        static_assert(2 * MMA_M == kNRows);
+        static_assert(CUTE_STATIC_V(size<1>(scores)) == 8 * MMA_K);
+        constexpr float max_offset = float(Max_offset);
+        float const scale = softmax_scale_log2;
+        #pragma unroll
+        for (int m = 0; m < MMA_M; ++m) {
+            #pragma unroll
+            for (int v1 = 0; v1 < 2; ++v1) {
+                int const mi = 2 * m + v1;
+                if constexpr (HalfM) {
+                    if (v1 == 1) {
+                        #pragma unroll
+                        for (int mk = 0; mk < MMA_K; ++mk) {
+                            p_u32(1, m, mk) = 0u;
+                            p_u32(3, m, mk) = 0u;
+                        }
+                        if constexpr (Is_first) { row_sum(mi) = 0.f; }
+                        continue;
+                    }
+                }
+                float const max_scaled = Check_inf
+                    ? (row_max(mi) == -INFINITY ? 0.f : row_max(mi) * scale - max_offset)
+                    : (row_max(mi) * scale - max_offset);
+                float sum = 0.f;
+                #pragma unroll
+                for (int mk = 0; mk < MMA_K; ++mk) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        int const c0 = 8 * mk + 4 * h;
+                        float const p0 = exp2f(scores(mi, c0 + 0) * scale - max_scaled);
+                        float const p1 = exp2f(scores(mi, c0 + 1) * scale - max_scaled);
+                        float const p2 = exp2f(scores(mi, c0 + 2) * scale - max_scaled);
+                        float const p3 = exp2f(scores(mi, c0 + 3) * scale - max_scaled);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(PPU_FP8_CVT_ENABLED)
+                        uint16_t lo16, hi16;
+                        uint32_t fp16_lo, fp16_hi;
+                        asm volatile(
+                            "ppu.cvt.rtte.satfinite.e4m3x2.f32 %0, %2, %1;\n"
+                            : "=h"(lo16) : "f"(p0), "f"(p1));
+                        asm volatile(
+                            "ppu.cvt.rtte.satfinite.e4m3x2.f32 %0, %2, %1;\n"
+                            : "=h"(hi16) : "f"(p2), "f"(p3));
+                        p_u32(2 * h + v1, m, mk) = __byte_perm(uint32_t(lo16), uint32_t(hi16), 0x5410u);
+                        asm volatile(
+                            "ppu.cvt.rtte.f16x2.e4m3x2 %0, %1;\n"
+                            : "=r"(fp16_lo) : "h"(lo16));
+                        asm volatile(
+                            "ppu.cvt.rtte.f16x2.e4m3x2 %0, %1;\n"
+                            : "=r"(fp16_hi) : "h"(hi16));
+                        float2 const r0 = __half22float2(reinterpret_cast<__half2 const&>(fp16_lo));
+                        float2 const r1 = __half22float2(reinterpret_cast<__half2 const&>(fp16_hi));
+                        sum += (r0.x + r0.y) + (r1.x + r1.y);
+#else
+                        cutlass::float_e4m3_t const e0(p0);
+                        cutlass::float_e4m3_t const e1(p1);
+                        cutlass::float_e4m3_t const e2(p2);
+                        cutlass::float_e4m3_t const e3(p3);
+                        uint32_t const packed = uint32_t(e0.storage) | (uint32_t(e1.storage) << 8)
+                            | (uint32_t(e2.storage) << 16) | (uint32_t(e3.storage) << 24);
+                        p_u32(2 * h + v1, m, mk) = packed;
+                        sum += (float(e0) + float(e1)) + (float(e2) + float(e3));
+#endif
+                    }
+                }
+                if constexpr (Is_first) {
+                    row_sum(mi) = sum;
+                } else {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(PPU_FP8_CVT_ENABLED)
+                    // Plain ppu.add.f32 (NO .ftz) prevents FMA contraction with row_sum *= scale.
+                    asm volatile("ppu.add.f32 %0, %0, %1;\n" : "+f"(row_sum(mi)) : "f"(sum));
+#else
+                    row_sum(mi) += sum;
+#endif
+                }
+            }
+        }
+    };
+
+    // Clean E4M3-rounded row_sum from already-packed tOrP (computed by CUTLASS
+    // convert_type_out). Even u32 slots {0,2,4,6} are row 0 and odd slots {1,3,5,7} are row 1.
+    template<bool Is_first, typename TensorP>
+    __forceinline__ __device__ void add_row_sum_from_tOrP(TensorP const &tOrP) {
+        Tensor p_u32 = recast<uint32_t const>(tOrP);
+        static_assert(kNRows == 2 && decltype(size(p_u32))::value == 8,
+                      "add_row_sum_from_tOrP expects kNRows == 2, kBlockN == 64");
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(PPU_FP8_CVT_ENABLED)
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            uint32_t const w0 = p_u32(mi + 0);
+            uint32_t const w1 = p_u32(mi + 2);
+            uint32_t const w2 = p_u32(mi + 4);
+            uint32_t const w3 = p_u32(mi + 6);
+            uint32_t s_f16x2;
+            asm volatile(
+                "{\n"
+                ".reg .b16 lo, hi;\n"
+                ".reg .b32 a, b, c, d;\n"
+                "ppu.mov.b32 {lo, hi}, %1;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 a, lo;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 b, hi;\n"
+                "ppu.add.rtte.f16x2 a, a, b;\n"
+                "ppu.mov.b32 {lo, hi}, %2;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 c, lo;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 d, hi;\n"
+                "ppu.add.rtte.f16x2 c, c, d;\n"
+                "ppu.add.rtte.f16x2 a, a, c;\n"
+                "ppu.mov.b32 {lo, hi}, %3;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 b, lo;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 c, hi;\n"
+                "ppu.add.rtte.f16x2 b, b, c;\n"
+                "ppu.mov.b32 {lo, hi}, %4;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 c, lo;\n"
+                "ppu.cvt.rtte.f16x2.e4m3x2 d, hi;\n"
+                "ppu.add.rtte.f16x2 c, c, d;\n"
+                "ppu.add.rtte.f16x2 b, b, c;\n"
+                "ppu.add.rtte.f16x2 %0, a, b;\n"
+                "}\n"
+                : "=r"(s_f16x2)
+                : "r"(w0), "r"(w1), "r"(w2), "r"(w3));
+            float2 const fl = __half22float2(*reinterpret_cast<__half2 const*>(&s_f16x2));
+            float const tile_sum = fl.x + fl.y;
+            if constexpr (Is_first) { row_sum(mi) = tile_sum; }
+            else { row_sum(mi) += tile_sum; }
+        }
+#else
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            float tile_sum = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t const w = p_u32(mi + 2 * k);
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    cutlass::float_e4m3_t e;
+                    e.storage = uint8_t((w >> (8 * b)) & 0xffu);
+                    tile_sum += float(e);
+                }
+            }
+            if constexpr (Is_first) { row_sum(mi) = tile_sum; }
+            else { row_sum(mi) += tile_sum; }
+        }
+#endif
+    }
+#endif
+
+
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_QSA_FP8)
+    template<bool Check_inf, typename TensorS>
+    __forceinline__ __device__ void prepare_masked_fp8_logits(TensorS &acc_s) {
+        static_assert(Max_offset == 8);
+        Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+        #pragma unroll
+        for (int row = 0; row < kNRows; ++row) {
+            float const max_scaled = Check_inf && row_max(row) == -INFINITY
+                ? 0.f : row_max(row) * softmax_scale_log2 - float(Max_offset);
+            #pragma unroll
+            for (int n = 0; n < size<1>(scores); ++n) {
+                scores(row, n) = scores(row, n) * softmax_scale_log2 - max_scaled;
+            }
+        }
+    }
+
+    template<typename TensorO, typename PackP>
+    __forceinline__ __device__ void masked_fp8_pack_rescale_o_nsplit(
+            TensorO &acc_o, const float* scale_smem, PackP const& pack_p) {
+        Tensor output = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
+        constexpr int OutputRows = decltype(size<0>(output))::value;
+        int const p = (threadIdx.x % 32) / 4;
+        float scales[OutputRows];
+        #pragma unroll
+        for (int row = 0; row < OutputRows; ++row) {
+            scales[row] = scale_smem[16 * (row / 2) + p + 8 * (row % 2)];
+        }
+        __ppu_sched_bound();
+        pack_p();
+        #pragma unroll
+        for (int row = 0; row < OutputRows; ++row) {
+            #pragma unroll
+            for (int n = 0; n < size<1>(output); ++n) { output(row, n) *= scales[row]; }
+        }
+    }
+#endif
 
 #ifdef USE_PPU
     // N-split O warps own column slabs, so their row scales come from
@@ -311,7 +557,7 @@ struct Softmax {
     // with a CTA barrier. Issue all scale loads before the SFU work to avoid
     // reusing live exp2 input registers for their destinations (SFU WAR).
     // This boundary constrains compiler scheduling; it is not a CTA barrier.
-    template<bool Check_inf, typename TensorS, typename TensorO>
+    template<bool Check_inf, bool QsaFp8=false, bool ComputeSum=true, typename TensorS, typename TensorO>
     __forceinline__ __device__ void online_softmax_rescale_o_nsplit(
             TensorS &acc_s, TensorO &acc_o, const float* scale_smem) {
         Tensor output = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
@@ -323,7 +569,7 @@ struct Softmax {
             scales[row] = scale_smem[16 * (row / 2) + p + 8 * (row % 2)];
         }
         __ppu_sched_bound();
-        online_softmax</*Is_first=*/false, Check_inf, /*SeparateExp2=*/true>(acc_s);
+        online_softmax</*Is_first=*/false, Check_inf, /*SeparateExp2=*/true, QsaFp8, ComputeSum>(acc_s);
         #pragma unroll
         for (int row = 0; row < OutputRows; ++row) {
             #pragma unroll
@@ -399,21 +645,32 @@ struct Softmax {
     }
 #endif
 
-    template<bool QsaFp8=false, typename Tensor1>
+    template<bool QsaFp8=false, bool HalfM=false, typename Tensor1>
     __forceinline__ __device__ void rescale_o(Tensor1 &acc_o, TensorT const &scores_scale) {
         // Reshape acc_o from (MMA=4, MMA_M, MMA_K) to (nrow=(2, MMA_M), ncol=(2, MMA_K))
         Tensor acc_o_rowcol = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
         static_assert(CUTE_STATIC_V(size<0>(acc_o_rowcol)) == kNRows);
         #pragma unroll
         for (int mi = 0; mi < size<0>(acc_o_rowcol); ++mi) {
-            #pragma unroll
-            for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) {
+            if constexpr (HalfM) {
+                if (mi & 1) { continue; }
+            }
 #ifdef FLASHATTENTION_QSA_FP8
-                if constexpr (QsaFp8) {
-                    if (scores_scale(mi) != 1.f) { acc_o_rowcol(mi, ni) *= scores_scale(mi); }
-                } else
+            if constexpr (QsaFp8) {
+                // Warp-uniform skip: ~90% of KV tiles have scores_scale == 1.0 across all lanes.
+                if (__any_sync(0xffffffffu, scores_scale(mi) != 1.f)) {
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) {
+                        acc_o_rowcol(mi, ni) *= scores_scale(mi);
+                    }
+                }
+            } else
 #endif
-                { acc_o_rowcol(mi, ni) *= scores_scale(mi); }
+            {
+                #pragma unroll
+                for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) {
+                    acc_o_rowcol(mi, ni) *= scores_scale(mi);
+                }
             }
         }
     };

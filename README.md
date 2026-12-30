@@ -71,6 +71,9 @@ cd hopper/
 python setup.py install
 # Or:
 python setup.py bdist_wheel
+
+# Optional: enable FP8 E5M2 forward / KV-cache instantiations (off by default on PPU1.5):
+FLASH_ATTENTION_ENABLE_FP8_E5M2=TRUE python setup.py bdist_wheel
 ```
 
 

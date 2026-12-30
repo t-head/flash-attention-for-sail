@@ -53,6 +53,9 @@ DISABLE_CLUSTER = os.getenv("FLASH_ATTENTION_DISABLE_CLUSTER", ("TRUE" if USE_PP
 ENABLE_QSA = os.getenv("FLASH_ATTENTION_ENABLE_QSA", "TRUE") == "TRUE"
 # Set FLASH_ATTENTION_ENABLE_DECOUPLED=FALSE to disable the large-tile BF16 path.
 ENABLE_DECOUPLED = os.getenv("FLASH_ATTENTION_ENABLE_DECOUPLED", "TRUE") == "TRUE"
+# Opt in to the HD128 team speculative max-skip softmax fast path.
+ENABLE_HD128_SOFTMAX_SKIP = os.getenv("FLASH_ATTENTION_ENABLE_HD128_SOFTMAX_SKIP", "FALSE") == "TRUE"
+ENABLE_FUSED_SOFTMAX = os.getenv("FLASH_ATTENTION_ENABLE_FUSED_SOFTMAX", "FALSE") == "TRUE"
 DISABLE_HDIM64 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM64", "FALSE") == "TRUE"
 DISABLE_HDIM96 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM96", "FALSE") == "TRUE"
 DISABLE_HDIM128 = os.getenv("FLASH_ATTENTION_DISABLE_HDIM128", "FALSE") == "TRUE"
@@ -63,6 +66,12 @@ DISABLE_SM90 = os.getenv("FLASH_ATTENTION_DISABLE_SM90", ("TRUE" if USE_PPU else
 DISABLE_SM80 = os.getenv("FLASH_ATTENTION_DISABLE_SM80", "FALSE") == "TRUE"
 DISABLE_SM89 = os.getenv("FLASH_ATTENTION_DISABLE_SM89", "FALSE") == "TRUE"
 ENABLE_VCOLMAJOR = os.getenv("FLASH_ATTENTION_ENABLE_VCOLMAJOR", "FALSE") == "TRUE"
+ENABLE_FP8_E5M2 = (
+    os.getenv("FLASH_ATTENTION_ENABLE_FP8_E5M2", "FALSE") == "TRUE"
+    and not DISABLE_FP8
+    and not DISABLE_SM89
+    and not DISABLE_SM8x
+)
 # Build availability is separate from the per-instance QSA/FP8 path selection.
 ENABLE_QSA_FP8 = (
     os.getenv("FLASH_ATTENTION_ENABLE_QSA_FP8", "TRUE") == "TRUE"
@@ -137,9 +146,12 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_PACKGQA"] if DISABLE_PACKGQA else [])
         + (["-DFLASHATTENTION_DISABLE_FP16"] if DISABLE_FP16 else [])
         + (["-DFLASHATTENTION_DISABLE_FP8"] if DISABLE_FP8 else [])
+        + (["-DFLASHATTENTION_ENABLE_FP8_E5M2"] if ENABLE_FP8_E5M2 else [])
         + (["-DFLASHATTENTION_DISABLE_VARLEN"] if DISABLE_VARLEN else [])
         + (["-DFLASHATTENTION_ENABLE_QSA"] if ENABLE_QSA else [])
         + (["-DFLASHATTENTION_ENABLE_DECOUPLED=1"] if ENABLE_DECOUPLED and not DISABLE_SM89 else [])
+        + (["-DFLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP"] if ENABLE_HD128_SOFTMAX_SKIP and not DISABLE_SM89 else [])
+        + (["-DFLASHATTENTION_ENABLE_FUSED_SOFTMAX"] if ENABLE_FUSED_SOFTMAX else [])
         + (["-DFLASHATTENTION_QSA_FP8"] if ENABLE_QSA_FP8 else [])
         + (["-DFLASHATTENTION_DISABLE_CLUSTER"] if DISABLE_CLUSTER else [])
         + (["-DFLASHATTENTION_DISABLE_HDIM64"] if DISABLE_HDIM64 else [])
@@ -148,6 +160,7 @@ if not SKIP_CUDA_BUILD:
         + (["-DFLASHATTENTION_DISABLE_HDIM192"] if DISABLE_HDIM192 else [])
         + (["-DFLASHATTENTION_DISABLE_HDIM256"] if DISABLE_HDIM256 else [])
         + (["-DFLASHATTENTION_DISABLE_SM8x"] if DISABLE_SM8x else [])
+        + (["-DFLASHATTENTION_PPU_SM89"] if USE_PPU and not DISABLE_SM89 else [])
         + ["-DFLASHATTENTION_DISABLE_SM86"]
         + (["-DFLASHATTENTION_DISABLE_SM90"] if DISABLE_SM90 else [])
         + (["-DFLASHATTENTION_ENABLE_VCOLMAJOR"] if ENABLE_VCOLMAJOR else [])
@@ -240,7 +253,7 @@ if not SKIP_CUDA_BUILD:
             include_dirs=include_dirs,
             extra_compile_args={
                 "nvcc": nvcc_threads_args() + hgcc_flags + cc_flag + feature_args,
-                "cxx": ["-O3", "-std=c++17", "-DPy_LIMITED_API=0x03090000"] + feature_args,
+                "cxx": ["-O3", "-DPy_LIMITED_API=0x03090000"] + feature_args,
             },
             py_limited_api=True,
         )
