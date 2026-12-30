@@ -28,6 +28,9 @@
 #include "ppu_include.hpp"
 #include <cute/arch/copy_ppu.hpp>
 #endif
+#ifdef FLASHATTENTION_QSA_FP8
+#include "qsa/fp8_mma.h"
+#endif
 #if !USE_AIU
 #define make_mix_tensor make_tensor
 #define make_mix_tensor_like(x)  x
@@ -268,7 +271,8 @@ template <typename To_type,
           bool Packed = false,
 #endif
           typename Engine, typename Layout>
-inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor) {
+inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor,
+                                   uint32_t lane = get_lane_id()) {
     using From_type = typename Engine::value_type;
     constexpr int numel = decltype(size(tensor))::value;
     NumericArrayConverterPPU<To_type, From_type, numel> convert_op;
@@ -277,7 +281,7 @@ inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor) {
         static_assert(numel == 8 || numel == 16);
         if constexpr (numel == 8) {
             auto frag = convert_op.template convert<true>(
-                *reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
+                *reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()), lane);
             return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
         } else {
             cutlass::Array<To_type, numel> frag;
@@ -285,14 +289,15 @@ inline __device__ auto convert_acc(Tensor<Engine, Layout> const &tensor) {
             for (int i = 0; i < numel / 8; ++i) {
                 reinterpret_cast<cutlass::Array<To_type, 8> *>(&frag)[i] =
                     NumericArrayConverterPPU<To_type, From_type, 8>{}.template convert<true>(
-                        reinterpret_cast<const cutlass::Array<From_type, 8> *>(tensor.data())[i]);
+                        reinterpret_cast<const cutlass::Array<From_type, 8> *>(tensor.data())[i], lane);
             }
             return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
         }
     } else
 #endif
     {
-        auto frag = convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
+        auto frag = convert_op.convert(
+            *reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()), lane);
         return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
     }
 }
@@ -438,7 +443,7 @@ template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
          int PrefetchB=1,
 #endif
 #ifdef USE_PPU
-         bool PrefetchSerpentine=false,
+         bool PrefetchAB=false, bool Serpentine=PrefetchAB,
 #endif
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
@@ -470,14 +475,14 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
         }
 #endif
-        if constexpr (PrefetchSerpentine) {
+        if constexpr (PrefetchAB) {
             static_assert(!A_in_regs && !B_in_regs && !SwapAB);
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
             cute::copy(smem_tiled_copy_A, tCsA(_, _, _0{}), tCrA_copy_view(_, _, _0{}));
         }
         #pragma unroll
         for (int i = 0; i < size<2>(tCrA); ++i) {
-            if constexpr (PrefetchSerpentine) {
+            if constexpr (PrefetchAB) {
                 if (i + 1 < size<2>(tCrA)) {
                     cute::copy(smem_tiled_copy_A, tCsA(_, _, i + 1), tCrA_copy_view(_, _, i + 1));
                     cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
@@ -504,12 +509,12 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             if constexpr (PrefetchB == 2) { __ppu_sched_bound(); }
 #endif
-            if constexpr (PrefetchSerpentine) {
+            if constexpr (PrefetchAB) {
                 __ppu_sched_bound();
                 for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
                     for_each(make_int_sequence<decltype(size<2>(acc))::value>{}, [&](auto n) {
                         // Alternate direction across rows to reuse the last B fragment.
-                        constexpr int col = (decltype(m)::value % 2)
+                        constexpr int col = Serpentine && (decltype(m)::value % 2)
                             ? decltype(size<2>(acc))::value - 1 - decltype(n)::value : decltype(n)::value;
                         cute::gemm(tiled_mma, tCrA(_, m, i), tCrB(_, Int<col>{}, i), acc(_, m, Int<col>{}));
                     });
@@ -596,7 +601,11 @@ CUTLASS_DEVICE void gemm_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tensor2 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template<typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+template<
+#ifdef USE_PPU
+         bool ColumnStripe=false, bool PrefetchB=false,
+#endif
+         typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
          typename TiledMma, typename TiledCopy, typename ThrCopy>
 CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor3 const& tCsB,
                                  TiledMma tiled_mma, TiledCopy smem_tiled_copy_B,
@@ -607,12 +616,40 @@ CUTLASS_DEVICE void gemm_rs_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Ten
     Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
     CUTE_STATIC_ASSERT_V(size<1>(tCsB) == size<1>(tCrB_copy_view));            // N
 #ifdef USE_PPU
+    if constexpr (PrefetchB) {
+        static_assert(!ColumnStripe);
+        cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
+        #pragma unroll
+        for (int i = 0; i < size<2>(tCrA); ++i) {
+            if (i + 1 < size<2>(tCrA)) {
+                cute::copy(smem_tiled_copy_B, tCsB(_, _, i + 1), tCrB_copy_view(_, _, i + 1));
+            }
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    } else {
     #pragma hggc mmatiestrictly
     {
     #pragma unroll
     for (int i = 0; i < size<2>(tCrA); ++i) {
-        cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
-        cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        if constexpr (ColumnStripe) {
+            // Consume the V columns covered by each shared-memory copy together.
+            constexpr int copies = decltype(size<1>(tCrB_copy_view))::value;
+            constexpr int columns = decltype(size<2>(acc))::value;
+            static_assert(columns % copies == 0);
+            for_each(make_int_sequence<copies>{}, [&](auto group) {
+                cute::copy(smem_tiled_copy_B, tCsB(_, group, i), tCrB_copy_view(_, group, i));
+                for_each(make_int_sequence<columns / copies>{}, [&](auto part) {
+                    constexpr int col = decltype(group)::value * (columns / copies) + decltype(part)::value;
+                    for_each(make_int_sequence<decltype(size<1>(acc))::value>{}, [&](auto m) {
+                        cute::gemm(tiled_mma, tCrA(_, m, i), tCrB(_, Int<col>{}, i), acc(_, m, Int<col>{}));
+                    });
+                });
+            });
+        } else {
+            cute::copy(smem_tiled_copy_B, tCsB(_, _, i), tCrB_copy_view(_, _, i));
+            cute::gemm(tiled_mma, tCrA(_, _, i), tCrB(_, _, i), acc);
+        }
+    }
     }
     }
 #else
@@ -1226,27 +1263,176 @@ CUTLASS_DEVICE void gemm_rs_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tenso
 //          Device-verified byte-for-byte identical to the TSM pair
 //          (hopper/test_tsm_trans_semantics.cu phase 5, all four tiles).
 //          The byte_perm assembly + per-atom MMA emission below is shared.
+template<bool ZeroC, class A>
+CUTLASS_DEVICE void pv_rowsum_mma(A const &a, float (&c)[4], uint32_t one8, float zero) {
+    auto aa = cute::recast<uint32_t>(a);
+    static_assert(decltype(cute::size(aa))::value == 4);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    if constexpr (ZeroC) {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%8}, {%9,%9,%9,%9};\n"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(aa(0)), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(one8), "f"(zero));
+    } else {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%8}, {%0,%1,%2,%3};\n"
+            : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+            : "r"(aa(0)), "r"(aa(1)), "r"(aa(2)), "r"(aa(3)), "r"(one8));
+    }
+#else
+    assert(false && "PV row-sum column requires PPU0015");
+#endif
+}
+
 #ifdef USE_PPU
 template<int kBlockN, int kHeadDimV, int kBlockKGmem,
-         bool UseTsmLd, typename SmemLayoutVRaw,
+         bool UseTsmLd, bool WithRowSum, typename SmemLayoutVRaw,
+         bool QsaFp32Promo = false, bool SixHead = false, bool IsFirst = false,
          typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
 CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_vdirect(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB,
-                                                void *smem_v, int stage, TiledMma tiled_mma) {
+                                                void *smem_v, int stage, TiledMma tiled_mma,
+                                                float (*lacc)[4]) {
     static_assert(kBlockN % 32 == 0 && kHeadDimV % 32 == 0 && kHeadDimV % kBlockKGmem == 0);
-    static_assert(decltype(size<1>(tCrB))::value == kHeadDimV / 16, "tCrB MMA_N mismatch");
-    static_assert(decltype(size<2>(tCrB))::value == kBlockN / 32, "tCrB MMA_K mismatch");
     static_assert(decltype(size<2>(tCrA))::value == kBlockN / 32, "tCrA MMA_K mismatch");
-    // b16 element view of the raw sV cube: CUBE_W in b16 units = kBlockKGmem/2.
-    using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, kBlockN, kBlockKGmem / 2,
-                                            true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
     constexpr int MMA_K = kBlockN / 32;
+    constexpr int MMA_N = kHeadDimV / 16;
     constexpr int MMA_NP = kHeadDimV / 32;  // n-tiles processed in pairs
-    Tensor tCrB32 = cute::recast<uint32_t>(tCrB);
-    CUTE_STATIC_ASSERT_V(size<0>(tCrB32) == Int<4>{});
     // Raw b8 view of sV for the LDSM_T path (type-identical to SmemLayoutV in
     // the paged non-AIU FP8 instantiation this path is compiled for).
     Tensor sVraw = make_tensor(make_smem_ptr(reinterpret_cast<uint8_t const*>(smem_v)), SmemLayoutVRaw{});
     const int lane = threadIdx.x % 32;
+    if constexpr (QsaFp32Promo) {
+#ifdef FLASHATTENTION_QSA_FP8
+        static_assert(!UseTsmLd, "QSA FP8 uses LDSM_T on swizzled raw sV");
+        Tensor tCrA32 = cute::recast<uint32_t>(tCrA);
+        if constexpr (MMA_K == 2) {
+            #pragma unroll
+            for (int mn = 0; mn < MMA_N; ++mn) {
+                const int j = 16 * mn;
+                #pragma unroll
+                for (int m = 0; m < size<1>(acc); ++m) {
+                    auto cp = acc(_, m, mn);
+                    uint32_t ld[4];
+                    cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(lane, j, stage)),
+                                                 ld[0], ld[1], ld[2], ld[3]);
+                    if constexpr (IsFirst) {
+                        qsa_fp8_mma_zero_c_u32(tCrA32(0, m, 0), tCrA32(1, m, 0), tCrA32(2, m, 0), tCrA32(3, m, 0),
+                            __byte_perm(ld[0], ld[1], 0x6420u), __byte_perm(ld[2], ld[3], 0x6420u),
+                            __byte_perm(ld[0], ld[1], 0x7531u), __byte_perm(ld[2], ld[3], 0x7531u),
+                            cp);
+                        cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(32 + lane, j, stage)),
+                                                     ld[0], ld[1], ld[2], ld[3]);
+                        qsa_fp8_mma_accum_c_u32(tCrA32(0, m, 1), tCrA32(1, m, 1), tCrA32(2, m, 1), tCrA32(3, m, 1),
+                            __byte_perm(ld[0], ld[1], 0x6420u), __byte_perm(ld[2], ld[3], 0x6420u),
+                            __byte_perm(ld[0], ld[1], 0x7531u), __byte_perm(ld[2], ld[3], 0x7531u),
+                            cp);
+                        if constexpr (SixHead) {
+                            cp(2) = 0.f; cp(3) = 0.f; cp(6) = 0.f; cp(7) = 0.f;
+                        }
+                    } else {
+                        float tile_acc[8];
+                        qsa_fp8_mma_zero_u32(tCrA32(0, m, 0), tCrA32(1, m, 0), tCrA32(2, m, 0), tCrA32(3, m, 0),
+                            __byte_perm(ld[0], ld[1], 0x6420u), __byte_perm(ld[2], ld[3], 0x6420u),
+                            __byte_perm(ld[0], ld[1], 0x7531u), __byte_perm(ld[2], ld[3], 0x7531u),
+                            tile_acc);
+                        cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(32 + lane, j, stage)),
+                                                     ld[0], ld[1], ld[2], ld[3]);
+                        if constexpr (SixHead) {
+                            qsa_fp8_mma_accum_fp32_add_sixhead_u32(
+                                tCrA32(0, m, 1), tCrA32(1, m, 1), tCrA32(2, m, 1), tCrA32(3, m, 1),
+                                __byte_perm(ld[0], ld[1], 0x6420u), __byte_perm(ld[2], ld[3], 0x6420u),
+                                __byte_perm(ld[0], ld[1], 0x7531u), __byte_perm(ld[2], ld[3], 0x7531u),
+                                tile_acc, cp);
+                        } else {
+                            qsa_fp8_mma_accum_fp32_add_u32(
+                                tCrA32(0, m, 1), tCrA32(1, m, 1), tCrA32(2, m, 1), tCrA32(3, m, 1),
+                                __byte_perm(ld[0], ld[1], 0x6420u), __byte_perm(ld[2], ld[3], 0x6420u),
+                                __byte_perm(ld[0], ld[1], 0x7531u), __byte_perm(ld[2], ld[3], 0x7531u),
+                                tile_acc, cp);
+                        }
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int mk = 0; mk < MMA_K; ++mk) {
+                #pragma unroll
+                for (int mn = 0; mn < MMA_N; ++mn) {
+                    const int j = 16 * mn;
+                    const int kv0 = 32 * mk;
+                    uint32_t ld[4];
+                    cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(kv0 + lane, j, stage)),
+                                                 ld[0], ld[1], ld[2], ld[3]);
+                    uint32_t const b0 = __byte_perm(ld[0], ld[1], 0x6420u);
+                    uint32_t const b1 = __byte_perm(ld[2], ld[3], 0x6420u);
+                    uint32_t const b2 = __byte_perm(ld[0], ld[1], 0x7531u);
+                    uint32_t const b3 = __byte_perm(ld[2], ld[3], 0x7531u);
+                    #pragma unroll
+                    for (int m = 0; m < size<1>(acc); ++m) {
+                        auto cp = acc(_, m, mn);
+                        if constexpr (IsFirst && MMA_K == 1) {
+                            qsa_fp8_mma_zero_c_u32(tCrA32(0, m, mk), tCrA32(1, m, mk), tCrA32(2, m, mk), tCrA32(3, m, mk),
+                                                   b0, b1, b2, b3, cp);
+                            if constexpr (SixHead) {
+                                cp(2) = 0.f; cp(3) = 0.f; cp(6) = 0.f; cp(7) = 0.f;
+                            }
+                        } else {
+                            float tile_acc[8];
+                            qsa_fp8_mma_zero_u32(tCrA32(0, m, mk), tCrA32(1, m, mk), tCrA32(2, m, mk), tCrA32(3, m, mk),
+                                                 b0, b1, b2, b3, tile_acc);
+                            if constexpr (SixHead) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+                                asm volatile("ppu.add.f32 %0, %0, %1;\n" : "+f"(cp(0)) : "f"(tile_acc[0]));
+                                asm volatile("ppu.add.f32 %0, %0, %1;\n" : "+f"(cp(1)) : "f"(tile_acc[1]));
+                                asm volatile("ppu.add.f32 %0, %0, %1;\n" : "+f"(cp(4)) : "f"(tile_acc[4]));
+                                asm volatile("ppu.add.f32 %0, %0, %1;\n" : "+f"(cp(5)) : "f"(tile_acc[5]));
+#else
+                                cp(0) += tile_acc[0]; cp(1) += tile_acc[1];
+                                cp(4) += tile_acc[4]; cp(5) += tile_acc[5];
+#endif
+                            } else {
+                                #pragma unroll
+                                for (int i = 0; i < 8; ++i) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+                                    asm volatile("ppu.add.f32 %0, %0, %1;\n" : "+f"(cp(i)) : "f"(tile_acc[i]));
+#else
+                                    cp(i) += tile_acc[i];
+#endif
+                                }
+                            }
+                        }
+                    }
+                    if ((mn & 3) == 3) { __ppu_sched_bound(); }
+                }
+            }
+        }
+#endif
+    } else {
+    static_assert(decltype(size<1>(tCrB))::value == kHeadDimV / 16, "tCrB MMA_N mismatch");
+    static_assert(decltype(size<2>(tCrB))::value == kBlockN / 32, "tCrB MMA_K mismatch");
+    // b16 element view of the raw sV cube: CUBE_W in b16 units = kBlockKGmem/2.
+    using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, kBlockN, kBlockKGmem / 2,
+                                            true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
+    Tensor tCrB32 = cute::recast<uint32_t>(tCrB);
+    CUTE_STATIC_ASSERT_V(size<0>(tCrB32) == Int<4>{});
+    if constexpr (WithRowSum) {
+        constexpr int MMA_M = decltype(size<1>(acc))::value;
+        const uint32_t one8 = 0x38383838u;  // e4m3 1.0 in all four bytes
+        const float zero = 0.f;
+        #pragma unroll
+        for (int m = 0; m < MMA_M; ++m) {
+            flash::pv_rowsum_mma</*ZeroC=*/true>(tCrA(_, m, _0{}), lacc[m], one8, zero);
+        }
+        #pragma unroll
+        for (int mk = 1; mk < MMA_K; ++mk) {
+            #pragma unroll
+            for (int m = 0; m < MMA_M; ++m) {
+                flash::pv_rowsum_mma</*ZeroC=*/false>(tCrA(_, m, mk), lacc[m], one8, zero);
+            }
+        }
+    }
     #pragma hggc mmatiestrictly
     {
     #pragma unroll
@@ -1294,6 +1480,7 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_vdirect(Tensor0 &acc, Tensor1 &tCrA, Ten
                 }
             }
         }
+    }
     }
     }
 }
@@ -1381,7 +1568,7 @@ CUTLASS_DEVICE void write_scale_to_smem(char* scale_base, float scale0, float sc
 // (m = p + 8*v1, n = 2q + v0 + 8*v2); after convert_layout_acc_rowcol the row
 // mode is (v1, MMA_M), so flat row index mi = v1 + 2*m_atom covers
 // row = 16*m_atom + p + 8*v1.
-template<typename Tensor0>
+template<bool SkipUnity=false, typename Tensor0>
 CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
     const int lane = threadIdx.x % 32;
     const int p = lane / 4;
@@ -1399,6 +1586,12 @@ CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
         scales[mi] = scale_smem[16 * m_atom + p + 8 * v1];
     }
     // Step 2: pure register multiplies, no TSM dependency.
+    if constexpr (SkipUnity) {
+        bool skip = true;
+        #pragma unroll
+        for (int mi = 0; mi < kNRows; ++mi) { skip &= (scales[mi] == 1.f); }
+        if (skip) { return; }
+    }
     #pragma unroll
     for (int mi = 0; mi < kNRows; ++mi) {
         #pragma unroll
@@ -1421,8 +1614,133 @@ CUTLASS_DEVICE void rescale_o_nsplit(Tensor0 &acc_o, const float* scale_smem) {
 // loop stays outermost so every (m, n) accumulator sees ascending k, and the
 // A loads are batched per mk (MMA_M*4 u32 live) instead of whole-tile to cap
 // register pressure (fp8_pv_nsplit_design.md §6).
+// Ping-pong double-buffered per-N64 FP32 promotion for Fp8MaskedCausalM64 (0 B stack, 0 v.lop3).
 template<int kBlockM, int kBlockN, int kHeadDimV, int kBlockKGmem, int kNWarps,
          bool UseTsmLd, typename SmemLayoutVRaw,
+         typename Tensor0, typename TiledMma, typename RefillV = cute::tuple<>>
+CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit_fp32(Tensor0 &acc, const void *smem_p, void *smem_v,
+                                                    int stage, int warp_idx, TiledMma tiled_mma,
+                                                    RefillV const& refill_v = {}) {
+    static_assert(kBlockM % 16 == 0 && kBlockN % 32 == 0 && kHeadDimV % 32 == 0 && kHeadDimV % kBlockKGmem == 0);
+    static_assert(kHeadDimV % kNWarps == 0);
+    constexpr int COLS_PER_WARP = kHeadDimV / kNWarps;
+    static_assert(COLS_PER_WARP % 32 == 0, "B is processed in n-tile pairs");
+    constexpr int MMA_M = kBlockM / 16;
+    constexpr int MMA_N = COLS_PER_WARP / 16;
+    constexpr int MMA_K = kBlockN / 32;
+    constexpr int MMA_NP = COLS_PER_WARP / 32;
+    static_assert(MMA_K == 2, "Per-N64 FP32 promotion requires kBlockN == 64");
+    static_assert(decltype(size<0>(acc))::value == 8, "acc atom C fragment size mismatch");
+    static_assert(decltype(size<1>(acc))::value == MMA_M, "acc MMA_M mismatch");
+    static_assert(decltype(size<2>(acc))::value == MMA_N, "acc MMA_N mismatch");
+    using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, kBlockN, kBlockKGmem / 2,
+                                            true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
+    const int lane = threadIdx.x % 32;
+    const uint8_t* p_base = reinterpret_cast<const uint8_t*>(smem_p);
+    auto load_v_np = [&](int np, void* v_ptr, uint32_t rA[MMA_K][4], uint32_t rB[MMA_K][4]) {
+        const int j0 = warp_idx * COLS_PER_WARP + 32 * np;
+        #pragma unroll
+        for (int mk = 0; mk < MMA_K; ++mk) {
+            if constexpr (UseTsmLd) {
+                const int cube = j0 / kBlockKGmem;
+                const int wcoord = (j0 % kBlockKGmem) / 2;
+                TsmOp::copy(rA[mk], v_ptr, /*coord_h=*/32 * mk,      /*coord_w=*/wcoord, cube, stage);
+                TsmOp::copy(rB[mk], v_ptr, /*coord_h=*/32 * mk + 16, /*coord_w=*/wcoord, cube, stage);
+            } else {
+                Tensor sVraw = make_tensor(make_smem_ptr(reinterpret_cast<uint8_t const*>(v_ptr)), SmemLayoutVRaw{});
+                const int kv0 = 32 * mk;
+                uint32_t ldA[4], ldB[4];
+                const uint8_t* addrA = &sVraw(kv0 + lane, j0,      stage);
+                const uint8_t* addrB = &sVraw(kv0 + lane, j0 + 16, stage);
+                cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(addrA),
+                                             ldA[0], ldA[1], ldA[2], ldA[3]);
+                cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(addrB),
+                                             ldB[0], ldB[1], ldB[2], ldB[3]);
+                rA[mk][0] = ldA[0]; rA[mk][1] = ldA[1];
+                rA[mk][2] = ldB[0]; rA[mk][3] = ldB[1];
+                rB[mk][0] = ldA[2]; rB[mk][1] = ldA[3];
+                rB[mk][2] = ldB[2]; rB[mk][3] = ldB[3];
+            }
+        }
+    };
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+    float buf[2][8];
+    auto issue_k0 = [&](int bi, uint4 const& a0, uint32_t const (&b)[4]) {
+        asm volatile(
+            "{\n.reg .f32 z;\nppu.mov.f32 z, 0f00000000;\n"
+            "ppu.tc02.mma.sync.aligned.m16n16k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, "
+            "{%8,%9,%10,%11}, {%12,%13,%14,%15}, {z,z,z,z,z,z,z,z};\n}\n"
+            : "=f"(buf[bi][0]),"=f"(buf[bi][1]),"=f"(buf[bi][2]),"=f"(buf[bi][3]),
+              "=f"(buf[bi][4]),"=f"(buf[bi][5]),"=f"(buf[bi][6]),"=f"(buf[bi][7])
+            : "r"(a0.x),"r"(a0.y),"r"(a0.z),"r"(a0.w),
+              "r"(b[0]),"r"(b[1]),"r"(b[2]),"r"(b[3]));
+    };
+    auto issue_k1 = [&](int bi, uint4 const& a1, uint32_t const (&b)[4]) {
+        asm volatile(
+            "ppu.tc02.mma.sync.aligned.m16n16k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, "
+            "{%8,%9,%10,%11}, {%12,%13,%14,%15}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+            : "+f"(buf[bi][0]),"+f"(buf[bi][1]),"+f"(buf[bi][2]),"+f"(buf[bi][3]),
+              "+f"(buf[bi][4]),"+f"(buf[bi][5]),"+f"(buf[bi][6]),"+f"(buf[bi][7])
+            : "r"(a1.x),"r"(a1.y),"r"(a1.z),"r"(a1.w),
+              "r"(b[0]),"r"(b[1]),"r"(b[2]),"r"(b[3]));
+    };
+    auto add_buf = [&](int bi, int m, int n, int i) {
+        asm volatile(
+            "ppu.add.rtte.f32 %0,%0,%4; ppu.add.rtte.f32 %1,%1,%5;\n"
+            "ppu.add.rtte.f32 %2,%2,%6; ppu.add.rtte.f32 %3,%3,%7;\n"
+            : "+f"(acc(i,m,n)), "+f"(acc(i+1,m,n)), "+f"(acc(i+2,m,n)), "+f"(acc(i+3,m,n))
+            : "f"(buf[bi][i]), "f"(buf[bi][i+1]), "f"(buf[bi][i+2]), "f"(buf[bi][i+3]));
+    };
+    #pragma hggc mmatiestrictly
+    {
+    uint32_t b32[MMA_N][MMA_K][4];
+    auto load_v_pair = [&](int np) {
+        uint32_t rA[MMA_K][4], rB[MMA_K][4];
+        load_v_np(np, smem_v, rA, rB);
+        #pragma unroll
+        for (int mk = 0; mk < MMA_K; ++mk) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                int const n = 2 * np + h;
+                b32[n][mk][0] = __byte_perm(rA[mk][2 * h + 0], rA[mk][2 * h + 1], 0x6420u);
+                b32[n][mk][1] = __byte_perm(rB[mk][2 * h + 0], rB[mk][2 * h + 1], 0x6420u);
+                b32[n][mk][2] = __byte_perm(rA[mk][2 * h + 0], rA[mk][2 * h + 1], 0x7531u);
+                b32[n][mk][3] = __byte_perm(rB[mk][2 * h + 0], rB[mk][2 * h + 1], 0x7531u);
+            }
+        }
+    };
+    static_assert(MMA_NP == 2);
+    load_v_pair(0);
+    int prev_m = -1, prev_mn = -1;
+    int step = 0;
+    #pragma unroll
+    for (int m = 0; m < MMA_M; ++m) {
+        const uint4 a0 = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + 0) * 512 + lane * 16);
+        const uint4 a1 = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + 1) * 512 + lane * 16);
+        #pragma unroll
+        for (int n = 0; n < MMA_N; ++n) {
+            const int cur = step & 1;
+            issue_k0(cur, a0, b32[n][0]);
+            if (step > 0) { add_buf(cur ^ 1, prev_m, prev_mn, 0); }
+            issue_k1(cur, a1, b32[n][1]);
+            if (step == 0) {
+                load_v_pair(1);
+                if constexpr (!std::is_same_v<RefillV, cute::tuple<>>) { refill_v(); }
+            } else { add_buf(cur ^ 1, prev_m, prev_mn, 4); }
+            prev_m = m; prev_mn = n;
+            ++step;
+        }
+    }
+    add_buf((step - 1) & 1, prev_m, prev_mn, 0);
+    add_buf((step - 1) & 1, prev_m, prev_mn, 4);
+    }
+#else
+    (void)acc; (void)smem_p; (void)smem_v; (void)stage; (void)warp_idx; (void)tiled_mma; (void)load_v_np; (void)p_base;
+#endif
+}
+
+template<int kBlockM, int kBlockN, int kHeadDimV, int kBlockKGmem, int kNWarps,
+         bool UseTsmLd, typename SmemLayoutVRaw, bool QsaFp32Promo = false, bool IsFirst = false,
          typename Tensor0, typename TiledMma>
 CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p, void *smem_v,
                                                int stage, int warp_idx, TiledMma tiled_mma) {
@@ -1438,15 +1756,95 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p,
     static_assert(decltype(size<1>(acc))::value == MMA_M, "acc MMA_M mismatch");
     static_assert(decltype(size<2>(acc))::value == MMA_N, "acc MMA_N mismatch");
     using Element = cutlass::float_e4m3_t;
-    // b16 element view of the raw sV cube: CUBE_W in b16 units = kBlockKGmem/2.
-    using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, kBlockN, kBlockKGmem / 2,
-                                            true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
     const int lane = threadIdx.x % 32;
     const uint8_t* p_base = reinterpret_cast<const uint8_t*>(smem_p);
     Tensor sVraw = make_tensor(make_smem_ptr(reinterpret_cast<uint8_t const*>(smem_v)), SmemLayoutVRaw{});
+    if constexpr (QsaFp32Promo) {
+#ifdef FLASHATTENTION_QSA_FP8
+        static_assert(!UseTsmLd, "QSA FP8 N-split uses LDSM_T on swizzled raw sV");
+        uint4 p_reg[MMA_M][MMA_K];
+        #pragma unroll
+        for (int mk = 0; mk < MMA_K; ++mk) {
+            #pragma unroll
+            for (int m = 0; m < MMA_M; ++m) {
+                p_reg[m][mk] = *reinterpret_cast<const uint4*>(p_base + (m * MMA_K + mk) * 512 + lane * 16);
+            }
+        }
+        if constexpr (MMA_K == 2) {
+            #pragma unroll
+            for (int mn = 0; mn < MMA_N; ++mn) {
+                const int j = warp_idx * COLS_PER_WARP + 16 * mn;
+                uint32_t ld[4];
+                cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(lane, j, stage)),
+                                             ld[0], ld[1], ld[2], ld[3]);
+                uint32_t const b0_0 = __byte_perm(ld[0], ld[1], 0x6420u);
+                uint32_t const b0_1 = __byte_perm(ld[2], ld[3], 0x6420u);
+                uint32_t const b0_2 = __byte_perm(ld[0], ld[1], 0x7531u);
+                uint32_t const b0_3 = __byte_perm(ld[2], ld[3], 0x7531u);
+                cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(32 + lane, j, stage)),
+                                             ld[0], ld[1], ld[2], ld[3]);
+                uint32_t const b1_0 = __byte_perm(ld[0], ld[1], 0x6420u);
+                uint32_t const b1_1 = __byte_perm(ld[2], ld[3], 0x6420u);
+                uint32_t const b1_2 = __byte_perm(ld[0], ld[1], 0x7531u);
+                uint32_t const b1_3 = __byte_perm(ld[2], ld[3], 0x7531u);
+                #pragma unroll
+                for (int m = 0; m < MMA_M; ++m) {
+                    auto cp = acc(_, m, mn);
+                    if constexpr (IsFirst) {
+                        qsa_fp8_mma_zero_c_u32(p_reg[m][0].x, p_reg[m][0].y, p_reg[m][0].z, p_reg[m][0].w,
+                                               b0_0, b0_1, b0_2, b0_3, cp);
+                        qsa_fp8_mma_accum_c_u32(p_reg[m][1].x, p_reg[m][1].y, p_reg[m][1].z, p_reg[m][1].w,
+                                                b1_0, b1_1, b1_2, b1_3, cp);
+                    } else {
+                        float tile_acc[8];
+                        qsa_fp8_mma_zero_u32(p_reg[m][0].x, p_reg[m][0].y, p_reg[m][0].z, p_reg[m][0].w,
+                                             b0_0, b0_1, b0_2, b0_3, tile_acc);
+                        qsa_fp8_mma_accum_fp32_add_u32(p_reg[m][1].x, p_reg[m][1].y, p_reg[m][1].z, p_reg[m][1].w,
+                                                       b1_0, b1_1, b1_2, b1_3, tile_acc, cp);
+                    }
+                }
+                __ppu_sched_bound();
+            }
+        } else {
+            #pragma unroll
+            for (int mk = 0; mk < MMA_K; ++mk) {
+                #pragma unroll
+                for (int mn = 0; mn < MMA_N; ++mn) {
+                    const int j = warp_idx * COLS_PER_WARP + 16 * mn;
+                    const int kv0 = 32 * mk;
+                    uint32_t ld[4];
+                    cute::PPU_U16x8_LDSM_T::copy(*reinterpret_cast<cute::uint128_t const*>(&sVraw(kv0 + lane, j, stage)),
+                                                 ld[0], ld[1], ld[2], ld[3]);
+                    uint32_t const b0 = __byte_perm(ld[0], ld[1], 0x6420u);
+                    uint32_t const b1 = __byte_perm(ld[2], ld[3], 0x6420u);
+                    uint32_t const b2 = __byte_perm(ld[0], ld[1], 0x7531u);
+                    uint32_t const b3 = __byte_perm(ld[2], ld[3], 0x7531u);
+                    #pragma unroll
+                    for (int m = 0; m < MMA_M; ++m) {
+                        auto cp = acc(_, m, mn);
+                        if constexpr (IsFirst && MMA_K == 1) {
+                            qsa_fp8_mma_zero_c_u32(p_reg[m][mk].x, p_reg[m][mk].y, p_reg[m][mk].z, p_reg[m][mk].w,
+                                                   b0, b1, b2, b3, cp);
+                        } else {
+                            float tile_acc[8];
+                            qsa_fp8_mma_zero_u32(p_reg[m][mk].x, p_reg[m][mk].y, p_reg[m][mk].z, p_reg[m][mk].w,
+                                                 b0, b1, b2, b3, tile_acc);
+                            #pragma unroll
+                            for (int i = 0; i < 8; ++i) { cp(i) += tile_acc[i]; }
+                        }
+                    }
+                    __ppu_sched_bound();
+                }
+            }
+        }
+#endif
+    } else {
     Tensor tCrA = make_tensor<Element>(Shape<Shape<_4, _2, _2>, Int<MMA_M>, Int<MMA_K>>{});
-    Tensor tCrB = make_tensor<Element>(Shape<Shape<_4, _2, _2>, Int<MMA_N>, Int<MMA_K>>{});
     Tensor tCrA32 = recast<uint32_t>(tCrA);
+    // b16 element view of the raw sV cube: CUBE_W in b16 units = kBlockKGmem/2.
+    using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, kBlockN, kBlockKGmem / 2,
+                                            true /*Swap*/, true /*Trans*/, kHeadDimV / kBlockKGmem>;
+    Tensor tCrB = make_tensor<Element>(Shape<Shape<_4, _2, _2>, Int<MMA_N>, Int<MMA_K>>{});
     Tensor tCrB32 = recast<uint32_t>(tCrB);
     #pragma hggc mmatiestrictly
     {
@@ -1511,6 +1909,7 @@ CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_nsplit(Tensor0 &acc, const void *smem_p,
                 }
             }
         }
+    }
     }
     }
 }

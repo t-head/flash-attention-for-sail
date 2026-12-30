@@ -123,6 +123,17 @@ inline bool should_use_decoupled_pipeline(Flash_fwd_params const& p) {
 
 namespace flash {
 
+// A separate scheduler type gives the long R1 grid its own device instance.
+// Grid dimensions, storage and launch checks are shared with the regular path.
+struct R1Group64Scheduler : SingleTileScheduler<true, false, false, 64> {
+    using SingleTileScheduler::SingleTileScheduler;
+};
+
+// Use a separate three-wave instance for grids with at least 117 slots.
+struct R1Group64Scheduler117 : R1Group64Scheduler {
+    using R1Group64Scheduler::R1Group64Scheduler;
+};
+
 // In 8:1 GQA each 64-row packed Q tile spans eight tokens. Sequence b
 // starts at floor(cu[b] / 8) + b. These starts are strictly increasing
 // even with empty sequences. The extra slot covers a partial last tile.
@@ -173,6 +184,8 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
 #ifdef FLASHATTENTION_D256_FWD_IMPL
           , bool D256Training = false
           , bool D256SingleKV = false
+          , bool R1Group64 = false
+          , bool R1ThreeWaves = false
 #endif
           >
 #else
@@ -204,12 +217,19 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr bool DenseCausalM64 = !Is_QSA && !UseDecoupled && Arch == 89 && Is_causal && Varlen
         && !PagedKVNonTMA && !PagedKVAiu && !Split && QsaConfig::SingleTile
         && QsaConfig::M == 64 && QsaConfig::N == 32 && QsaConfig::TsmQ && QsaConfig::TsmKV;
+    static constexpr bool Fp8UnionM64 = !Is_QSA && !UseDecoupled && Arch == 89 && Varlen
+        && (cute::is_same_v<Element, cutlass::float_e4m3_t> || cute::is_same_v<Element, cutlass::float_e5m2_t>)
+        && !PagedKVNonTMA && !PagedKVAiu && !Split && QsaConfig::SingleTile
+        && QsaConfig::M == 64 && QsaConfig::N == 64 && QsaConfig::Warps == 4 && QsaConfig::Stages == 2;
+    static constexpr bool QsaCausalM64 = DenseCausalM64 || (Fp8UnionM64 && Is_causal);
 #else
     static constexpr bool DenseCausalM64 = false;
+    static constexpr bool Fp8UnionM64 = false;
+    static constexpr bool QsaCausalM64 = false;
 #endif
-    static_assert(!QsaConfig::M || ((Is_QSA || DenseCausalM64) && kHeadDim == 256
+    static_assert(!QsaConfig::M || ((Is_QSA || QsaCausalM64 || Fp8UnionM64) && kHeadDim == 256
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
-                  "Explicit tiles require packed hdim256 QSA or contiguous causal M64");
+                  "Explicit tiles require packed hdim256 QSA or contiguous causal/union M64");
 #endif
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
@@ -242,10 +262,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
 #ifdef FLASHATTENTION_D256_FWD_IMPL
         if constexpr (D256Training && !PackGQA) {
-            static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256 && ClusterM == 1
+            static_assert(Arch == 89 && ClusterM == 1
+                && ((kHeadDim == 256 && kHeadDimV == 256) || (kHeadDim == 192 && kHeadDimV == 128))
                 && (Is_causal || !Varlen)
                 && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
-            return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
+            return std::tuple<int, int, int, int, bool>{64, kHeadDim == 192 ? 112 : 48, 4, 1, true};
         } else
 #endif
         if constexpr (WideQ) {
@@ -399,7 +420,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
             flash::QsaSingleTileScheduler<Varlen, Split,
                 QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
-            std::conditional_t<(UseDecoupled || DenseCausalM64) && QsaConfig::SingleTile && Varlen,
+            std::conditional_t<(UseDecoupled || QsaCausalM64 || Fp8UnionM64) && QsaConfig::SingleTile && Varlen,
                 flash::QsaRunTileScheduler<kBlockM, Is_causal, true>,
                 std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>;
     using RegularAttnKernel = std::conditional_t<
@@ -415,9 +436,14 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
 #ifdef FLASHATTENTION_D256_FWD_IMPL
     using PackedScheduler = std::conditional_t<Varlen, flash::D256PackedGQAScheduler, SchedulerSingleTile>;
+    static_assert(!R1Group64 || (D256Training && !D256SingleKV && !PackGQA && !Split
+                  && Varlen && Is_causal && kHeadDim == 192 && kHeadDimV == 128 && kBlockM == 64));
+    static_assert(!R1ThreeWaves || R1Group64);
+    using GroupScheduler = std::conditional_t<R1ThreeWaves, flash::R1Group64Scheduler117, flash::R1Group64Scheduler>;
+    using TeamScheduler = std::conditional_t<R1Group64, GroupScheduler, SchedulerSingleTile>;
     using D256Kernel = std::conditional_t<PackGQA,
         flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, PackedScheduler>,
-        flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256SingleKV>>;
+        flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, TeamScheduler, D256SingleKV>>;
     using DefaultKernel = std::conditional_t<D256Training, flash::enable_sm89<D256Kernel>, RegularAttnKernel>;
 #else
     using DefaultKernel = RegularAttnKernel;
@@ -635,7 +661,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             CHECK_CUDA(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
         }
 #ifdef USE_PPU
-        if constexpr (DenseCausalM64) {
+        if constexpr (DenseCausalM64 || Fp8UnionM64) {
             // The scheduler applies its own four-CTA cap to the raw SM count.
             static_assert(AttnKernel::MaxThreadsPerBlock == 128 && AttnKernel::SharedStorageSize == 64 * 1024);
             grid_dims = Scheduler::get_grid_shape(kernel_params.scheduler, kernel_params.hw_info.cu_count);
