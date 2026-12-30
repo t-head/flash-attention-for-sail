@@ -1,5 +1,8 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
 #include "qsa/dispatch.h"
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+#define FLASHATTENTION_QSA_FAST_TU
+#endif
 // Without a separate FP8 translation unit this file instantiates Group4Prefix below.
 #if !defined(FLASHATTENTION_QSA_FP8) && FLASHATTENTION_ENABLE_DECOUPLED
 #define FLASHATTENTION_QSA_GROUP4_FAST
