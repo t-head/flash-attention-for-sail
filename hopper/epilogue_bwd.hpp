@@ -53,6 +53,7 @@ struct CollectiveEpilogueBwd {
     using ArchTag = ArchTag_;
     static constexpr int NumEpilogueThreads = NumEpilogueThreads_;
     static constexpr bool Varlen = Varlen_;
+    static constexpr bool IsGQA = false;
     static constexpr bool dKV_swapAB = dKV_swapAB_;
     static constexpr bool Use_TMA = !Varlen && ArchTag::kMinComputeCapability >= 90;
 
@@ -431,6 +432,7 @@ struct CollectiveEpilogueBwdGQA {
     using ArchTag = ArchTag_;
     static constexpr int NumEpilogueThreads = NumEpilogueThreads_;
     static constexpr bool Varlen = Varlen_;
+    static constexpr bool IsGQA = true;
     static constexpr bool Use_TMA = ArchTag::kMinComputeCapability >= 90;
 
     static_assert(ArchTag::kMinComputeCapability >= 80);
@@ -530,7 +532,7 @@ struct CollectiveEpilogueBwdGQA {
     static void prefetch_tma_descriptors(Params const& params) {
     }
 
-    template <typename SharedStorage, typename FrgTensorO, typename TiledMma>
+    template <bool RemapGQA = false, typename SharedStorage, typename FrgTensorO, typename TiledMma>
     CUTLASS_DEVICE void
     store(Params const& params,
           FrgTensorO const& tdKrdK,
@@ -562,6 +564,46 @@ struct CollectiveEpilogueBwdGQA {
         // Only used if !Use_TMA
         R2GTiledCopydKVaccum r2g_tiled_copy_dKVaccum;
         auto r2g_thr_copy_dKVaccum = r2g_tiled_copy_dKVaccum.get_thread_slice(thread_idx);
+
+        // A 16x16 MMA has eight values per lane. Map each output from the
+        // 2x4 compute grid to the original 4x2 FP32 workspace for postprocess.
+        auto accum_ptr = [&](auto& tile, auto& slice, int i) -> ElementAccum* {
+            if constexpr (RemapGQA) {
+                static_assert(NumEpilogueThreads == 256 && kBlockN <= 128 && kBlockN % 32 == 0 && kHeadDim == 128
+                              && !Use_CVT_SWZL_LD && ArchTag::kMinComputeCapability == 80);
+                // The 16x16 tile coordinates have bits m0..m2 and n0..n2.
+                // Threads index (lane, m0, n0, n1), registers (value, m1, m2, n2).
+                // The workspace orders (lane, m0, m1, n0, value, m2, n1, n2) fastest first.
+                using TV = Layout<Shape<Shape<_64, _2, _2>, Shape<_8, _2, _2, _2>>,
+                                  Stride<Stride<_1, _128, Int<4096>>,
+                                         Stride<_256, _64, Int<2048>, Int<8192>>>>;
+                // Locate the 32-row group in the original 128-row workspace.
+                constexpr unsigned groups = kBlockN / 32;
+                unsigned const row = n_block * groups + (i / 8) % groups;
+                unsigned const reg = i % 8 + 8 * (row % 4) + 32 * (i / (8 * groups));
+                int const offset = (int(row / 4) * 128 - n_block * kBlockN) * kHeadDim;
+                return raw_pointer_cast(tile.data()) + offset + TV{}(unsigned(thread_idx), reg);
+            } else {
+                return &slice(i);
+            }
+        };
+
+        // Keep the original 128-row pitch. Skip all 16 atomics per lane
+        // when its warp owns a completely unused 16-row half-group.
+        auto accumulate_tail = [&](auto& tile, auto& slice, auto& values) {
+            constexpr int groups = kBlockN / 32;
+            int const end = size<0>(params.shape_dKaccum) / kHeadDim;
+            #pragma unroll
+            for (int r = 0; r < groups; ++r) {
+                if ((groups * n_block + r) * 32 + (thread_idx / 32 % 2) * 16 < end) {
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        int const i = (r + (j / 8) * groups) * 8 + j % 8;
+                        atomicAdd(accum_ptr(tile, slice, i), values(i));
+                    }
+                }
+            }
+        };
 
         // Make sure all WGs have finished reading K and V, otherwise we get racy dQ
         // because smem_q could be changed.
@@ -609,12 +651,16 @@ struct CollectiveEpilogueBwdGQA {
             static_assert(CUTE_STATIC_V(size(tdVrdV_atomic)) == CUTE_STATIC_V(size(tdVgdV_atomic)));
             static_assert(!Use_CVT_SWZL_LD || CUTE_STATIC_V(size(tdVrdV_atomic)) == 64,
                           "The CVT register permutation assumes 64 accumulator elements per thread");
-            #pragma unroll
-            for (int i = 0; i < size(tdVrdV_atomic); ++i) {
-                int const dst = !Use_CVT_SWZL_LD ? i
-                              : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
-                              : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdVgdV_atomic(dst), tdVrdV_atomic(i));
+            if constexpr (RemapGQA && kBlockN < 128) {
+                accumulate_tail(gdVaccum, tdVgdV_atomic, tdVrdV_atomic);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < size(tdVrdV_atomic); ++i) {
+                    int const dst = !Use_CVT_SWZL_LD ? i
+                                  : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
+                                  : cvt_swzl_acc_permute_index(i);
+                    atomicAdd(accum_ptr(gdVaccum, tdVgdV_atomic, dst), tdVrdV_atomic(i));
+                }
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }
@@ -657,12 +703,16 @@ struct CollectiveEpilogueBwdGQA {
             Tensor tdKrdK_atomic = r2g_thr_copy_dKVaccum.retile_S(tdKrdK);
             Tensor tdKgdK_atomic = r2g_thr_copy_dKVaccum.partition_D(gdKaccum);
             static_assert(CUTE_STATIC_V(size(tdKrdK_atomic)) == CUTE_STATIC_V(size(tdKgdK_atomic)));
-            #pragma unroll
-            for (int i = 0; i < size(tdKrdK_atomic); ++i) {
-                int const dst = !Use_CVT_SWZL_LD ? i
-                              : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
-                              : cvt_swzl_acc_permute_index(i);
-                atomicAdd(&tdKgdK_atomic(dst), tdKrdK_atomic(i));
+            if constexpr (RemapGQA && kBlockN < 128) {
+                accumulate_tail(gdKaccum, tdKgdK_atomic, tdKrdK_atomic);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < size(tdKrdK_atomic); ++i) {
+                    int const dst = !Use_CVT_SWZL_LD ? i
+                                  : (kHeadDim == 256) ? cvt_swzl_acc_permute_index_hdim256(i)
+                                  : cvt_swzl_acc_permute_index(i);
+                    atomicAdd(accum_ptr(gdKaccum, tdKgdK_atomic, dst), tdKrdK_atomic(i));
+                }
             }
 #ifndef FLASHATTENTION_DISABLE_SM90
         }

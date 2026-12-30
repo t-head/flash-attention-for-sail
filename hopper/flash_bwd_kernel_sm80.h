@@ -60,7 +60,7 @@ public:
     using CollectiveMainloop = CollectiveMainloop_;
     using TileShape_MNK = typename CollectiveMainloop::TileShape_MNK;
     using TiledMmaSdP = typename CollectiveMainloop::TiledMmaSdP;
-    using TiledMmadKV = typename CollectiveMainloop::TiledMmadKV;
+    using TiledMmadKV = typename CollectiveMainloop::TiledMmadKVCompute;
     using ArchTag = typename CollectiveMainloop::ArchTag;
     using MainloopArguments = typename CollectiveMainloop::Arguments;
     using MainloopParams = typename CollectiveMainloop::Params;
@@ -97,7 +97,8 @@ public:
     // tile drops it to keep the complete allocation at 128 KB.
     using SharedStorage = std::conditional_t<CollectiveMainloop::AliasPdS,
         SharedStorageNoScheduler, SharedStorageWithScheduler>;
-    static_assert(!CollectiveMainloop::AliasPdS || sizeof(SharedStorage) == 128 * 1024);
+    static_assert(!CollectiveMainloop::AliasPdS || (CollectiveMainloop::kBlockN < 128
+                  ? sizeof(SharedStorage) <= 128 * 1024 : sizeof(SharedStorage) == 128 * 1024));
 
     // Pad the per-block dynamic smem request up to the arch's budget; never shrink below
     // what SharedStorage actually occupies.
@@ -207,8 +208,13 @@ public:
                                            block_coord, shared_storage);
             scheduler.prefetch_next_work(params.scheduler, work_tile_info);
             if (tile_valid) {
-                epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
-                               threadIdx.x, block_coord);
+                if constexpr (CollectiveMainloop::Sm80RetileKV && CollectiveEpilogue::IsGQA) {
+                    epilogue.template store</*RemapGQA=*/true>(
+                        params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV, threadIdx.x, block_coord);
+                } else {
+                    epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
+                                   threadIdx.x, block_coord);
+                }
             } else {
                 epilogue.store_zero(params.epilogue, threadIdx.x, block_coord);
             }
