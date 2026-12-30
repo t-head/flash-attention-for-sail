@@ -50,7 +50,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+  SAIL_IMAGE: download.t-head.cn/docker_release/pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2
 
 jobs:
   build-test:
@@ -92,6 +92,7 @@ jobs:
             # The image points pip and github.com at unreachable internal mirrors. Fix these
             # before source_mode handling because actlize mode clones the FA repository.
             unset PIP_INDEX_URL
+            pip config set global.index-url https://mirrors.aliyun.com/pypi/simple/
             git config --global --unset-all url.https://ai-gerrit.eng.t-head.cn/Public/Github/.insteadOf 2>/dev/null || true
             VERSION='${{ inputs.version }}'
             # Use the caller-provided branch name as-is when cloning FA in actlize source modes.
