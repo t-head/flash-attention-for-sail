@@ -84,7 +84,7 @@ struct PackGQAManager {
     }
 
 
-    template <typename TensormQ, typename TensorsQ>
+    template <bool Sm80TsmSwzl=false, typename TensormQ, typename TensorsQ>
     CUTLASS_DEVICE
     static void
     load_Q(TensormQ const &mQ,  // ((qhead_per_khead, seqlen_q), headdim)
@@ -125,6 +125,31 @@ struct PackGQAManager {
                 for (int k = 0; k < size<2>(tQsQ); ++k) {
                     int ki = get<1>(tQcQ(_0{}, _0{}, k)) / kGmemElemsPerLoad;
                     cute::copy(gmem_tiled_copy_Q_cp_async.with(valid_row), mQ_cur_copy(_, ki), tQsQ(_, m, k));
+                }
+            } else if constexpr (Sm80TsmSwzl) {
+                static_assert(sizeof(Element) == 2 && kGmemElemsPerLoad == 8 && kHeadDim == 128 && (kBlockM == 128 || kBlockM == 64));
+                int const row = get<0>(tQcQ(_0{}, m, _0{}));
+                int const line = row >> 2;
+                Element* sQ_base = cute::raw_pointer_cast(sQ.data());
+                Tensor mQ_cur_copy = cute::tiled_divide(
+                    make_tensor(make_gmem_ptr(q_ptr), Shape<Int<kHeadDim>>{}),
+                    Shape<Int<kGmemElemsPerLoad>>{});
+                #pragma unroll
+                for (int k = 0; k < size<2>(tQsQ); ++k) {
+                    // Match the 16-byte vector order of PPU0010_TSM_LD_SWZL.
+                    int const col = get<1>(tQcQ(_0{}, _0{}, k)) / kGmemElemsPerLoad;
+                    int const cube = col >> 3;
+                    int const slice = (col & 7) >> 1;
+                    int const vec = (((row & 3) << 1) | (col & 1)) ^ (line & 1);
+                    int const slice_start = (((slice & 1) << 1) | ((slice & 2) >> 1)) << 1;
+                    int const offset = (((cube * 4 + slice) * (kBlockM >> 2) + line) * 8
+                                        + ((vec + slice_start) & 7)) * kGmemElemsPerLoad;
+                    if (idx < seqlen_q * qhead_per_khead) {
+                        Tensor dst = make_tensor(make_smem_ptr(sQ_base + offset), Shape<Int<kGmemElemsPerLoad>>{});
+                        cute::copy(gmem_tiled_copy_Q_cp_async.with(tQpQ(k)), mQ_cur_copy(_, col), dst);
+                    } else {
+                        *reinterpret_cast<cute::uint128_t*>(sQ_base + offset) = cute::uint128_t{0};
+                    }
                 }
             } else if (Is_QSA ? get<0>(tQcQ(_0{}, m, _0{})) < qhead_per_khead : idx < seqlen_q * qhead_per_khead) {
                 // if (thread_idx == 0) { printf("m: %d, m_idx: %d, h_idx: %d, q_ptr = %p, q_ptr_og = %p\n", m, m_idx, h_idx, q_ptr, &mQ_copy(0, make_coord(h_idx, m_idx), 0));}
