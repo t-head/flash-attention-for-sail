@@ -539,6 +539,44 @@ def flash_attn_with_kvcache(
 
 
 
+#### Block-sparse attention (FA3, PPU 1.5)
+
+`flash_attn_bsa_func` runs non-causal BF16 MHA inference with head dimension 128.
+Each group of 64 queries in each batch and head shares a list of physical KV64
+blocks. The kernel visits these blocks directly and normalizes over every
+selected key in the list. No dense mask or token-level expansion is needed.
+
+```python
+import torch
+from flash_attn_interface import flash_attn_bsa_func
+
+q = torch.randn(1, 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+k, v = torch.randn(2, 1, 192, 1, 128, device="cuda", dtype=q.dtype).unbind()
+ids = torch.tensor([[[[2, 0], [1, 0]]]], device="cuda", dtype=torch.int32)
+sizes = torch.tensor([64, 64, 17], device="cuda", dtype=torch.int32)
+counts = torch.tensor([[[2, 1]]], device="cuda", dtype=torch.int32)
+# Queries 0..63 attend to 17 + 64 keys. Queries 64..127 attend to block 1 only.
+out, lse = flash_attn_bsa_func(
+    q, k, v, ids, sizes, q2k_block_nums=counts, return_softmax_lse=True,
+)
+```
+
+All inputs must be contiguous on the same PPU. Q has shape `[B, Sq, H, 128]`
+and K/V have shape `[B, Sk, H, 128]`. Both lengths must be positive multiples
+of 64. All block metadata uses int32.
+
+| Argument | Meaning |
+| --- | --- |
+| `q2k_block_index` | `[B, H, Sq/64, W]` block IDs. Invalid IDs are skipped and repeated blocks contribute once per occurrence. |
+| `block_sizes` | Optional `[Sk/64]` valid prefix lengths shared by all batches and heads, clipped to [0, 64]. Default 64. |
+| `q2k_block_nums` | Optional `[B, H, Sq/64]` counts, clipped to [0, W]. Entries past each count are ignored. |
+| `block_sparse_num` | Fixed count in [0, W], mutually exclusive with `q2k_block_nums`. Omitting both selects all W entries. |
+
+The default scale is `1 / sqrt(128)`. The output matches Q's shape and dtype.
+With `return_softmax_lse=True`, the second result is FP32 logsumexp (natural
+log) of shape `[B, H, Sq]`. Rows without valid keys produce zero output and
+negative infinity for logsumexp. This path does not require FP8 support.
+
 ## Tests
 
 To run the tests:
