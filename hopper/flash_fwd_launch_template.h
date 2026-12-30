@@ -39,20 +39,6 @@
 
 using namespace cute;
 
-#ifdef USE_PPU
-namespace flash {
-bool bf16_skip_rescale_disabled();
-
-#ifdef FLASHATTENTION_DISABLE_SM90
-inline bool use_compensated_pv(Flash_fwd_params const& params) {
-    // A prepared worklist or dynamic split plan already encodes the tile size.
-    return !params.prepared_decode_tiles && !params.num_splits_dynamic_ptr
-        && bf16_skip_rescale_disabled();
-}
-#endif
-} // namespace flash
-#endif
-
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
 namespace flash {
 
@@ -246,6 +232,8 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         && !AppendKV && (!PagedKVNonTMA || Varlen)
         && !kBlockM128 && !kBlockM16 && kHeadDim == kHeadDimV
         && (kHeadDim == 128 || kHeadDim == 256);
+    static constexpr auto route = flash::compensated_route(
+        kHeadDim, PagedKVNonTMA, Varlen, Is_causal, Is_local, Has_softcap, PackGQA);
     // Choose the policy before tiling so only compensated kernels change their Q storage.
     auto launch = [&](auto rescale) {
     static constexpr bool ForceRescale = decltype(rescale)::value;
@@ -278,17 +266,17 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
         } else {
 #if defined(FLASHATTENTION_DISABLE_SM90)
-            // Match the short-Q reduction width. Leave Q in shared memory to make
+            // Use one reduction width for every Q length. Leave Q in shared memory to make
             // room for the low probability fragment in the register file.
             if constexpr (ForceRescale && kHeadDim == 128 && kHeadDimV == 128
                           && !Is_QSA && !Split && !kBlockM16 && !kBlockM128) {
                 return std::tuple<int, int, int, int, bool>{64, 64, 4, 1, false};
             }
-            // Keep Q in shared memory to make room for both parts of P.
+            // SM89 can fit 64 keys in the space already reserved for the output.
             // Reuse each KV tile across more rows on SM89, still 16 rows per warp.
             if constexpr (ForceRescale && kHeadDim == 256) {
                 if constexpr (Arch == 89) {
-                    return std::tuple<int, int, int, int, bool>{128, 48, 8, 1, false};
+                    return std::tuple<int, int, int, int, bool>{128, 64, 8, 1, false};
                 }
                 return std::tuple<int, int, int, int, bool>{64, 32, 4, 1, false};
             }
@@ -342,8 +330,15 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #if defined(USE_PPU) && USE_AIU
-    static constexpr int kBlockNPagedPerAiuLoad = kBlockN % kBlockNPagedPerAiuLoad_ == 0 ? kBlockNPagedPerAiuLoad_ : 16;   // kBlockNPagedPerAiuLoad_ = 64 or 16
-    using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
+    // An aligned 64-token page also admits 16-token loads without changing the KV tile.
+    static constexpr int kBlockNPagedPerAiuLoad = (ForceRescale && PagedKVAiu)
+        || kBlockN % kBlockNPagedPerAiuLoad_ != 0 ? 16 : kBlockNPagedPerAiuLoad_;
+    static constexpr bool MainloopCausal = ForceRescale ? route.causal : Is_causal;
+    static constexpr bool MainloopLocal = ForceRescale ? route.local : Is_local;
+    // Sharing softcap for non-AIU HD256 paged KV causes spills on M890.
+    static constexpr bool ShareSoftcap = !PagedKVNonTMA;
+    static constexpr bool MainloopSoftcap = ForceRescale && ShareSoftcap ? route.softcap : Has_softcap;
+    using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, MainloopCausal, MainloopLocal, MainloopSoftcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
             , QsaConfig, UseDecoupled
             >;
 #else
@@ -398,7 +393,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #ifdef USE_PPU
-    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || Is_causal);
+    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || CollectiveMainloop::Is_causal);
     using Scheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
         flash::QsaPrefixTileScheduler,
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
@@ -674,7 +669,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             // Let the caller fall back to the same mainloop used by paged KV.
             if constexpr (D256Training) { return false; } else
 #endif
-            { return launch(std::true_type{}); }
+            if constexpr (PackGQA == route.pack) { return launch(std::true_type{}); }
         }
     }
     return launch(std::false_type{});
@@ -691,9 +686,9 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
     // Use one tile per architecture and head dimension for every query length.
     // Keep the same KV reduction width across prefill and decode.
-    bool const compensated = kHeadDim == kHeadDimV && (kHeadDim == 128 || kHeadDim == 256)
+    bool const compensated = kHeadDim == kHeadDimV
         && !Split && !Is_QSA && cute::is_same_v<T, cutlass::bfloat16_t>
-        && !params.knew_ptr && (!PagedKVNonTMA || has_varlen)
+        && flash::can_compensate_layout(params, kHeadDim, PagedKVNonTMA)
         && flash::use_compensated_pv(params);
 #else
     constexpr bool compensated = false;
@@ -788,7 +783,14 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
         VCOLMAJOR_SWITCH(params.v_dim_stride != 1, V_colmajor_, [&] {
             static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1;
-            VARLEN_SWITCH(has_varlen, Varlen, [&] {
+            // A dense causal request already has a scheduler semaphore. For an
+            // oversized grid, keep using it when moving softcap to the local mask.
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+            bool const use_varlen = compensated ? flash::compensated_varlen(params) : has_varlen;
+#else
+            bool const use_varlen = has_varlen;
+#endif
+            VARLEN_SWITCH(use_varlen, Varlen, [&] {
                 // Only needed here to decide if we should use cluster
                 static constexpr int kBlockM = Arch >= 90 ? std::get<0>(tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(T) /*element_size*/, V_colmajor, PagedKVNonTMA, Has_softcap)) : 128;
 

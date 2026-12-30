@@ -353,7 +353,7 @@ struct Softmax {
         return scores_scale;
     };
 
-    __forceinline__ __device__ TensorT finalize_aux(TensorT const& tSrSAux, float const final_scale=1.f) {
+    __forceinline__ __device__ TensorT finalize_aux(TensorT const& tSrSAux, float const final_scale=1.f, bool const align_aux=false) {
         SumOp<float> sum_op;
         quad_allreduce_(row_sum, row_sum, sum_op);
         TensorT scores_scale;
@@ -361,7 +361,16 @@ struct Softmax {
         for (int mi = 0; mi < size(row_sum); ++mi) {
             if (row_max(mi) == -INFINITY) { row_max(mi) = 0.f; }
             const float max_scaled = row_max(mi) * softmax_scale_log2 - Max_offset;
-            float sum = row_sum(mi) + exp2f(float(M_LOG2E) * tSrSAux(mi) - max_scaled);
+            float aux_logit = float(M_LOG2E) * tSrSAux(mi) - max_scaled;
+#ifdef USE_PPU
+            // With packed heads s_aux varies by row. Fix both rounding points
+            // so a per-head scale can be hoisted without changing the result.
+            if (align_aux) {
+                aux_logit = __fmul_rn(float(M_LOG2E), tSrSAux(mi))
+                          - (__fmul_rn(row_max(mi), softmax_scale_log2) - Max_offset);
+            }
+#endif
+            float sum = row_sum(mi) + exp2f(aux_logit);
             float inv_sum = (sum == 0.f || sum != sum) ? 0.f : 1.f / sum;
             scores_scale(mi) = inv_sum * final_scale;
             // For FP8, we might have scaled the output of exp by 2**8 so we need to divide sum by that amount.

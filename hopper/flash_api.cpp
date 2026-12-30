@@ -532,7 +532,19 @@ void run_mha_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #else
             PAGEDKV_SWITCH(params.page_table && !params.pagedkv_tma, PagedKVNonTMA, [&] {
 #endif
-                PACKGQA_SWITCH(params.pack_gqa, PackGQA_, [&] {
+                bool pack = params.pack_gqa;
+#if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+                if constexpr (!Split) {
+                    if (params.is_bf16 && !params.is_qsa
+                        && flash::can_compensate_layout(params, params.d_rounded, PagedKVNonTMA)) {
+                        auto const route = flash::compensated_route(params.d_rounded, PagedKVNonTMA,
+                            flash::compensated_varlen(params), params.is_causal, params.is_local,
+                            params.softcap > 0.f, pack);
+                        if (route.pack != pack && flash::use_compensated_pv(params)) { pack = route.pack; }
+                    }
+                }
+#endif
+                PACKGQA_SWITCH(pack, PackGQA_, [&] {
 #if defined(USE_PPU) && USE_AIU
                     static constexpr bool PackGQA = PackGQA_ || (Arch >= 90 && PagedKVNonTMA) || Split;
 #else

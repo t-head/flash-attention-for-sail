@@ -3,6 +3,51 @@
 #ifdef USE_PPU
 #include "flash.h"
 
+namespace flash {
+bool bf16_skip_rescale_disabled();
+
+#ifdef FLASHATTENTION_DISABLE_SM90
+inline bool use_compensated_pv(Flash_fwd_params const& params) {
+    // A prepared worklist or dynamic split plan already encodes the tile size.
+    return !params.prepared_decode_tiles && !params.num_splits_dynamic_ptr
+        && bf16_skip_rescale_disabled();
+}
+
+inline bool compensated_varlen(Flash_fwd_params const& p) {
+    return p.cu_seqlens_q || p.cu_seqlens_k || p.seqused_q || p.seqused_k || p.leftpad_k
+        || (p.is_causal && p.softcap > 0.f && (p.b > 65535 || p.h > 65535));
+}
+
+inline bool can_compensate_layout(Flash_fwd_params const& params, int hd, bool paged) {
+    return (hd == 128 || hd == 256) && !params.knew_ptr
+        && (!paged || params.cu_seqlens_q || params.cu_seqlens_k
+            || params.seqused_q || params.seqused_k || params.leftpad_k);
+}
+
+// The host selects the PackGQA translation unit. The launcher uses the same
+// policy at compile time so the other TU emits no duplicate device code.
+struct CompensatedRoute {
+    bool causal, local, softcap, pack;
+};
+constexpr CompensatedRoute compensated_route(int hd, bool paged, bool varlen, bool causal, bool local,
+                                             bool softcap, bool pack) {
+#if USE_AIU && !defined(FLASHATTENTION_DISABLE_LOCAL) && !defined(FLASHATTENTION_DISABLE_SOFTCAP) \
+    && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+    // Keep both HD256 causal pack choices for prefill and batched decode.
+    // Preserve plain causal prefill and the full-mask path used for HD256 decode.
+    if (causal && !softcap) { return {true, false, false, (hd == 128 ? varlen : (varlen && pack))}; }
+    if (hd == 256 && paged && !causal && !local && !softcap) { return {false, false, false, true}; }
+    // The API already expands unbounded windows. A causal window has right = 0.
+    // Share the window mask for the remaining calls. The launcher separates
+    // capped and uncapped paged KV to avoid extra instructions and spills.
+    return {false, true, true, varlen};
+#else
+    return {causal, local, softcap, pack};
+#endif
+}
+#endif
+} // namespace flash
+
 // For the SM89 HD64 two-warp tile, doubling the query rows per CTA halves
 // the number of K/V scans. Measure the span of the strided rows so that
 // compact per-head storage and padded layouts are treated independently.
