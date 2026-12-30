@@ -27,7 +27,7 @@ using namespace cute;
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
-          bool Defer_CVT_HeaddimSwap = false>
+          bool Defer_CVT_HeaddimSwap = false, bool DirectAccum = false>
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -114,7 +114,7 @@ public:
                   "Defer_CVT_HeaddimSwap assumes 8 elements per thread and 32 threads per row");
 
     struct CUTE_ALIGNAS(128) SharedStorage {
-        cute::array_aligned<ElementAccum, cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
+        cute::array_aligned<ElementAccum, DirectAccum ? 1 : cute::cosize_v<SmemLayoutdQaccum>> smem_dqacc;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutdQ>> smem_dq;
 #ifndef FLASHATTENTION_DISABLE_SM90
         alignas(16) cutlass::arch::ClusterTransactionBarrier barrier_dQaccum;
@@ -208,7 +208,9 @@ public:
             }
             __syncthreads();
             shared_storage.barrier_dQaccum.wait(0);
-        } else {
+        } else
+#endif
+        if constexpr (!DirectAccum) {
             G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
             auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
             Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
@@ -216,21 +218,18 @@ public:
             cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
             __syncthreads();
         }
-#else
-        G2STiledCopydQaccum g2s_tiled_copy_dQaccum;
-            auto g2s_thr_copy_dQaccum = g2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-            Tensor tdQgdQaccumg2s = g2s_thr_copy_dQaccum.partition_S(gdQaccum);
-            Tensor tdQsdQaccumg2s = g2s_thr_copy_dQaccum.partition_D(sdQaccum);
-            cute::copy(g2s_tiled_copy_dQaccum, tdQgdQaccumg2s, tdQsdQaccumg2s);
-            __syncthreads();
-#endif
 
         // __syncthreads(); if (cute::thread0()) { print_tensor(sdQaccum); }
 
         // Step 2: Load dQaccum from smem to register, then convert fp32 -> fp16/bf16
         R2STiledCopydQaccum s2r_tiled_copy_dQaccum;
         auto s2r_thr_copy_dQaccum = s2r_tiled_copy_dQaccum.get_thread_slice(thread_idx);
-        Tensor tdQsdQaccum = s2r_thr_copy_dQaccum.partition_S(sdQaccum);
+        // Packed HD256 already stores accumulators in MMA thread order.
+        static_assert(!DirectAccum || (!IsSm90 && kHeadDim == 256));
+        Tensor tdQsdQaccum = [&] {
+            if constexpr (DirectAccum) return s2r_thr_copy_dQaccum.partition_S(gdQaccum);
+            else return s2r_thr_copy_dQaccum.partition_S(sdQaccum);
+        }();
         TiledMma tiled_mma_dQ;
         Tensor taccdQrdQaccum = partition_fragment_C(tiled_mma_dQ, select<!dQ_swapAB ? 0 : 1, !dQ_swapAB ? 1 : 0>(TileShape_MK{}));
         // if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 1) { print(tiled_mma_dQ); printf("\n"); }
