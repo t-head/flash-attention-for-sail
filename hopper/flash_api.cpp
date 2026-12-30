@@ -11,6 +11,7 @@
 #include <ATen/EmptyTensor.h>
 
 #include <torch/nn/functional/padding.h>
+#include <ATen/core/grad_mode.h>
 #include <ATen/cuda/CUDAContextLight.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -188,6 +189,7 @@ void set_params_fprop(Flash_fwd_params &params,
 
     params.is_bf16 = q.dtype() == torch::kBFloat16;
     params.is_e4m3 = q.dtype() == torch::kFloat8_e4m3fn;
+    params.is_e5m2 = q.dtype() == torch::kFloat8_e5m2;
 
     // Set the pointers and strides.
     params.q_ptr = q.data_ptr();
@@ -369,7 +371,7 @@ void set_params_dgrad(Flash_bwd_params &params,
 
 template <int Arch, int Split, bool PagedKVNonTMA, bool PackGQA, bool Has_softcap>
 void run_mha_fwd_constexpr(Flash_fwd_params &params, hggcStream_t stream) {
-    if (!params.is_e4m3) {
+    if (!params.is_fp8()) {
         if (params.is_bf16) {
             #ifndef FLASHATTENTION_DISABLE_HDIM64
             if (params.d <= 64) {
@@ -433,6 +435,9 @@ void run_mha_fwd_constexpr(Flash_fwd_params &params, hggcStream_t stream) {
         }
     } else {
         #ifndef FLASHATTENTION_DISABLE_FP8
+        #if !defined(FLASHATTENTION_PPU_SM89) || !defined(FLASHATTENTION_ENABLE_FP8_E5M2) || defined(FLASHATTENTION_DISABLE_SM8x)
+        TORCH_CHECK(!params.is_e5m2, "This flash attention build does not support fp8_e5m2.");
+        #endif
         #ifndef FLASHATTENTION_DISABLE_HDIM64
         #if USE_PPU
         if (params.d <= 64) { return run_mha_fwd_<89, cutlass::float_e4m3_t, 64, 64, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream); }
@@ -501,7 +506,7 @@ void run_mha_fwd_qsa(Flash_fwd_params &params, hggcStream_t stream) {
         if (run_qsa(params, stream)) { return; }
     }
 #endif
-    TORCH_CHECK(!params.is_e4m3, "Unsupported FP8 QSA configuration");
+    TORCH_CHECK(!params.is_fp8(), "Unsupported FP8 QSA configuration");
     if (params.is_bf16) {
         return run_mha_fwd_<Arch, cutlass::bfloat16_t, 256, 256, Split, PagedKVNonTMA, Has_softcap, PackGQA, true>(params, stream);
     } else {
@@ -642,7 +647,7 @@ static bool run_qsa_sm80_split_tail(Flash_fwd_params const& p, at::Tensor const&
 inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
     if (params.arch < 90 || !params.page_table || params.leftpad_k || params.knew_ptr) { return false; }
     // This needs to match the kernel configs
-    auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, false /*paged_kv_non_TMA*/, params.softcap > 0.f);
+    auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, false /*v_colmajor*/, false /*paged_kv_non_TMA*/, params.softcap > 0.f);
     int const kBlockM = std::get<0>(kBlockMN_kernel_args_sm90);
     int const kBlockN = std::get<1>(kBlockMN_kernel_args_sm90);
     // Heuristic: when seqlen_q <= kBlockM, we're not compute bound, and somehow using TMA is slower,
@@ -668,7 +673,7 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
     if (params.h == params.h_k) { return false; }
 #ifdef USE_PPU
     bool varlen = params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k;
-    auto kBlockMN_kernel_args_sm8x_wo_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
+    auto kBlockMN_kernel_args_sm8x_wo_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/,
         params.page_table, varlen, false /*split*/, params.softcap > 0.f, params.knew_ptr, false /*pack_gqa*/,
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
          (!params.is_varlen_q && params.b * params.h * ((params.seqlen_q + 127) / 128) / params.num_sm >= 8 && ((params.d_rounded <= 128 && params.seqlen_q > (params.is_causal ? 704 : 64)) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && params.seqlen_q > 704)))) /*kBlockM128*/,
@@ -677,7 +682,7 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
     int const kBlockM_wo_PackGQA =
         std::get<2>(kBlockMN_kernel_args_sm8x_wo_PackGQA) == 2 && should_use_hd64_wide_q(params)
         ? 128 : std::get<0>(kBlockMN_kernel_args_sm8x_wo_PackGQA);
-    auto kBlockMN_kernel_args_sm8x_w_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
+    auto kBlockMN_kernel_args_sm8x_w_PackGQA = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/,
         params.page_table, varlen, false /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/,
         ((params.is_varlen_q && ((params.d_rounded <= 128 && 1.0 * params.total_q / params.b > 64) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && 1.0 * params.total_q / params.b > 704))) ||
          (!params.is_varlen_q && params.b * params.h_k * ((params.seqlen_q * params.h / params.h_k + 127) / 128) / params.num_sm >= 8 && ((params.d_rounded <= 128 && params.seqlen_q > (params.is_causal ? 704 : 64)) || (params.arch == 89 && params.d_rounded == 192 && params.h == params.h_k && params.seqlen_q == params.seqlen_k && params.is_causal && params.seqlen_q > 704)))) /*kBlockM128*/,
@@ -686,7 +691,7 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
     return should_pack_gqa((params.cu_seqlens_q || params.seqused_q) && (params.b > 2 || params.total_q / params.b < 0.95 * params.seqlen_q), params.seqlen_q, params.h, params.h_k, kBlockM_wo_PackGQA, kBlockM_w_PackGQA, params.num_sm * 4);   // 4 is the common occupancy in prefill instance
 #else
     // This needs to match the kernel configs
-    auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f);
+    auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f);
     int const kBlockM = std::get<0>(kBlockMN_kernel_args_sm90);
     return should_pack_gqa(params.cu_seqlens_q || params.seqused_q, params.seqlen_q, params.h / params.h_k, kBlockM);
 #endif
@@ -696,29 +701,36 @@ inline bool get_pack_gqa(Flash_fwd_params const& params) {
 #ifdef USE_PPU
 inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, int occ) {
     if (qsa_fp8_uses_tuned_layout(params)) {
-        int const blocks = params.total_q * params.h_k * (params.h_k == 2 ? 2 : 1);
+        int64_t const blocks = std::max<int64_t>(1, int64_t(params.total_q) * params.h_k);
         int const tiles = (params.seqlen_k + 31) / 32;
-        bool const short_selector = params.seqlen_k >= 2048 && params.seqlen_k <= 2051;
-        if (short_selector && params.h_k == 2 && params.total_q == 1) { return 64; }
-        if (short_selector && params.h_k == 1) {
-            // Small batches benefit from finer KV partitions and fixed-count merges.
-            if (params.total_q <= 2) { return 128; }
-            if (params.total_q <= 8) { return 64; }
-            // The one-warp H6 kernel fits 16 CTAs per CU. Split an underfilled
-            // second wave, leaving one CU of slack for irregular query lengths.
-            int const wave = 16 * params.num_sm;
-            if (params.total_q >= wave + 16 && 2 * params.total_q <= 3 * wave) {
-                return 4 * params.total_q <= 5 * wave ? 4 : 2;
+        int const slots = params.num_sm * 16;
+        // For blocks >= 8 with wide head count (total_q*h >= 96), cap splits at 32 so
+        // head-parallel combine stays in the fast 32-split regime.
+        int const split_cap = (blocks >= 8 && int64_t(params.total_q) * params.h >= 96) ? 32 : 128;
+        int const max_splits = int(std::min<int64_t>({split_cap, std::max(1, tiles), 65535 / params.h_k}));
+        int splits = int(std::max<int64_t>(1, std::min<int64_t>(max_splits, slots / blocks)));
+        // Snap 65-tile QSA split counts (e.g. 2051 selected tokens) to clean combine/wave sizes:
+        // 65 -> 64 hits FixedSplits=64; 33..63 -> 32 keeps 2 tiles/split; 5 -> 4 avoids 5-split tail.
+        if (tiles <= 65) {
+            if (splits == 65) { splits = 64; }
+            else if (splits > 32 && splits < 64) { splits = 32; }
+            else if (splits == 5 && blocks >= 100) {
+                splits = (tiles == 65 && params.h == 6 && params.h_k == 1 && params.page_size == 64
+                          && blocks <= 3 * params.num_sm) ? 3 : 4;
+            }
+            if (tiles == 65 && params.num_sm == 39) {
+                if (splits == 10 && params.h_k == 1 && params.h == 16) { splits = 8; }
+                else if (splits == 4 && params.h_k == 2 && params.h == 24) { splits = 3; }
             }
         }
-        return std::max(1,std::min({32, std::max(1,tiles/2), (13*params.num_sm + blocks/2)/blocks}));
+        return splits;
     }
     if (qsa_fp8_config_supported(params)) {
         int64_t const blocks = std::max<int64_t>(1, int64_t(params.total_q) * params.h_k);
-        int const tiles = (params.seqlen_k + 31) / 32;
-        int const slots = params.num_sm * (params.h / params.h_k <= 16 ? 8 : 4);
+        int const tiles = (params.seqlen_k + 63) / 64;
+        int const slots = params.num_sm * 4;
         return int(std::max<int64_t>(1, std::min<int64_t>({128, std::max(1, tiles / 2),
-                                                        (slots + blocks / 2) / blocks})));
+                                                        slots / blocks})));
     }
     if (qsa_small_decode_2048(params)) {
         if (params.arch == 80 && params.h_k * params.total_q <= 64
@@ -773,14 +785,20 @@ inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, 
     if (params.seqlen_q <= 16 && qsa_mblocks < target_mblocks) {
         int const splits = long_gqa8 ? std::min(128, target_mblocks / qsa_mblocks)
                                    : (target_mblocks + qsa_mblocks / 2) / qsa_mblocks;
-        return std::min(splits, std::max(1, num_n_blocks / 4));
+        // A short Q1 gather can use two N tiles per split when that
+        // fills more SMs and the merge still fits a single warp per row.
+        int const limit = std::max(1, num_n_blocks / 4);
+        bool const short_rows = params.arch == 89 && params.is_bf16 && params.seqlen_q == 1
+            && params.total_q == params.b && !params.seqused_q && int64_t(params.total_q) * params.h >= params.num_sm
+            && limit > 1 && limit * int64_t(qsa_mblocks) < params.num_sm && num_n_blocks / 2 <= 4;
+        return std::min(splits, short_rows ? num_n_blocks / 2 : limit);
     }
     if (params.seqlen_q > 16 && slots / qsa_mblocks > 1) { return std::min(128, slots / qsa_mblocks); }
     return 1;
 }
 #endif
 
-inline int get_num_splits(Flash_fwd_params const& params) {
+inline int get_num_splits(Flash_fwd_params const& params, bool is_bf16_hd256_dynamic_decode = false) {
     #ifdef FLASHATTENTION_DISABLE_SPLIT
     return 1;
     #else
@@ -795,14 +813,14 @@ inline int get_num_splits(Flash_fwd_params const& params) {
     // params.page_table must already be set
     // This needs to match the kernel configs
     bool varlen = params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k;
-    auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f);
+    auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f);
     // Strictly speaking we need to pass in (varlen && params.num_splits > 1) but num_splits
     // has not been set here. It's OK though because we might just underestimate kBlockN a bit
 #ifdef USE_PPU
-    auto kBlockMN_kernel_args_sm8x = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/,
+    auto kBlockMN_kernel_args_sm8x = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/,
         params.page_table, varlen, true /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/, false /*kBlockM128*/, params.use_kblockm_16, params.use_kblockn_16, false /*PagedKVAiu*/, params.is_qsa);
 #else
-    auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, params.page_table, varlen, params.softcap > 0.f, params.knew_ptr);
+    auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, params.page_table, varlen, params.softcap > 0.f, params.knew_ptr);
 #endif
     int const kBlockM = params.arch >= 90 ? std::get<0>(kBlockMN_kernel_args_sm90) : std::get<0>(kBlockMN_kernel_args_sm8x);
     int const kBlockN = params.arch >= 90 ? std::get<1>(kBlockMN_kernel_args_sm90) : std::get<1>(kBlockMN_kernel_args_sm8x);
@@ -820,7 +838,7 @@ inline int get_num_splits(Flash_fwd_params const& params) {
 #endif
     int const seqlen_q_packgqa = params.seqlen_q * (params.h / params.h_k);
     int const num_m_blocks = (seqlen_q_packgqa + kBlockM - 1) / kBlockM;
-    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_e4m3 ? 1 : 2);
+    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_fp8() ? 1 : 2);
 #ifdef USE_PPU
     int total_mblocks = params.b * params.h_k * ((params.total_q / params.b * (params.h / params.h_k) + kBlockM - 1) / kBlockM);
     // We do not split for prefill when using dynamic splits, to get rid of too much costs of dynamic split combine kernel.
@@ -828,6 +846,24 @@ inline int get_num_splits(Flash_fwd_params const& params) {
     int min_mblocks = (params.num_splits_dynamic_ptr ? 1 : params.b) * params.h_k *
         (((params.num_splits_dynamic_ptr ? std::min(params.seqlen_q, 16) : params.seqlen_q) * (params.h / params.h_k) + kBlockM - 1) / kBlockM);
 #ifndef FA3_HLLM_BUILD
+    if (use_ppu_decode_split_heuristic(
+            params.arch, params.seqlen_q, seqlen_k_loaded, total_mblocks,
+            params.d_rounded, params.dv_rounded, params.page_table != nullptr, params.page_size,
+            params.is_qsa, params.is_local, is_bf16_hd256_dynamic_decode)) {
+        int const eff_occ = ppu_effective_decode_occ(occ, params.d_rounded, params.is_fp8());
+        int const decode_splits = num_splits_heuristic_ppu_decode(
+            total_mblocks, params.num_sm, eff_occ, num_n_blocks, 128);
+        if (!params.num_splits_dynamic_ptr) {
+            return decode_splits;
+        }
+        if (decode_splits <= 1) {
+            return 1;
+        }
+        int const decode_upper = num_splits_heuristic_ppu_decode(
+            min_mblocks, params.num_sm, eff_occ, num_n_blocks, 128);
+        return flash::bound_decode_scratch_splits(
+            std::max(decode_splits, decode_upper), params.total_q, params.h, params.dv);
+    }
     int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     int num_splits_uppper_bound = num_splits_heuristic(min_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     return params.num_splits_dynamic_ptr ? (num_splits_average > 1 ? num_splits_uppper_bound : 1) : num_splits_average;
@@ -926,14 +962,27 @@ mha_fwd_get_scheduler_metadata(
 #ifdef USE_PPU
     return {};
 #endif
-    TORCH_CHECK(qkv_dtype == at::ScalarType::Half || qkv_dtype == at::ScalarType::BFloat16 || qkv_dtype == at::ScalarType::Float8_e4m3fn,
-                "FlashAttention only supports fp16, bf16, and fp8_e4m3 data type");
+    TORCH_CHECK(qkv_dtype == at::ScalarType::Half || qkv_dtype == at::ScalarType::BFloat16
+                || qkv_dtype == at::ScalarType::Float8_e4m3fn || qkv_dtype == at::ScalarType::Float8_e5m2,
+                "FlashAttention only supports fp16, bf16, fp8_e4m3, and fp8_e5m2 data type");
+    #ifdef FLASHATTENTION_DISABLE_FP8
+    TORCH_CHECK(qkv_dtype != at::ScalarType::Float8_e4m3fn && qkv_dtype != at::ScalarType::Float8_e5m2,
+                "This flash attention build does not support FP8.");
+    #endif
+    #if !defined(FLASHATTENTION_PPU_SM89) || defined(FLASHATTENTION_DISABLE_SM8x)
+    TORCH_CHECK(qkv_dtype != at::ScalarType::Float8_e5m2,
+                "This flash attention build does not support fp8_e5m2.");
+    #elif !defined(FLASHATTENTION_ENABLE_FP8_E5M2)
+    TORCH_CHECK(qkv_dtype != at::ScalarType::Float8_e5m2,
+                "This flash attention build does not support fp8_e5m2. Rebuild with FLASH_ATTENTION_ENABLE_FP8_E5M2=TRUE.");
+    #endif
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
 
     // Reset the parameters
     Flash_fwd_params params{};
     params.is_bf16 = qkv_dtype == at::ScalarType::BFloat16;
     params.is_e4m3 = qkv_dtype == at::ScalarType::Float8_e4m3fn;
+    params.is_e5m2 = qkv_dtype == at::ScalarType::Float8_e5m2;
     params.b = batch_size;
     params.seqlen_q = max_seqlen_q;
     params.seqlen_k = max_seqlen_k;
@@ -1017,8 +1066,8 @@ mha_fwd_get_scheduler_metadata(
     }
 
     if (params.num_splits_dynamic_ptr) {
-        auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f);
-        auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, params.page_table, is_varlen && params.num_splits > 1, params.softcap > 0.f, params.knew_ptr);
+        auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, false /*v_colmajor*/, params.page_table && !params.pagedkv_tma, params.softcap > 0.f);
+        auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, params.page_table, is_varlen && params.num_splits > 1, params.softcap > 0.f, params.knew_ptr);
         int const kBlockM = params.arch >= 90 ? std::get<0>(kBlockMN_kernel_args_sm90) : std::get<0>(kBlockMN_kernel_args_sm8x);
         int const kBlockN = params.arch >= 90 ? std::get<1>(kBlockMN_kernel_args_sm90) : std::get<1>(kBlockMN_kernel_args_sm8x);
         auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -1096,17 +1145,27 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     auto dprops = at::cuda::getCurrentDeviceProperties();
     bool is_sm8x = dprops->major >= 8;
     bool is_sm89 = (dprops->major == 8) && (dprops->minor == 9);
-    bool is_fp8 = q.scalar_type() == at::ScalarType::Float8_e4m3fn;
+    auto q_type = q.scalar_type();
+    bool is_e4m3 = q_type == at::ScalarType::Float8_e4m3fn;
+    bool is_e5m2 = q_type == at::ScalarType::Float8_e5m2;
+    bool is_fp8 = is_e4m3 || is_e5m2;
     TORCH_CHECK(is_sm8x, "FlashAttention only supports Ampere GPUs or newer.");
 
-    auto q_type = q.scalar_type();
-    TORCH_CHECK(q_type == at::ScalarType::Half || q_type == at::ScalarType::BFloat16 || q_type == at::ScalarType::Float8_e4m3fn,
-                "FlashAttention only supports fp16, bf16, and fp8_e4m3 data type");
+    TORCH_CHECK(q_type == at::ScalarType::Half || q_type == at::ScalarType::BFloat16 || is_fp8,
+                "FlashAttention only supports fp16, bf16, fp8_e4m3, and fp8_e5m2 data type");
 
     if ((dprops->major < 9) && (!is_sm89)) {
         TORCH_CHECK(q_type == at::ScalarType::Half || q_type == at::ScalarType::BFloat16,
                     "FlashAttention on Ampere cards only supports fp16 and bf16 data type");
     }
+    #ifdef FLASHATTENTION_DISABLE_FP8
+    TORCH_CHECK(!is_fp8, "This flash attention build does not support FP8.");
+    #elif !defined(FLASHATTENTION_PPU_SM89) || defined(FLASHATTENTION_DISABLE_SM8x)
+    TORCH_CHECK(!is_e5m2, "This flash attention build does not support fp8_e5m2.");
+    #elif !defined(FLASHATTENTION_ENABLE_FP8_E5M2)
+    TORCH_CHECK(!is_e5m2,
+                "This flash attention build does not support fp8_e5m2. Rebuild with FLASH_ATTENTION_ENABLE_FP8_E5M2=TRUE.");
+    #endif
     TORCH_CHECK(k.scalar_type() == q_type, "query and key must have the same dtype");
     TORCH_CHECK(v.scalar_type() == q_type, "query and value must have the same dtype");
 
@@ -1201,6 +1260,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     bool const is_qsa = qsa_page_table;
     if (is_qsa) {
         TORCH_CHECK(head_size == 256, "QSA only supports head dim 256");
+        TORCH_CHECK(!is_e5m2, "FP8 QSA only supports float8_e4m3fn");
         if (is_fp8) {
             TORCH_CHECK(num_heads > 0 && k.size(-2) > 0, "FP8 QSA requires positive query and KV head counts");
             TORCH_CHECK(batch_size > 0 && page_table.size(1) > 0,
@@ -1251,13 +1311,20 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
                 "page_table is 3-D, i.e. a QSA topk table, but QSA is not compiled in; rebuild with "
                 "FLASH_ATTENTION_ENABLE_QSA=TRUE");
 #endif
+#ifdef FLASHATTENTION_ENABLE_FUSED_SOFTMAX
+    bool const has_grad = q.requires_grad() || k.requires_grad() || v.requires_grad()
+        || (k_new_.has_value() && k_new_->requires_grad())
+        || (v_new_.has_value() && v_new_->requires_grad())
+        || (q_v_.has_value() && q_v_->requires_grad());
+    TORCH_CHECK(!is_fp8 || is_qsa || !at::GradMode::is_enabled() || !has_grad,
+                "fused-softmax FP8 kernels only support the forward pass");
+#endif
     int const seqlen_k = !is_varlen_k ? (!paged_KV ? k.size(1) : (is_qsa ? int(page_table.size(1)) : max_num_pages_per_seq * page_size)) : max_seqlen_k_.value();
     int const total_k = !is_varlen_k ? batch_size * k.size(1) : k.size(0);
     int const num_heads_k = k.size(-2);
     int const batch_size_k = !paged_KV ? (!is_varlen_k ? k.size(0) : cu_seqlens_k.size(0) - 1) : (is_qsa ? batch_size : int(page_table.size(0)));
-    // Reserve the second LSE plane for the tuned H24:2 V-partition path.
-    // Generic H24:2 requests use only the first plane.
-    int const qsa_v_parts = is_qsa && is_fp8 && num_heads == 24 && num_heads_k == 2 ? 2 : 1;
+    // All FP8 QSA kernels use VParts=1 (single LSE plane).
+    int const qsa_v_parts = 1;
     double softmax_scale = 1.0 / sqrt(double(head_size));
     if (softmax_scale_.has_value()) {
         softmax_scale = softmax_scale_.value();
@@ -1286,6 +1353,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         if (head_size_v > 256) {
             TORCH_CHECK(q_type == at::ScalarType::Half || q_type == at::ScalarType::BFloat16,
                         "HeaddimV > 256 requires fp16 and bf16 data type");
+        } else if (head_size <= 64 && head_size_v > 64) {
+            TORCH_CHECK(!is_fp8, "FP8 does not support head_size <= 64 with head_size_v > 64");
         }
     }
 
@@ -1355,12 +1424,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         TORCH_CHECK(!is_varlen, "This flash attention build does not support varlen.");
     #endif
 
-    int const alignment = q_type == torch::kFloat8_e4m3fn ? 16 : 8;
+    int const alignment = is_fp8 ? 16 : 8;
     TORCH_CHECK(head_size % alignment == 0, "head_size should be a multiple of " + std::to_string(alignment));
     TORCH_CHECK(head_size_v % alignment == 0, "head_size_v should be a multiple of " + std::to_string(alignment));
 
     auto opts = q.options();
-    auto out_type = q_type == at::ScalarType::Float8_e4m3fn ? at::ScalarType::BFloat16 : q_type;
+    auto out_type = is_fp8 ? at::ScalarType::BFloat16 : q_type;
     bool const hd128_sm89 = is_sm89 && !is_fp8 && head_size == 128 && head_size_v == 128;
     at::Tensor out;
     if (out_.has_value()) {
@@ -1575,7 +1644,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // One m_block per query token means a tile row past qhead_per_khead is masked off and
     // discarded, so take the narrowest tile that still covers qhead_per_khead.
     if (params.is_qsa) { params.use_kblockm_16 = params.h / params.h_k <= 16; }
-    int const kblockn = params.d_rounded <= 64 ? (params.dv_rounded <= 64 ? 128 : (params.dv_rounded <= 256 ? 64 : 16)) : (params.d_rounded <= 192 ? 64 : 16);   // Very important that these match the kernel configs
+    // Match the FP8 M16 tile for paged decode. Keep the original width for
+    // the small-page split heuristic and layouts using the per-column loader.
+    bool const fp8_paged_decode = is_fp8 && paged_KV && !is_qsa && seqlen_q == 1
+        && params.v_dim_stride == 1 && !params.knew_ptr && !params.leftpad_k && page_size % 64 == 0;
+    int const kblockn = block_n_m16_ppu(params.d_rounded, params.dv_rounded, fp8_paged_decode);
     params.use_kblockn_16 = params.use_kblockm_16 && paged_KV && params.page_size < 64 && (!max_seqlen_k_.has_value() || (max_seqlen_k_.has_value() && max_seqlen_k_.value() <  kblockn * 128 /*empirical coefficient*/));
 #else
     // 992 = 32 * 31 is the max supported batch in prepare_varlen_num_blocks kernel
@@ -1585,10 +1658,22 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     params.num_splits_dynamic_ptr = !use_dynamic_split ? nullptr : reinterpret_cast<int*>(1);
 
     params.pagedkv_tma = get_pagedkv_tma(params);
+#ifdef USE_PPU
+    bool const supports_plan = params.arch == 89 && paged_KV && is_varlen
+        && params.is_bf16 && params.d == 256 && params.dv == 256 && !params.is_qsa
+        && !params.knew_ptr && !params.is_local && !params.softcap;
+    // The caller knows the phase. A short query in a mixed PnD workload is
+    // insufficient to opt in. Respect explicit split/packing and used-Q overrides.
+    bool const dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
+        && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
+    params.num_splits = num_splits <= 0 ? get_num_splits(params, dynamic_decode) : num_splits;
+#else
+    bool const dynamic_decode = false;
     params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
+#endif
 
 #ifdef USE_PPU
-    params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);   // kBlockN16 only applies to Split scenario
+    params.use_kblockn_16 = (params.num_splits > 1 && params.use_kblockn_16) || (kblockn == 16);
 #endif
     if (kv_batch_idx_.has_value()) {
         auto kv_batch_idx = kv_batch_idx_.value();
@@ -1614,7 +1699,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef USE_PPU
     // QSA assigns one sparse table row to each query tile. The packed layout
     // maps each tile to one query even when the GQA group size is one.
-    if (params.is_qsa && (params.is_e4m3 || params.seqlen_q > 1)) { params.pack_gqa = true; }
+    if (params.is_qsa && (params.is_fp8() || params.seqlen_q > 1)) { params.pack_gqa = true; }
 #endif
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
@@ -1632,7 +1717,14 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     for (auto const& tensor : {q, k, v, out}) {
         aligned &= reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0;
     }
-    bool const can_union = !prepare_only && qsa_union_window
+    int const union_requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
+        : (params.seqlen_q == 1 ? 1 : params.b);
+    bool const fp8_union_decode_skip = is_fp8 && (
+        (qsa_query_loc_ && (union_requests >= total_q
+            || (union_requests > 1 && total_q <= int64_t(union_requests) * 8 && total_q < 1024)))
+        || (!qsa_query_loc_ && params.seqlen_q == 1 && total_q < 512
+            && int64_t(num_pages) * page_size >= int64_t(total_q) * 4096));
+    bool const can_union = !prepare_only && qsa_union_window && !fp8_union_decode_skip
         && (!pack_gqa_.has_value() || pack_gqa_.value())
         && run_qsa_union_supported(union_candidate)
         && q.is_contiguous() && k.stride(-1) == 1 && v.stride(-1) == 1 && out.is_contiguous()
@@ -1642,18 +1734,27 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         && int64_t(num_pages) * page_size <= std::numeric_limits<int>::max()
         && aligned && !overlaps_output(q) && !overlaps_output(k) && !overlaps_output(v)
         && !overlaps_output(page_table) && !overlaps_output(cu_seqlens_q)
-        && !overlaps_output(*seqused_k_) && (!qsa_query_loc_ || !overlaps_output(*qsa_query_loc_));
+        && !overlaps_output(*seqused_k_) && (!qsa_query_loc_ || !overlaps_output(*qsa_query_loc_))
+        && (!q_descale_ || !overlaps_output(*q_descale_))
+        && (!k_descale_ || !overlaps_output(*k_descale_))
+        && (!v_descale_ || !overlaps_output(*v_descale_));
 #endif
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT)
     // Packing is resolved only after the initial split heuristic. Refine the
     // automatic count before allocating split buffers, using the same direct
     // path eligibility as launch and scheduler metadata.
+#ifndef FA3_HLLM_BUILD
+    bool const batched_gather = qsa_batched_gather(params)
+        && (!qsa_query_loc_ || qsa_query_loc_->numel() - 1 == params.total_q);
+#else
+    constexpr bool batched_gather = false;
+#endif
     if (num_splits <= 0 && qsa_sm89_small_cache_wave(params)) { params.num_splits = 1; }
     else if (num_splits <= 0
         && qsa_small_decode_2048(params)
         && qsa_config_supported(params)
-        && (qsa_sm89_uses_single_tile(params) || qsa_sm80_uses_single_tile(params))
+        && (batched_gather || qsa_sm89_uses_single_tile(params) || qsa_sm80_uses_single_tile(params))
         && !rotary_cos_.has_value() && !rotary_sin_.has_value()
         && !q_v_.has_value() && !s_aux_.has_value()
         // A wide table can still describe short-context prefill. Keep its
@@ -1662,7 +1763,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         int64_t const work = int64_t(params.h_k) * params.total_q;
         // Limit merge work for SM80's two-warp tiles and small SM89 grids.
         int const slots = std::max(1, params.num_sm * (params.arch == 80
-            ? (params.h == 8 ? 16 : 24) : (work <= 16 ? 8 : 16)));
+            ? (params.h == 8 ? 16 : 24) : (!batched_gather && work <= 16 ? 8 : 16)));
         int const num_n_blocks = (params.seqlen_k + 15) / 16;
         bool const tiny_grid = int64_t(params.total_q) * params.h <= 64;
         int const limit = std::min(tiny_grid && params.arch != 80 ? 64 : 32,
@@ -1709,7 +1810,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         // Large-cache GQA16 batches use the existing four-warp pipeline.
         // Four splits improve sparse-load latency hiding without a large merge.
         if (qsa_sm89_large_decode(params)) { splits = std::min(4, limit); }
-        params.num_splits = splits;
+        // Keep a larger initial partition count for long gathers.
+        params.num_splits = batched_gather ? std::max(params.num_splits, splits) : splits;
     }
 #endif
 
@@ -1755,17 +1857,9 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // A prepared plan contains immutable per-request splits and their maximum.
     // Keep the persistent scheduler's 32 atomic counters private to each launch.
     bool using_prepared_plan = false;
-    bool dynamic_decode = false;
 #ifdef USE_PPU
-    bool const supports_plan = params.arch == 89 && paged_KV && is_varlen
-        && params.is_bf16 && params.d == 256 && params.dv == 256 && !params.is_qsa
-        && !params.knew_ptr && !params.is_local && !params.softcap;
     TORCH_CHECK(!(prepare_only || scheduler_workspace_.has_value()) || supports_plan,
                 "prepared scheduler requires BF16 paged hd256 attention on SM89");
-    // The caller knows the phase. A short query in a mixed PnD workload is
-    // insufficient to opt in. Respect explicit split/packing and used-Q overrides.
-    dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
-        && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
     params.prepared_decode_tiles = dynamic_decode;
     int64_t plan_words = use_dynamic_split ? int64_t(params.b) + 1 : 0;
     // Preserve the upstream preference for prepare, before replacing it with buffer capacity.
@@ -1968,6 +2062,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         params.rotary_dim = rotary_cos.size(1) * 2;
         TORCH_CHECK(params.rotary_dim <= head_size, "rotary_dim must be <= headdim");
         TORCH_CHECK(params.rotary_dim % 16 == 0, "Only rotary dimensions divisible by 16 are currently supported");
+        TORCH_CHECK(!is_fp8 || is_rotary_interleaved || params.rotary_dim % 32 == 0,
+                    "Non-interleaved FP8 rotary requires rotary_dim divisible by 32");
         const int seqlen_ro = rotary_cos.size(0);
         if (paged_KV) {
             TORCH_CHECK(seqlen_ro >= seqlen_k, "cos/sin seqlen must be at least the seqlen of KV cache");
@@ -2067,7 +2163,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         params.lseaccum_head_stride = softmax_lse_accum.stride(-2);
     }
 
-    if (q_type == at::ScalarType::Float8_e4m3fn) {
+    if (is_fp8) {
         if (q_descale_.has_value()) {
             auto q_descale = q_descale_.value();
             CHECK_DEVICE(q_descale);
@@ -2170,6 +2266,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         if (!launched && flash::is_d256_training_fwd_shape(params)
                 && sm_margin == 0 && !pack_gqa_.value_or(false)) {
             launched = try_d256_training_fwd(params, stream);
+        }
+#endif
+#ifdef FLASHATTENTION_HAS_D192_TEAM
+        if (!launched && params.d == 192 && params.dv == 128 && sm_margin == 0
+                && !pack_gqa_.value_or(false) && !using_prepared_plan) {
+            launched = try_d192_team_fwd(params, stream);
         }
 #endif
         if (!launched) {
