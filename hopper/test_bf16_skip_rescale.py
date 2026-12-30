@@ -157,3 +157,59 @@ def test_hd128_noncausal_query_suffixes():
     full = forward(93)
     for width in (1, 31, 32, 64):
         assert torch.equal(forward(width).view(torch.int16), full[:, -width:].view(torch.int16))
+
+
+@pytest.fixture
+def hd128_team_inputs():
+    if disable_hd128 or "M890" not in device_name:
+        pytest.skip("requires M890 HD128 team kernels")
+    # 8K queries and 16 heads give both dense and paged team kernels enough work.
+    n = 8192
+    rng = torch.Generator().manual_seed(42)
+    q = torch.randn(n, 16, 128, generator=rng).bfloat16().cuda()
+    k, v = torch.randn(2, n, 8, 128, generator=rng).bfloat16().cuda().unbind()
+    return q, k, v
+
+
+def check_hd128_team_dispatch(forward, n):
+    torch.use_deterministic_algorithms(False)
+    default = forward(n).view(torch.int16)
+
+    torch.use_deterministic_algorithms(True)
+    full = forward(n).view(torch.int16)
+    # This input distinguishes the default team kernel from compensated forward.
+    assert not torch.equal(full, default)
+    for width in (1, 31, 65):
+        assert torch.equal(forward(width).view(torch.int16), full[-width:]), width
+
+    torch.use_deterministic_algorithms(False)
+    assert torch.equal(forward(n).view(torch.int16), default)
+
+
+def test_hd128_dense_team_deterministic(hd128_team_inputs):
+    q, k, v = hd128_team_inputs
+
+    def forward(width):
+        return flash_attn_func(
+            q[None, -width:], k[None], v[None], causal=True, num_splits=1, pack_gqa=False,
+        )[0]
+
+    check_hd128_team_dispatch(forward, len(q))
+
+
+@pytest.mark.skipif(os.getenv("FLASH_ATTENTION_DISABLE_PAGEDKV") == "TRUE", reason="requires paged KV")
+def test_hd128_paged_team_deterministic(hd128_team_inputs):
+    q, k, v = hd128_team_inputs
+    n, page = len(q), 16
+    table = torch.arange(n // page, dtype=torch.int32, device=q.device)[None]
+    k_cache, v_cache = (x.unflatten(0, (-1, page)) for x in (k, v))
+    lengths = offsets(n)
+
+    def forward(width):
+        return flash_attn_with_kvcache(
+            q[-width:], k_cache, v_cache, page_table=table, cache_seqlens=lengths,
+            cu_seqlens_q=offsets(0, width), max_seqlen_q=width, max_seqlen_k=n,
+            causal=True, num_splits=1, pack_gqa=False,
+        )
+
+    check_hd128_team_dispatch(forward, n)
