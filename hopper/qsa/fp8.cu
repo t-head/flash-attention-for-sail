@@ -1,5 +1,7 @@
 // Copyright (c) 2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD.
+#if defined(FLASHATTENTION_QSA_FP8) && FLASHATTENTION_ENABLE_DECOUPLED
 #define FLASHATTENTION_QSA_GROUP4_FAST
+#endif
 #include "flash_fwd_launch_template.h"
 
 #ifdef FLASHATTENTION_QSA_FP8
@@ -7,34 +9,38 @@
 #error "QSA FP8 requires ACTLIZE hardware FP8 conversion support"
 #endif
 namespace qsa {
-struct Fp8SingleQuery : flash::QsaConfig {
-    static constexpr bool TsmQ = true;
-    static constexpr int Group = 6, M = 16, N = 32, Warps = 1, Stages = 1;
-    static constexpr int RowBytes = 128, KVStride = 256;
-    static constexpr bool QRegs = false, TsmKV = true, FixedGroup = false;
-    static constexpr bool ShareKV = true;
+struct Fp8Base : flash::QsaConfig {
+    static constexpr bool TsmQ = true, TsmKV = true;
+    static constexpr int Group = 1, M = 16, N = 32, Warps = 1, Stages = 1;
+    static constexpr int RowBytes = 0, KVStride = 0;
+    static constexpr bool QRegs = true, FixedGroup = false, ShareKV = false;
     static constexpr int VParts = 1;
+    static constexpr bool DirectIndex = false, DirectGroupIndex = true, SingleTile = false;
+    static constexpr bool Fp8DirectSplit = true;
+};
+// Generalized tuned decode & flat-KV kernels: N=32, Stages=1 (16 KB TSM -> 16 CTAs/CU).
+// Unsplit S0 (decode / MTP / Union QueryFirst fallback) caches KV in L1 and schedules query-first;
+// split decode S1 streams global. H8 variants trim padded high rows 8..15 for GQA 1..8.
+struct Fp8TunedDirectS1 : Fp8Base {
+    static constexpr int N = 32, Stages = 1, RowBytes = 128;
     static constexpr bool DirectIndex = false, SingleTile = true;
 };
-struct Fp8SixHead : Fp8SingleQuery {
-    static constexpr bool FixedGroup = true;
+struct Fp8TunedDirect : Fp8TunedDirectS1 {
+    static constexpr bool CacheKVInL1 = true, QueryFirst = true;
 };
-// H24 uses two independent V partitions for both decode and prefill.
-struct Fp8TwoVPart : Fp8SingleQuery {
-    static constexpr bool ShareKV = false;
-    static constexpr bool QRegs = true;
-    static constexpr int VParts = 2;
+struct Fp8TunedDirectH8S1 : Fp8TunedDirectS1 {
+    static constexpr bool TrimHighRows = true;
 };
-// The generic path uses the existing persistent QSA scheduler for arbitrary
-// query lengths, KV head counts, page sizes and strided physical caches.
-struct Fp8Generic : Fp8SingleQuery {
-    static constexpr int RowBytes = 0, KVStride = 0;
-    static constexpr bool ShareKV = false, QRegs = true, SingleTile = false;
+struct Fp8TunedDirectH8 : Fp8TunedDirect {
+    static constexpr bool TrimHighRows = true;
 };
-struct Fp8Generic32 : Fp8Generic {
-    static constexpr int M = 32, Warps = 2;
+// Universal fallback for GQA 1..32 non-flat/strided/gapped/varlen/b>65535:
+// 2 warps, M=32, N=64, Stages=2, Q in TSM (0 B stack), Fp8PvNsplit on unsplit.
+struct Fp8Generic32 : Fp8Base {
+    static constexpr int M = 32, N = 64, Warps = 2, Stages = 2;
+    static constexpr bool QRegs = false;
 };
-template <bool Split, class Config = Fp8SingleQuery>
+template <bool Split, class Config = Fp8Generic32>
 void launch_fp8(Flash_fwd_params &p, hggcStream_t stream) {
     run_flash_fwd<89, 256, 256 / Config::VParts, 1, cutlass::float_e4m3_t, cutlass::bfloat16_t,
                   true, false, false, true, true, false, 1, false, false, true, Split, false, false,
@@ -48,17 +54,17 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
     if (!qsa_fp8_config_supported(p) || !p.pack_gqa) {
         return false;
     }
-    if (qsa_fp8_uses_tuned_layout(p)) {
-        if (p.num_splits == 1) {
-            if (p.h_k == 2) { launch_fp8<false, Fp8TwoVPart>(p, stream); }
-            else { launch_fp8<false, Fp8SixHead>(p, stream); }
+    if (qsa_fp8_uses_query_first(p)) {
+        if (p.h / p.h_k <= 8) { launch_fp8<false, Fp8TunedDirectH8>(p, stream); }
+        else { launch_fp8<false, Fp8TunedDirect>(p, stream); }
+    } else if (qsa_fp8_uses_tuned_layout(p)) {
+        if (p.h / p.h_k <= 8) {
+            if (p.num_splits == 1) { launch_fp8<false, Fp8TunedDirectH8>(p, stream); }
+            else { launch_fp8<true, Fp8TunedDirectH8S1>(p, stream); }
         } else {
-            if (p.h_k == 2) { launch_fp8<true, Fp8TwoVPart>(p, stream); }
-            else { launch_fp8<true, Fp8SixHead>(p, stream); }
+            if (p.num_splits == 1) { launch_fp8<false, Fp8TunedDirect>(p, stream); }
+            else { launch_fp8<true, Fp8TunedDirectS1>(p, stream); }
         }
-    } else if (p.h / p.h_k <= 16) {
-        if (p.num_splits == 1) { launch_fp8<false, Fp8Generic>(p, stream); }
-        else { launch_fp8<true, Fp8Generic>(p, stream); }
     } else {
         if (p.num_splits == 1) { launch_fp8<false, Fp8Generic32>(p, stream); }
         else { launch_fp8<true, Fp8Generic32>(p, stream); }
@@ -72,16 +78,65 @@ bool run_qsa_fp8(Flash_fwd_params &p, hggcStream_t stream) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) && !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FA3_HLLM_BUILD)
 namespace qsa_pipeline {
 struct Group4Prefix : flash::QsaConfig {
-    static constexpr int M = 64, N = 32, Warps = 4, Stages = 1, RowBytes = 64, PrefetchB = 2;
+    using Element = cutlass::bfloat16_t;
+    static constexpr int PageBlock = 16;
+    static constexpr int M = 128, N = 32, Warps = 8, Stages = 1, RowBytes = 128, PrefetchB = 2;
     static constexpr bool CacheKVInL1 = true;
     static constexpr bool DirectIndex = true, SingleTile = true, GroupPrefix = true;
     static constexpr bool QRegs = false, TsmQ = true, TsmKV = true;
     static constexpr bool AdaptiveVWait = true, ReuseTokenIndices = true;
 };
+struct Group4PrefixLong : Group4Prefix {
+    static constexpr int M = 64, Warps = 4, RowBytes = 64;
+};
+struct Group4PrefixGqa12 : Group4PrefixLong {
+    static constexpr bool EarlyIndex = false;
+    static constexpr bool FixedGroup = true;
+    static constexpr int Group = 12;
+};
+
+struct Group4PrefixGqa12Short : Group4PrefixGqa12 {
+    static constexpr bool EarlyIndex = true;
+};
+
+#ifdef FLASHATTENTION_QSA_FP8
+struct Fp8Group4PrefixM64 : flash::QsaConfig {
+    using Element = cutlass::float_e4m3_t;
+    static constexpr int PageBlock = 1;
+    static constexpr int M = 64, N = 64, Warps = 4, Stages = 2, RowBytes = 128;
+    static constexpr bool CacheKVInL1 = true;
+    static constexpr bool DirectIndex = true, SingleTile = true, GroupPrefix = true;
+    static constexpr bool QRegs = false, TsmQ = true, TsmKV = true;
+    static constexpr bool ReuseTokenIndices = true;
+};
+#endif
+
+template <typename Config>
+void launch_micro_impl(Flash_fwd_params& p, hggcStream_t stream) {
+    run_flash_fwd<89, 256, 256, 1, typename Config::Element, cutlass::bfloat16_t,
+        false, false, false, true, true, false, Config::PageBlock, false, false,
+        true, false, false, false, false, false, true, Config>(p, stream);
+}
+
 void launch_micro(Flash_fwd_params& p, hggcStream_t stream) {
-    run_flash_fwd<89, 256, 256, 1, cutlass::bfloat16_t, cutlass::bfloat16_t,
-        false, false, false, true, true, false, 16, false, false,
-        true, false, false, false, false, false, true, Group4Prefix>(p, stream);
+#ifdef FLASHATTENTION_QSA_FP8
+    if (p.is_e4m3) {
+        launch_micro_impl<Fp8Group4PrefixM64>(p, stream);
+        return;
+    }
+#endif
+    if (p.h_k > 0 && p.h == 12 * p.h_k) {
+        if (int64_t(p.num_pages) * p.page_size <= 8192) {
+            launch_micro_impl<Group4PrefixGqa12Short>(p, stream);
+        } else {
+            launch_micro_impl<Group4PrefixGqa12>(p, stream);
+        }
+    } else if (p.h_k > 0 && ((p.h == 16 * p.h_k && p.knew_head_stride == 4)
+            || p.h <= 8 * p.h_k)) {
+        launch_micro_impl<Group4PrefixLong>(p, stream);
+    } else {
+        launch_micro_impl<Group4Prefix>(p, stream);
+    }
 }
 }
 #endif

@@ -149,8 +149,11 @@ struct Flash_fwd_params : public Qkv_params {
     bool is_bf16;
     bool is_fp32;
     bool is_e4m3;
+    bool is_e5m2;
     bool is_causal;
     bool is_local;
+
+    bool is_fp8() const { return is_e4m3 || is_e5m2; }
 
     bool is_rotary_interleaved;
 
@@ -199,6 +202,36 @@ struct Flash_fwd_params : public Qkv_params {
 
 #endif
 };
+
+#if defined(FLASHATTENTION_PPU_SM89) && defined(USE_PPU) && USE_AIU \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM256) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN)
+#define FLASHATTENTION_HAS_D256_FWD
+namespace flash {
+
+inline bool is_d256_training_fwd_shape(Flash_fwd_params const& params) {
+    if (params.arch != 89 || !params.is_bf16 || params.d != 256 || params.dv != 256) {
+        return false;
+    }
+    if (params.h == 16 && params.h_k == 2) { return true; }
+    // Limit the additional head counts to dense self-attention with enough Q tiles.
+    return params.b == 1 && !params.cu_seqlens_q && !params.cu_seqlens_k && !params.is_local
+        && params.seqlen_q == params.seqlen_k && params.seqlen_q >= 2048
+        && params.h % 2 == 0 && params.h > params.h_k
+        && (params.h > 2 || !params.is_causal || params.seqlen_q >= 4096);
+}
+
+} // namespace flash
+
+bool try_d256_training_fwd(Flash_fwd_params& params, hggcStream_t stream);
+#endif
+
+#if defined(FLASHATTENTION_PPU_SM89) && defined(USE_PPU) && USE_AIU && !defined(FA3_HLLM_BUILD) \
+    && !defined(FLASHATTENTION_DISABLE_SM8x) && !defined(FLASHATTENTION_DISABLE_HDIM192) \
+    && !defined(FLASHATTENTION_DISABLE_VARLEN) && defined(FLASHATTENTION_DISABLE_SM90)
+#define FLASHATTENTION_HAS_D192_TEAM
+bool try_d192_team_fwd(Flash_fwd_params& params, hggcStream_t stream);
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

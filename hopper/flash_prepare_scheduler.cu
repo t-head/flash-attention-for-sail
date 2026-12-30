@@ -15,6 +15,7 @@
 #ifdef USE_PPU
 #include "heuristics.h"
 #include <limits>
+#include <cmath>
 #endif
 
 namespace flash {
@@ -519,15 +520,31 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, hggcStream_t stream, bo
     int const num_n_blocks = (seqlen_k_loaded + blockN - 1) / blockN;
     int const num_m_blocks = (seqlen_q_packgqa + blockM - 1) / blockM;
     int total_mblocks = params.b * params.h_k * ((params.total_q / params.b * (params.h / params.h_k) + blockM - 1) / blockM);
-    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_e4m3 ? 1 : 2);
+    int const size_one_kv_head = params.seqlen_k * (params.d + params.dv) * (params.is_fp8() ? 1 : 2);
+#ifndef FA3_HLLM_BUILD
+    bool const use_ppu_decode = use_ppu_decode_split_heuristic(
+        params.arch, params.seqlen_q, seqlen_k_loaded, total_mblocks,
+        params.d_rounded, params.dv_rounded, params.page_table != nullptr, params.page_size,
+        params.is_qsa, params.is_local);
+    int const eff_occ = ppu_effective_decode_occ(occ, params.d_rounded, params.is_fp8());
+    int num_splits_average = use_ppu_decode
+        ? num_splits_heuristic_ppu_decode(
+              total_mblocks, params.num_sm, eff_occ, num_n_blocks, 128)
+        : num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
+    int const sm_slots = use_ppu_decode
+        ? ppu_decode_target_ctas(params.num_sm, eff_occ)
+        : (params.num_sm * occ);
+#else
     int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
+    int const sm_slots = params.num_sm * occ;
+#endif
 #endif
     flash::prepare_varlen_num_blocks_kernel<<<1 /*grid*/, 1024 /*block*/, 0, stream>>>(
         params.seqlen_q, params.seqlen_k, params.seqlen_knew,
         params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
         params.seqused_q, params.seqused_k, params.leftpad_k,
 #ifdef USE_PPU
-        params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, params.num_sm * occ, params.num_splits, num_splits_average,
+        params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, sm_slots, params.num_splits, num_splits_average,
 #else
         params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, params.num_sm, params.num_splits,
 #endif
@@ -547,5 +564,224 @@ void prepare_decode_dynamic_split(Flash_fwd_params const& p, hggcStream_t stream
         p.num_splits, p.seqlen_q, p.seqlen_k, int64_t(p.total_q) * (p.h / p.h_k),
         p.cu_seqlens_q, p.cu_seqlens_k, p.seqused_k,
         p.leftpad_k, upstream_nosplit, splits);
+}
+#endif
+
+#if defined(FLASHATTENTION_HAS_D256_FWD) || defined(FLASHATTENTION_HAS_D192_TEAM)
+#define FLASHATTENTION_D256_FWD_IMPL
+#include "flash_fwd_launch_template.h"
+#undef FLASHATTENTION_D256_FWD_IMPL
+#endif
+
+#ifdef FLASHATTENTION_HAS_D192_TEAM
+// Keep the public varlen API intact: SeqlenInfo reads the actual used lengths.
+bool try_d192_team_fwd(Flash_fwd_params& p, hggcStream_t stream) {
+    using T = cutlass::bfloat16_t;
+    if (!(p.arch == 89 && p.is_bf16 && p.d == 192 && p.dv == 128 && p.is_causal
+            && p.h == p.h_k && (p.h == 8 || p.h == 16 || p.h == 32 || p.h == 64 || p.h == 128)
+            && p.b > 0 && p.cu_seqlens_q && p.cu_seqlens_k
+            && p.scale_softmax > 0.f && std::isfinite(p.scale_softmax * 1.4426950408889634f)
+            && p.seqlen_q > 8192 && p.seqlen_q <= 32768 && p.seqlen_q == p.seqlen_k
+            && p.total_q == p.total_k && p.total_q > 0 && !p.is_local && !p.is_qsa
+            && p.window_size_left == p.seqlen_k - 1 && p.window_size_right == 0
+            && p.num_splits == 1 && !p.num_splits_dynamic_ptr && p.p_dropout == 1.f && p.softcap == 0.f
+            && !p.page_table && !p.leftpad_k && !p.kv_batch_idx && !p.attention_chunk
+            && !p.knew_ptr && !p.vnew_ptr && !p.qv_ptr && !p.s_aux_ptr
+            && !p.rotary_cos_ptr && !p.rotary_sin_ptr && p.v_dim_stride == 1)) {
+        return false;
+    }
+    auto const aligned = [](void const* ptr, int64_t row_stride, int64_t head_stride) {
+        return reinterpret_cast<uintptr_t>(ptr) % 16 == 0 && row_stride % 8 == 0 && head_stride % 8 == 0;
+    };
+    if (!aligned(p.q_ptr, p.q_row_stride, p.q_head_stride)
+            || !aligned(p.k_ptr, p.k_row_stride, p.k_head_stride)
+            || !aligned(p.v_ptr, p.v_row_stride, p.v_head_stride)
+            || !aligned(p.o_ptr, p.o_row_stride, p.o_head_stride)) {
+        return false;
+    }
+    // Keep the 32-slot schedule through 24K for eight heads.
+    auto launch = [&](auto group64, auto three_waves) {
+        return run_flash_fwd<89, 192, 128, 1, T, T, true, false, false, true, false, false, 1,
+            false, false, false, false, false, false, false, false, false, flash::QsaConfig,
+            false, false, false, false, true /*four teams*/, false,
+            decltype(group64)::value, decltype(three_waves)::value>(p, stream);
+    };
+    // Each CTA covers four 64-row Q tiles. The third band needs 117 slots.
+    if (p.seqlen_q > 116 * 256) {
+        return launch(cute::true_type{}, cute::true_type{});
+    }
+    if (p.seqlen_q > 78 * 256 && (p.seqlen_q > 24576 || p.h >= 16)) {
+        return launch(cute::true_type{}, cute::false_type{});
+    }
+    return launch(cute::false_type{}, cute::false_type{});
+}
+#endif
+
+#ifdef FLASHATTENTION_HAS_D256_FWD
+
+// Keep this entry in an always-built translation unit, independent of generate_kernels.py.
+bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
+    using Element = cutlass::bfloat16_t;
+    // The API can normalize causal into an unmasked window for one query.
+    // With one key, that window is identical to the causal mask.
+    bool const singleton = p.seqlen_q == 1 && p.seqlen_k == 1;
+    // For one sequence the dense storage has the same rows and LSE layout.
+    // Null cumulative lengths use the extent carried in the kernel parameters.
+    bool const same_layout = (p.cu_seqlens_q == nullptr) == (p.cu_seqlens_k == nullptr);
+    bool const single_sequence = p.b == 1 && same_layout
+        && p.seqlen_q == p.total_q && p.seqlen_k == p.total_k && p.total_q == p.total_k;
+    bool const packed_sequences = p.b > 1 && p.cu_seqlens_q && p.cu_seqlens_k;
+    bool const fixed_batch = p.b > 1 && !p.cu_seqlens_q && !p.cu_seqlens_k;
+    // Short cross-attention and large batches of short sequences have enough
+    // work for the smaller persistent CTA to hide its setup cost.
+    bool const prefer_persistent = packed_sequences && p.seqlen_q <= 1024
+        && p.seqlen_k <= 1024 && (p.b >= 32 || p.cu_seqlens_q != p.cu_seqlens_k);
+    // A team covers four heads. With enough independent groups, four
+    // resident persistent CTAs per CU beat one team, even without PackGQA
+    // when the second Q tile needs a third 48-column K/V load.
+    int64_t const head_groups = int64_t(p.b) * (p.h / 4);
+    bool const fixed_self = fixed_batch && p.seqlen_q == p.seqlen_k;
+    bool const short_grid = head_groups >= p.num_sm && head_groups < 6LL * p.num_sm;
+    // Preserve the narrow kernel for decode and unpacked 16-row tiles.
+    if (fixed_self && (singleton || (short_grid && !p.pack_gqa && p.use_kblockm_16))) {
+        return false;
+    }
+    if (fixed_batch && p.seqlen_q > 32 && p.seqlen_q <= 128 && p.num_sm > 0) {
+        if (p.seqlen_q <= 64 && p.seqlen_k <= 64) {
+            if (fixed_self && p.seqlen_q > 56 && 4 * head_groups < p.num_sm) { return false; }
+            int const waves = p.seqlen_k <= 48 ? (p.pack_gqa ? 11 : 16) : (p.pack_gqa ? 6 : 8);
+            if (head_groups >= waves * p.num_sm) { return false; }
+        } else if (p.seqlen_q == p.seqlen_k && p.seqlen_k > 2 * 48 && head_groups >= 11LL * p.num_sm) {
+            return false;
+        }
+    }
+    // A fixed packed grid avoids resetting and updating the persistent tile counter.
+    // Up to 32 rows, or just past one 48-row K/V load, use it for moderate grids.
+    // At 8:1 GQA, the eighth packed Q tile starts at 57 rows.
+    bool const short_pack = short_grid && (p.seqlen_q <= 32 || (p.seqlen_q > 48 && p.seqlen_q <= 56));
+    int64_t const two_tile_blocks = 2 * head_groups;
+    bool const direct_pack = fixed_self && p.pack_gqa && p.num_sm > 0
+        && (short_pack || (p.seqlen_q > 64 && p.seqlen_q <= 112
+            && 2 * two_tile_blocks >= 5LL * p.num_sm && two_tile_blocks < 4LL * p.num_sm));
+    // Estimate the other segments without reading cu_seqlens on the host.
+    constexpr int64_t kShortRows = 256;
+    int64_t const rows = int64_t(p.total_q) - p.seqlen_q;
+    int64_t const count = p.b - 1;
+    // Pack partial second Q tiles, especially past the two 48-column K/V
+    // loads at 96 rows. A sparse third Q tile pays for another prefix scan,
+    // so packing still helps at a slightly higher longest-sequence cost.
+    bool const second_tail = rows > 64 * count && rows <= 112 * count;
+    bool const third_tail = rows > 128 * count && rows <= 144 * count;
+    bool const compact_pack = packed_sequences && p.pack_gqa && p.b > 2LL * p.num_sm
+        && p.seqlen_q == p.seqlen_k && p.total_q == p.total_k && p.seqlen_q > 1024
+        && (second_tail || third_tail)
+        && int64_t(p.seqlen_q) * p.seqlen_k <= kShortRows * kShortRows * p.b * (third_tail ? 6 : 5) / 4;
+    if (p.pack_gqa && p.b > 1 && !direct_pack && !compact_pack) {
+        // Four packed CTAs fit per SM. Below two full 64-row tiles
+        // per KV head, a long scan needs more parallel Q heads.
+        int const waves = p.seqlen_q < 16 && p.seqlen_k > 1024 ? 2 : 1;
+        if (p.seqlen_q <= 32 && int64_t(p.b) * p.h >= 4 * waves * p.num_sm) {
+            return false;
+        }
+        // A sparse final Q tile still scans the full K prefix. At high
+        // occupancy packing also pays off for a half-full last tile.
+        if (fixed_batch && p.seqlen_q <= 160 && p.num_sm > 0) {
+            int const tiles = (p.seqlen_q + 63) / 64;
+            int const tail = p.seqlen_q - 64 * (tiles - 1);
+            int64_t const blocks = head_groups * tiles;
+            bool const two_tiles = tiles == 2 && p.seqlen_q == p.seqlen_k
+                && blocks >= 4LL * p.num_sm;
+            if (p.seqlen_k <= 256) {
+                int max_tail = blocks >= 6LL * p.num_sm ? (tiles == 1 ? 40 : 48)
+                    : blocks > 3LL * p.num_sm ? 16 : 8;
+                // At moderate grid sizes a well-filled second Q tile benefits
+                // from head parallelism. A third K/V load needs more valid rows.
+                if (two_tiles && blocks <= 8LL * p.num_sm) {
+                    max_tail = blocks > 7LL * p.num_sm ? 28 : 24;
+                    if (p.seqlen_k > 2 * 48 && blocks >= 5LL * p.num_sm) { max_tail = 40; }
+                }
+                if (blocks >= p.num_sm && tail <= max_tail) { return false; }
+            }
+            // The last partial wave costs a full scan even for a dense tail.
+            if (tiles == 2 && (tail <= 8 || two_tiles) && blocks > 3LL * p.num_sm) {
+                int64_t const capacity = (blocks + p.num_sm - 1) / p.num_sm * p.num_sm;
+                if (8 * blocks <= 7 * capacity) { return false; }
+            }
+        }
+        if (fixed_batch && p.b >= 8 && p.seqlen_q > p.seqlen_k && p.seqlen_k <= 128) {
+            return false;
+        }
+        // For short THD batches, pack a sparse second or third tile.
+        // Small batches still benefit from parallel Q heads.
+        if (packed_sequences && p.b >= 8 && p.seqlen_q > 64 && p.seqlen_q <= 2 * 64 + 16
+            && (p.seqlen_q - 1) % 64 < (p.b >= 16 ? 32 : 8)) {
+            return false;
+        }
+        // A mean just beyond 64 rows can hide many sparse second tiles.
+        // Account for both tiles when comparing the short segments with the
+        // longest scan. Keep the one-tile budget for full 64-row segments.
+        int const short_tiles = rows > 64 * count && rows <= 96 * count ? 2 : 1;
+        if (packed_sequences && p.seqlen_q > 1024 && rows <= kShortRows * count
+            && int64_t(p.seqlen_q) * p.seqlen_k <= kShortRows * kShortRows * p.b * short_tiles) {
+            int64_t const tiles = int64_t(p.seqlen_q / 64) * (p.seqlen_k / 48);
+            bool const small_batch = p.b <= 2 * p.num_sm;
+            int64_t const min_tiles = small_batch && rows > 48 * count ? 12
+                : !small_batch && rows > 32 * count ? 17 : 14;
+            bool const keep_teams = p.seqlen_q == p.seqlen_k && p.total_q == p.total_k
+                && rows >= 24 * count && rows <= 64 * count && tiles >= min_tiles * p.b;
+            if (!keep_teams) { return false; }
+        }
+    }
+    bool const bidirectional = single_sequence && !p.cu_seqlens_q && !p.is_causal
+        && p.seqlen_q >= 2048 && p.window_size_right == p.seqlen_q - 1;
+    if (!(p.v_dim_stride == 1
+            && (p.is_causal || singleton || bidirectional) && !p.is_local
+            && (single_sequence || packed_sequences || fixed_batch)
+            && !prefer_persistent
+            && p.seqlen_q > 0 && p.seqlen_k > 0
+            && p.window_size_left == p.seqlen_k - 1 && (p.window_size_right == 0 || bidirectional)
+            && p.p_dropout == 1.f && p.softcap == 0.f && p.num_splits == 1
+            && !p.page_table && !p.seqused_q && !p.seqused_k && !p.is_qsa
+            && !p.leftpad_k && !p.kv_batch_idx && !p.attention_chunk
+            && !p.knew_ptr && !p.vnew_ptr && !p.qv_ptr && !p.s_aux_ptr
+            && !p.num_splits_dynamic_ptr && !p.rotary_cos_ptr && !p.rotary_sin_ptr)) {
+        return false;
+    }
+    auto const aligned = [](void const* ptr, int64_t row_stride, int64_t head_stride) {
+        return reinterpret_cast<uintptr_t>(ptr) % 16 == 0 && row_stride % 8 == 0 && head_stride % 8 == 0;
+    };
+    if (!aligned(p.q_ptr, p.q_row_stride, p.q_head_stride)
+            || !aligned(p.k_ptr, p.k_row_stride, p.k_head_stride)
+            || !aligned(p.v_ptr, p.v_row_stride, p.v_head_stride)
+            || !aligned(p.o_ptr, p.o_row_stride, p.o_head_stride)) {
+        return false;
+    }
+    if (fixed_batch && (p.q_batch_stride % 8 != 0 || p.k_batch_stride % 8 != 0
+            || p.v_batch_stride % 8 != 0 || p.o_batch_stride % 8 != 0)) {
+        return false;
+    }
+
+    auto launch = [&](auto varlen, auto causal, auto single_kv, auto pack) {
+        return run_flash_fwd<89, 256, 256, 1, Element, Element,
+            decltype(causal)::value, false, false, decltype(varlen)::value, false, false, 1, false, false,
+            decltype(pack)::value, false, false, false, false, false, false, flash::QsaConfig,
+            false, false, false, false, true /*D256Training*/, decltype(single_kv)::value>(p, stream);
+    };
+    constexpr std::true_type yes{};
+    constexpr std::false_type no{};
+#ifndef FLASHATTENTION_DISABLE_PACKGQA
+    if (direct_pack) { return launch(no, yes, no, yes); }
+    if (compact_pack) { return launch(yes, yes, no, yes); }
+#endif
+    if (bidirectional) { return launch(no, no, no, no); }
+    // Multi-sequence THD, long scans and partial head groups share the
+    // general team grid. The dense short path needs no slot lookup.
+    if (packed_sequences || p.seqlen_k >= 8192 || p.h % 4 != 0) {
+        return launch(yes, yes, no, no);
+    }
+    if (fixed_batch && p.seqlen_q == p.seqlen_k && p.seqlen_k <= 48) {
+        return launch(no, yes, yes, no);
+    }
+    return launch(no, yes, no, no);
 }
 #endif
