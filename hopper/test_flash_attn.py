@@ -1200,6 +1200,187 @@ def test_flash_attn_hd64_strided_kv(sq, kv_heads, dtype):
         )
 
 
+@pytest.mark.skipif(
+    DISABLE_HDIM96 or DISABLE_BACKWARD, reason="requires HD96 backward"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize("d,dv", [(72, 72), (80, 80), (64, 72), (64, 80)])
+@pytest.mark.parametrize(
+    "softcap", [0.0] + ([] if DISABLE_SOFTCAP else [15.0])
+)
+def test_flash_attn_hd96_backward_fake_shape(d, dv, softcap, dtype):
+    from flash_attn_interface import _flash_attn_backward_fake
+
+    if d != dv and DISABLE_HDIMV:
+        pytest.skip("asymmetric head dimensions are disabled")
+    # Backward selects the tile by max(d, dv), even when d fits HD64.
+    q, k, v, out, dout = (
+        torch.randn(1, 129, 4, width, device="cuda", dtype=dtype)
+        for width in (d, d, dv, dv, dv)
+    )
+    lse = torch.randn(1, 4, 129, device="cuda", dtype=torch.float32)
+    dq, dk, dv_out = (torch.empty_like(x) for x in (q, k, v))
+    real = torch.ops.flash_attn_3.bwd(
+        dout, q, k, v, out, lse, dq, dk, dv_out, softcap=softcap
+    )[3]
+    fake = _flash_attn_backward_fake(dout, q, k, v, out, lse, softcap=softcap)
+    assert fake.shape == real.shape
+
+
+@pytest.mark.skipif(
+    DISABLE_HDIM96 or DISABLE_BACKWARD, reason="requires HD96 backward"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+@pytest.mark.parametrize(
+    "d,dv,causal,varlen,kv_heads,deterministic,window,softcap",
+    [
+        (72, 72, False, False, 4, False, (-1, -1), 0.0),
+        (72, 72, True, True, 2, True, (-1, -1), 0.0),
+        (80, 80, False, False, 4, True, (-1, -1), 0.0),
+        (80, 80, True, True, 2, True, (-1, -1), 0.0),
+        (80, 80, False, False, 2, False, (31, 7), 0.0),
+        # Asymmetric inputs require d <= 64. V selects HD96 here.
+        (64, 72, False, False, 4, True, (-1, -1), 0.0),
+        (8, 72, False, False, 4, False, (-1, -1), 0.0),
+        (32, 80, True, True, 2, True, (-1, -1), 0.0),
+        (64, 80, False, True, 2, False, (-1, -1), 0.0),
+        (64, 80, True, False, 2, True, (-1, -1), 0.0),
+        (56, 72, False, False, 4, False, (-1, -1), 0.0),
+        (40, 80, False, False, 4, False, (-1, -1), 0.0),
+        (64, 96, True, True, 2, False, (-1, -1), 0.0),
+        (72, 72, False, False, 4, False, (31, 7), 0.0),
+        (80, 80, False, False, 2, False, (-1, -1), 2.0),
+        (88, 88, False, False, 4, False, (-1, -1), 0.0),
+        (96, 96, False, False, 4, True, (-1, -1), 0.0),
+        (88, 88, False, False, 4, False, (31, 7), 0.0),
+        (96, 96, False, False, 2, False, (-1, -1), 2.0),
+    ],
+)
+def test_flash_attn_hd96_backward_padded_head_dim(
+    d, dv, causal, varlen, kv_heads, deterministic, window, softcap, dtype,
+):
+    if varlen and os.getenv(
+        "FLASH_ATTENTION_DISABLE_VARLEN", "FALSE"
+    ) == "TRUE":
+        pytest.skip("variable-length attention is disabled")
+    if d != dv and DISABLE_HDIMV:
+        pytest.skip("asymmetric head dimensions are disabled")
+    if window != (-1, -1) and DISABLE_LOCAL:
+        pytest.skip("local attention is disabled")
+    if softcap and DISABLE_SOFTCAP:
+        pytest.skip("softcap is disabled")
+    torch.manual_seed(42)
+    qlens = [129, 63] if varlen else [129]
+    klens = [151, 95] if varlen else [151]
+
+    def make_input(shape):
+        if shape[-1] in (72, 80):
+            # Poison padding to expose reads past the logical width.
+            storage = torch.full(
+                (*shape[:-1], shape[-1] + 16), float("nan"),
+                device="cuda", dtype=dtype,
+            )
+            value = storage[..., :shape[-1]]
+            value.copy_(torch.randn_like(value))
+            return value.requires_grad_()
+        return torch.randn(
+            shape, device="cuda", dtype=dtype, requires_grad=True
+        )
+
+    q = make_input((sum(qlens), 4, d))
+    k = make_input((sum(klens), kv_heads, d))
+    v = make_input((sum(klens), kv_heads, dv))
+    if varlen:
+        cu_q = torch.tensor(
+            [0, *itertools.accumulate(qlens)], device="cuda", dtype=torch.int32
+        )
+        cu_k = torch.tensor(
+            [0, *itertools.accumulate(klens)], device="cuda", dtype=torch.int32
+        )
+        out = flash_attn_varlen_func(
+            q, k, v, cu_q, cu_k, max(qlens), max(klens),
+            causal=causal, window_size=window, softcap=softcap,
+            deterministic=deterministic,
+        )
+    else:
+        out = flash_attn_func(
+            q[None], k[None], v[None], causal=causal, window_size=window,
+            softcap=softcap, deterministic=deterministic,
+        )[0]
+    qr, kr, vr = (x.detach().float().requires_grad_() for x in (q, k, v))
+    refs, qstart, kstart = [], 0, 0
+    for nq, nk in zip(qlens, klens):
+        ref, _ = attention_ref(
+            qr[None, qstart:qstart + nq], kr[None, kstart:kstart + nk],
+            vr[None, kstart:kstart + nk],
+            causal=causal, window_size=window, softcap=softcap,
+        )
+        refs.append(ref[0])
+        qstart += nq
+        kstart += nk
+    ref = torch.cat(refs)
+    target = torch.randn_like(ref)
+    loss = (out.float() - target).square().sum() / out.shape[0]
+    ref_loss = (ref - target).square().sum() / ref.shape[0]
+    ordered = deterministic and window == (-1, -1)
+    grads = torch.autograd.grad(loss, (q, k, v), retain_graph=ordered)
+    if ordered:
+        for repeat in range(2):
+            repeated = torch.autograd.grad(
+                loss, (q, k, v), retain_graph=repeat == 0
+            )
+            for actual, previous in zip(repeated, grads):
+                assert torch.equal(
+                    actual.view(torch.int16), previous.view(torch.int16)
+                )
+    ref_grads = torch.autograd.grad(ref_loss, (qr, kr, vr))
+    torch.testing.assert_close(loss, ref_loss, rtol=2e-3, atol=1e-4)
+    tolerance = 1e-2 if dtype == torch.bfloat16 else 2e-3
+    for actual, expected in zip((out, *grads), (ref, *ref_grads)):
+        assert torch.isfinite(actual).all()
+        relative_error = (
+            (actual.float() - expected).norm()
+            / expected.norm().clamp_min(1e-30)
+        )
+        assert relative_error.item() < tolerance
+        torch.testing.assert_close(
+            actual.float(), expected,
+            rtol=0.04 if dtype == torch.bfloat16 else 0.006,
+            atol=0.012 if dtype == torch.bfloat16 else 0.002,
+        )
+
+
+@pytest.mark.skipif(
+    DISABLE_HDIM96 or DISABLE_BACKWARD, reason="requires HD96 backward"
+)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])
+)
+def test_flash_attn_hd96_causal_empty_rows(dtype):
+    # With one key, bottom-right alignment masks all but the last row.
+    torch.manual_seed(314)
+    q = torch.randn(1, 129, 4, 80, device="cuda", dtype=dtype,
+                    requires_grad=True)
+    k = torch.randn(1, 1, 4, 80, device="cuda", dtype=dtype,
+                    requires_grad=True)
+    v = torch.randn(1, 1, 4, 80, device="cuda", dtype=dtype,
+                    requires_grad=True)
+    out = flash_attn_func(q, k, v, causal=True)
+    assert torch.count_nonzero(out[:, :-1]).item() == 0
+    torch.testing.assert_close(out[:, -1:], v, rtol=5e-3, atol=5e-4)
+    dout = torch.randn_like(out)
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)
+    assert all(torch.isfinite(x).all() for x in (dq, dk, dv))
+    # The dQ and dK references are zero. Check absolute error.
+    assert dq.abs().max().item() < 1e-3
+    assert dk.abs().max().item() < 1e-3
+    torch.testing.assert_close(dv, dout[:, -1:], rtol=5e-3, atol=5e-4)
+
+
 @pytest.mark.skipif(cuda_cap != 89 or DISABLE_HDIM128, reason="requires SM89 HD128")
 @pytest.mark.parametrize("kv_heads", [2, 4])
 @pytest.mark.parametrize("dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16]))
