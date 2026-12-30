@@ -15,6 +15,7 @@
 #ifdef USE_PPU
 #include "heuristics.h"
 #include <limits>
+#include <cmath>
 #endif
 
 namespace flash {
@@ -566,10 +567,57 @@ void prepare_decode_dynamic_split(Flash_fwd_params const& p, hggcStream_t stream
 }
 #endif
 
-#ifdef FLASHATTENTION_HAS_D256_FWD
+#if defined(FLASHATTENTION_HAS_D256_FWD) || defined(FLASHATTENTION_HAS_D192_TEAM)
 #define FLASHATTENTION_D256_FWD_IMPL
 #include "flash_fwd_launch_template.h"
 #undef FLASHATTENTION_D256_FWD_IMPL
+#endif
+
+#ifdef FLASHATTENTION_HAS_D192_TEAM
+// Keep the public varlen API intact: SeqlenInfo reads the actual used lengths.
+bool try_d192_team_fwd(Flash_fwd_params& p, hggcStream_t stream) {
+    using T = cutlass::bfloat16_t;
+    if (!(p.arch == 89 && p.is_bf16 && p.d == 192 && p.dv == 128 && p.is_causal
+            && p.h == p.h_k && (p.h == 8 || p.h == 16 || p.h == 32 || p.h == 64 || p.h == 128)
+            && p.b > 0 && p.cu_seqlens_q && p.cu_seqlens_k
+            && p.scale_softmax > 0.f && std::isfinite(p.scale_softmax * 1.4426950408889634f)
+            && p.seqlen_q > 8192 && p.seqlen_q <= 32768 && p.seqlen_q == p.seqlen_k
+            && p.total_q == p.total_k && p.total_q > 0 && !p.is_local && !p.is_qsa
+            && p.window_size_left == p.seqlen_k - 1 && p.window_size_right == 0
+            && p.num_splits == 1 && !p.num_splits_dynamic_ptr && p.p_dropout == 1.f && p.softcap == 0.f
+            && !p.page_table && !p.leftpad_k && !p.kv_batch_idx && !p.attention_chunk
+            && !p.knew_ptr && !p.vnew_ptr && !p.qv_ptr && !p.s_aux_ptr
+            && !p.rotary_cos_ptr && !p.rotary_sin_ptr && p.v_dim_stride == 1)) {
+        return false;
+    }
+    auto const aligned = [](void const* ptr, int64_t row_stride, int64_t head_stride) {
+        return reinterpret_cast<uintptr_t>(ptr) % 16 == 0 && row_stride % 8 == 0 && head_stride % 8 == 0;
+    };
+    if (!aligned(p.q_ptr, p.q_row_stride, p.q_head_stride)
+            || !aligned(p.k_ptr, p.k_row_stride, p.k_head_stride)
+            || !aligned(p.v_ptr, p.v_row_stride, p.v_head_stride)
+            || !aligned(p.o_ptr, p.o_row_stride, p.o_head_stride)) {
+        return false;
+    }
+    // Keep the 32-slot schedule through 24K for eight heads.
+    auto launch = [&](auto group64, auto three_waves) {
+        return run_flash_fwd<89, 192, 128, 1, T, T, true, false, false, true, false, false, 1,
+            false, false, false, false, false, false, false, false, false, flash::QsaConfig,
+            false, false, false, false, true /*four teams*/, false,
+            decltype(group64)::value, decltype(three_waves)::value>(p, stream);
+    };
+    // Each CTA covers four 64-row Q tiles. The third band needs 117 slots.
+    if (p.seqlen_q > 116 * 256) {
+        return launch(cute::true_type{}, cute::true_type{});
+    }
+    if (p.seqlen_q > 78 * 256 && (p.seqlen_q > 24576 || p.h >= 16)) {
+        return launch(cute::true_type{}, cute::false_type{});
+    }
+    return launch(cute::false_type{}, cute::false_type{});
+}
+#endif
+
+#ifdef FLASHATTENTION_HAS_D256_FWD
 
 // Keep this entry in an always-built translation unit, independent of generate_kernels.py.
 bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {

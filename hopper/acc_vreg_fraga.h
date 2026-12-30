@@ -27,7 +27,7 @@ template <typename T> struct NumericArrayConverterPPU<T, float, CONVERTER_BASE_U
   using source_type = cutlass::Array<float, CONVERTER_BASE_UNIT_32>;
   using ElementCompute = T;
   CUTLASS_DEVICE
-  result_type convert(source_type const &src_const) {
+  result_type convert(source_type const &src_const, uint32_t lane = get_lane_id()) {
     result_type result;
     source_type src;
     // copy src to src_copy
@@ -63,10 +63,8 @@ template <typename T> struct NumericArrayConverterPPU<T, float, CONVERTER_BASE_U
 #ifdef SHFL_V1
     result_type final_result;
     // create weight matrix
-    // bool high_phase = threadIdx.x >> 4;
-    // uint32_t inner_idx = threadIdx.x & 0xf;
-    bool high_phase = get_lane_id() >> 4;
-    uint32_t inner_idx = get_lane_id() & 0xf;
+    bool high_phase = lane >> 4;
+    uint32_t inner_idx = lane & 0xf;
     uint32_t row = inner_idx >> 2;
     uint32_t col  = inner_idx & 0x3;
     bool value1 = (!high_phase) && (row==col);
@@ -161,7 +159,7 @@ template <typename T> struct NumericArrayConverterPPU<T, float, CONVERTER_BASE_U
   template <bool Packed = false>
 #endif
   CUTLASS_DEVICE
-  result_type convert(source_type const &src_const) {
+  result_type convert(source_type const &src_const, uint32_t lane = get_lane_id()) {
     result_type result;
     source_type src;
     // copy src to src_copy
@@ -206,8 +204,8 @@ template <typename T> struct NumericArrayConverterPPU<T, float, CONVERTER_BASE_U
     // create weight matrix
     // bool high_phase = threadIdx.x >> 4;
     // uint32_t inner_idx = threadIdx.x & 0xf;
-    bool high_phase = get_lane_id() >> 4;
-    uint32_t inner_idx = get_lane_id() & 0xf;
+    bool high_phase = lane >> 4;
+    uint32_t inner_idx = lane & 0xf;
     uint32_t row = inner_idx >> 2;
     uint32_t col  = inner_idx & 0x3;
     bool value1 = (!high_phase) && (row==col);
@@ -300,7 +298,7 @@ template <typename T, int N> struct NumericArrayConverterPPU<T, float, N> {
   using ElementCompute = T;
 
   CUTLASS_DEVICE
-  static result_type convert(source_type const &source) {
+  static result_type convert(source_type const &source, uint32_t lane = get_lane_id()) {
     using scalar_result_type = typename result_type::Element;
     using scalar_source_type = typename source_type::Element;
 
@@ -316,7 +314,7 @@ template <typename T, int N> struct NumericArrayConverterPPU<T, float, N> {
 
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < N / VEC_WIDTH; ++i) {
-        result_ptr[i] = convert_vector_.convert(source_ptr[i]);
+        result_ptr[i] = convert_vector_.convert(source_ptr[i], lane);
       }
     } else {
       constexpr int VEC_WIDTH = CONVERTER_BASE_UNIT_8;
@@ -329,7 +327,7 @@ template <typename T, int N> struct NumericArrayConverterPPU<T, float, N> {
 
       CUTLASS_PRAGMA_UNROLL
       for (int i = 0; i < N / VEC_WIDTH; ++i) {
-        result_ptr[i] = convert_vector_.convert(source_ptr[i]);
+        result_ptr[i] = convert_vector_.convert(source_ptr[i], lane);
       }
     }
 
