@@ -224,7 +224,7 @@ def _flash_attn_forward_fake(
 
     # Determine output dtype (FP8 inputs produce BF16 outputs)
     q_type = q.dtype
-    if q_type == torch.float8_e4m3fn:
+    if q_type in (torch.float8_e4m3fn, torch.float8_e5m2):
         out_dtype = torch.bfloat16
     else:
         out_dtype = q_type

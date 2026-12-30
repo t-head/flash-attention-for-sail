@@ -8,7 +8,7 @@
 // compact per-head storage and padded layouts are treated independently.
 inline bool should_use_hd64_wide_q(Flash_fwd_params const& p) {
     if (p.arch != 89 || p.d_rounded != 64 || p.dv_rounded != 64 ||
-        p.is_e4m3 || p.softcap != 0.f || p.num_sm <= 0) {
+        p.is_fp8() || p.softcap != 0.f || p.num_sm <= 0) {
         return false;
     }
     // Empirical crossover for the combined K/V address span, in bytes.
@@ -30,7 +30,7 @@ inline bool should_use_hd64_wide_q(Flash_fwd_params const& p) {
 #include <cmath>
 
 inline bool should_use_hd128_team(Flash_fwd_params const& p) {
-    if (p.arch != 89 || p.is_e4m3 || p.d != 128 || p.dv != 128) { return false; }
+    if (p.arch != 89 || p.is_fp8() || p.d != 128 || p.dv != 128) { return false; }
     if (p.page_table || p.knew_ptr || p.vnew_ptr || p.softcap != 0.f
         || p.num_splits != 1 || p.is_qsa || p.use_kblockm_16 || p.v_dim_stride != 1) {
         return false;
@@ -74,7 +74,7 @@ inline bool should_use_hd128_paged_team(Flash_fwd_params const& p) {
     (void)p;
     return false;
 #else
-    if (p.arch != 89 || p.is_e4m3 || p.d != 128 || p.dv != 128 || p.h <= 0 || p.h % 4 != 0 || p.num_sm <= 0) {
+    if (p.arch != 89 || p.is_fp8() || p.d != 128 || p.dv != 128 || p.h <= 0 || p.h % 4 != 0 || p.num_sm <= 0) {
         return false;
     }
     if (!p.page_table || p.page_size <= 0 || p.page_size % 16 != 0) { return false; }

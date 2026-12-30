@@ -517,10 +517,10 @@ struct CollectiveMainloopFwdSm80 {
     static constexpr bool QsaSingleTile = QsaConfig::SingleTile;
     static constexpr bool GroupPrefix = Is_QSA && QsaConfig::GroupPrefix;
 #ifdef FLASHATTENTION_QSA_FP8
-    static constexpr bool Is_QSA_FP8 = Is_QSA && Is_FP8;
+    static constexpr bool Is_QSA_FP8 = Is_QSA && cute::is_same_v<Element, cutlass::float_e4m3_t>;
     static constexpr bool Fp8GroupPrefix = Is_QSA_FP8 && GroupPrefix;
     static constexpr bool LegacyQsaFp8 = Is_QSA_FP8 && !GroupPrefix;
-    static constexpr bool Fp8UnionQsa = Is_FP8 && !Is_QSA && QsaConfig::SingleTile;
+    static constexpr bool Fp8UnionQsa = cute::is_same_v<Element, cutlass::float_e4m3_t> && !Is_QSA && QsaConfig::SingleTile;
 #else
     static constexpr bool Is_QSA_FP8 = false;
     static constexpr bool Fp8GroupPrefix = false;
@@ -626,6 +626,15 @@ struct CollectiveMainloopFwdSm80 {
     using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split, Is_QSA>;
 
+#ifdef USE_PPU
+    // For FP8 E5M2 inputs, softmax probabilities P lie in [0, 256] (Max_offset=8) and never need
+    // E5M2's dynamic range, so quantizing P to E4M3 doubles mantissa precision via F32E4M3E5M2F32.
+    using ElementP = std::conditional_t<
+        ArchTag::kMinComputeCapability >= 89 && cute::is_same_v<Element, cutlass::float_e5m2_t>,
+        cutlass::float_e4m3_t, Element>;
+#else
+    using ElementP = Element;
+#endif
     using MMA_Atom_Default =
 #ifdef USE_PPU
         std::conditional_t<
@@ -636,7 +645,11 @@ struct CollectiveMainloopFwdSm80 {
                 std::conditional_t<
                     std::is_same_v<Element, cutlass::bfloat16_t>,
                     MMA_Atom<PPU0015_16x16x16_F32BF16BF16F32_TN>,
-                    MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>
+                    std::conditional_t<
+                        std::is_same_v<Element, cutlass::float_e5m2_t>,
+                        MMA_Atom<PPU0015_16x16x32_F32E4M3E5M2F32_TN>,
+                        MMA_Atom<PPU0015_16x16x32_F32E4M3E4M3F32_TN>
+                    >
                 >
             >,
             std::conditional_t<
@@ -658,8 +671,12 @@ struct CollectiveMainloopFwdSm80 {
 #ifdef USE_PPU
     using MMA_Atom_Arch = std::conditional_t<Is_QSA && ArchTag::kMinComputeCapability == 80 && kBlockM == 8,
         MMA_Atom<QsaSM80_8x16x16_F32BF16BF16F32_TN>, MMA_Atom_Default>;
+    using MMA_Atom_QK = std::conditional_t<
+        ArchTag::kMinComputeCapability >= 89 && std::is_same_v<Element, cutlass::float_e5m2_t>,
+        MMA_Atom<PPU0015_16x16x32_F32E5M2E5M2F32_TN>, MMA_Atom_Arch>;
 #else
     using MMA_Atom_Arch = MMA_Atom_Default;
+    using MMA_Atom_QK = MMA_Atom_Arch;
 #endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     static constexpr int kMmaM = Is_QSA ? size<0>(typename MMA_Atom_Arch::Shape_MNK{}) : 16;
@@ -673,7 +690,7 @@ struct CollectiveMainloopFwdSm80 {
                            Layout<Shape<Int<kNWarps>,_1,_1>>>,
         std::conditional_t<QsaReplicateQK,
                            Tile<Int<kBlockM>, Int<16 * kNWarps>, _16>,
-        std::conditional_t<std::is_same_v<Element, cutlass::float_e4m3_t>,
+        std::conditional_t<Is_FP8,
                            Tile<Int<kMmaM * kNWarps>, _16, _32>,
                            Tile<Int<kMmaM * kNWarps>, _16, _16>>>>;
     using TiledMma = std::conditional_t<GroupPrefix && kNWarps == 8 && kBlockM == 64,
@@ -685,7 +702,9 @@ struct CollectiveMainloopFwdSm80 {
         TiledMMA<MMA_Atom_Arch, Layout<Shape<_4, _1, _1>>, Tile<_64, _16, _16>>,
         std::conditional_t<QsaReplicateQK && kBlockN == 32,
         TiledMMA<MMA_Atom_Arch, Layout<Shape<_1, _1, _1>>, Tile<Int<kBlockM>, _16, _16>>,
-        TiledMma>>;
+        std::conditional_t<!std::is_same_v<MMA_Atom_QK, MMA_Atom_Arch>,
+        TiledMMA<MMA_Atom_QK, Layout<Shape<Int<kNWarps>, _1, _1>>, Tile<Int<kMmaM * kNWarps>, _16, _32>>,
+        TiledMma>>>;
 
 #if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_FP8)
     // Epilogue twin of TiledMma for the zero-shfl FP8 V-direct PV path
@@ -3683,7 +3702,7 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (Is_QSA_FP8) {
                     return cute::tuple<>{};
                 } else if constexpr (ArchTag::kMinComputeCapability >= 89) {
-                    return make_tensor_like<Element>(tOrP_acc);
+                    return make_tensor_like<ElementP>(tOrP_acc);
                 } else {
                     return make_tensor(tOrP_acc.data(), make_layout(get<0>(tSrQ.layout()), get<1>(tSrS.layout()), get<2>(tSrS.layout())));
                 }
