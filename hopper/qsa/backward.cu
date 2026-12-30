@@ -659,7 +659,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                     k_src = k + token * p.k_row_stride + kv_head * p.k_head_stride + dim;
                     v_src = v + token * p.v_row_stride + kv_head * p.v_head_stride + dim;
                 }
-                using Copy = PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint4>;
+                using Copy = PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint4>;
                 Copy::copy(*reinterpret_cast<uint4 const*>(k_src), *reinterpret_cast<uint4*>(&sk(col, dim)), valid);
                 if (StageFullV || dim < VWidth) {
                     Copy::copy(*reinterpret_cast<uint4 const*>(v_src), *reinterpret_cast<uint4*>(&sv(col, dim)), valid);
@@ -761,7 +761,7 @@ __global__ void qsa_backward_mma(Flash_bwd_params p, int64_t tile_groups,
                                 int const vdim = (panel + 1) * VWidth + dim;
                                 auto const* src = CacheOffsets ? v + (uint32_t(row) + vdim)
                                     : v + int64_t(row) * p.v_row_stride + kv_head * p.v_head_stride + vdim;
-                                PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<uint4>::copy(*reinterpret_cast<uint4 const*>(src),
+                                PPU_CP_ASYNC_CACHEREADONLY_ZFILL<uint4>::copy(*reinterpret_cast<uint4 const*>(src),
                                     *reinterpret_cast<uint4*>(&sv(col, dim)), col_begin + col < shared.valid_count);
                             }
                             cute::cp_async_fence();

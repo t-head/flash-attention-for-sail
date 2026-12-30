@@ -635,11 +635,9 @@ struct CollectiveMainloopBwdSm80 {
     // TODO: check this write
     using R2SCopyAtomPdS = Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>;
 
-    // We use CACHEGLOBAL instead of CACHEALWAYS for both Q and K/V, since we won't be reading
-    // from the same address by the same threadblock. This is slightly faster.
     using GmemCopyStruct = std::conditional_t<
         Has_cp_async,
-        PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>,
+        PPU_CP_ASYNC_CACHEREADONLY_ZFILL<cute::uint128_t>,
         AutoVectorizingCopyWithAssumedAlignment<128>
     >;
     using GmemCopyAtom = Copy_Atom<GmemCopyStruct, Element>;

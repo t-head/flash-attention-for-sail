@@ -123,6 +123,17 @@ inline bool should_use_decoupled_pipeline(Flash_fwd_params const& p) {
 
 namespace flash {
 
+// A separate scheduler type gives the long R1 grid its own device instance.
+// Grid dimensions, storage and launch checks are shared with the regular path.
+struct R1Group64Scheduler : SingleTileScheduler<true, false, false, 64> {
+    using SingleTileScheduler::SingleTileScheduler;
+};
+
+// Use a separate three-wave instance for grids with at least 117 slots.
+struct R1Group64Scheduler117 : R1Group64Scheduler {
+    using R1Group64Scheduler::R1Group64Scheduler;
+};
+
 // In 8:1 GQA each 64-row packed Q tile spans eight tokens. Sequence b
 // starts at floor(cu[b] / 8) + b. These starts are strictly increasing
 // even with empty sequences. The extra slot covers a partial last tile.
@@ -173,6 +184,8 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
 #ifdef FLASHATTENTION_D256_FWD_IMPL
           , bool D256Training = false
           , bool D256SingleKV = false
+          , bool R1Group64 = false
+          , bool R1ThreeWaves = false
 #endif
           >
 #else
@@ -235,10 +248,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
 #ifdef FLASHATTENTION_D256_FWD_IMPL
         if constexpr (D256Training && !PackGQA) {
-            static_assert(Arch == 89 && kHeadDim == 256 && kHeadDimV == 256 && ClusterM == 1
+            static_assert(Arch == 89 && ClusterM == 1
+                && ((kHeadDim == 256 && kHeadDimV == 256) || (kHeadDim == 192 && kHeadDimV == 128))
                 && (Is_causal || !Varlen)
                 && !PackGQA && !PagedKVNonTMA && !Split && !Has_softcap && !AppendKV);
-            return std::tuple<int, int, int, int, bool>{64, 48, 4, 1, true};
+            return std::tuple<int, int, int, int, bool>{64, kHeadDim == 192 ? 112 : 48, 4, 1, true};
         } else
 #endif
         if constexpr (WideQ) {
@@ -385,9 +399,14 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
 #ifdef FLASHATTENTION_D256_FWD_IMPL
     using PackedScheduler = std::conditional_t<Varlen, flash::D256PackedGQAScheduler, SchedulerSingleTile>;
+    static_assert(!R1Group64 || (D256Training && !D256SingleKV && !PackGQA && !Split
+                  && Varlen && Is_causal && kHeadDim == 192 && kHeadDimV == 128 && kBlockM == 64));
+    static_assert(!R1ThreeWaves || R1Group64);
+    using GroupScheduler = std::conditional_t<R1ThreeWaves, flash::R1Group64Scheduler117, flash::R1Group64Scheduler>;
+    using TeamScheduler = std::conditional_t<R1Group64, GroupScheduler, SchedulerSingleTile>;
     using D256Kernel = std::conditional_t<PackGQA,
         flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, PackedScheduler>,
-        flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, SchedulerSingleTile, D256SingleKV>>;
+        flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, TeamScheduler, D256SingleKV>>;
     using AttnKernel = std::conditional_t<D256Training, flash::enable_sm89<D256Kernel>, RegularAttnKernel>;
 #else
     using AttnKernel = RegularAttnKernel;
