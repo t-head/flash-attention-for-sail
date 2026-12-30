@@ -3,6 +3,7 @@
 // Splitting the different template instantiations to different files to speed up compilation.
 // This file is auto-generated. See "generate_kernels.py"
 
+#define FLASHATTENTION_BWD_HDIM256
 #include "flash_bwd_launch_template.h"
 
 #ifndef FLASHATTENTION_DISABLE_SM8x
