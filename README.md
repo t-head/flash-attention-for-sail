@@ -46,6 +46,7 @@ The PPU version includes adaptation optimizations around data movement, TSM layo
 - PPU SDK
 - ZW 610 / 610E / 810 / 810E / M530 / M890
 - PyTorch 1.12 or higher (recommended to use Docker image matching the PPU SDK version)
+  - FlashAttention-2 and FlashAttention-3 can now be built with PyTorch 2.14.
 - `packaging` Python package (`pip install packaging`)
 - `psutil` Python package (`pip install psutil`)
 - `ninja` Python package (`pip install ninja`)
