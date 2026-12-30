@@ -77,11 +77,14 @@ inline size_t getMaxWorkspaceSize(void) {
     return max_workspace_size;
 }
 
+// Split accumulators must start on a 16-byte boundary for vector loads.
+constexpr size_t align16(size_t bytes) { return (bytes + 15) / 16 * 16; }
+
 // If num_splits > 0, return really needed size
 // If num_splits == 0, return max allowed needed size for compile(will tune) and runtime phase
 size_t get_workspace_size(int b, int s_q, int s_k, int h, int h_kv, int d, int d_v, bool is_generation_phase=false, int num_splits=0, bool compile_tune_mode=false) {
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-    const int d_rounded = round_multiple(d, 32);
+    const int d_rounded = round_multiple(d_v > 0 ? d_v : d, 32);
 
     size_t fa3_workspace_size = 0;
     // In order to prevent the estimated workspace from being too large, set the maximum allowed workspace size to 2GB(can be overwritten by env var)
@@ -95,6 +98,10 @@ size_t get_workspace_size(int b, int s_q, int s_k, int h, int h_kv, int d, int d
         size_t softmax_lse_workspace_size = sizeof(float) * b * h * s_q;
         size_t softmax_lse_accum_workspace_size = num_splits <= 1 ? 0 : sizeof(float) * num_splits * b * h * s_q;
         size_t out_accum_workspace_size = num_splits <= 1 ? 0 : sizeof(float) * num_splits * b * h * s_q * d_rounded;
+        if (num_splits > 1) {
+            softmax_lse_workspace_size = align16(softmax_lse_workspace_size);
+            softmax_lse_accum_workspace_size = align16(softmax_lse_accum_workspace_size);
+        }
         fa3_workspace_size = softmax_lse_workspace_size + softmax_lse_accum_workspace_size + out_accum_workspace_size;
         return fa3_workspace_size;
     }
@@ -123,7 +130,7 @@ int adjust_num_splits(int num_splits_in, Flash_fwd_params const& params) {
 
     // Check if it will exceed max_workspace_size (only in runtime phase)
     if (params.workspace_ptr
-        && get_workspace_size(params.b, params.seqlen_q, params.seqlen_k, params.h, params.h_k, params.d, params.d, params.seqlen_q <= 5/*is_generation_phase*/, num_splits_in)
+        && get_workspace_size(params.b, params.seqlen_q, params.seqlen_k, params.h, params.h_k, params.d, params.dv, params.seqlen_q <= 5/*is_generation_phase*/, num_splits_in)
             > params.max_workspace_size) {
         return 1;
     }
@@ -537,6 +544,8 @@ void run_mha_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 void run_mha_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool enable_pdl=false,
                          bool dynamic_decode=false) {
     #ifndef FLASHATTENTION_DISABLE_SPLIT
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(params.oaccum_ptr) % 16 == 0,
+                "FlashAttention combine requires a 16-byte aligned out_partial pointer");
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
     if (params.is_qsa && run_qsa_decode_combine(params, stream)) { return; }
 #endif
@@ -1954,21 +1963,22 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         }
 #else
         if (workspace_ptr) {
+            size_t const accum_bytes = softmax_lse.nbytes() * params.num_splits;
+            size_t const lse_offset = align16(softmax_lse.nbytes());
+            size_t const out_offset = lse_offset + align16(accum_bytes);
+            TORCH_CHECK(reinterpret_cast<uintptr_t>(workspace_ptr) % 16 == 0,
+                        "FA3 split workspace must be 16-byte aligned");
+            TORCH_CHECK(out_offset + accum_bytes * head_size_v <= params.max_workspace_size,
+                        "FA3 split workspace is too small");
             if (!is_varlen_q) {
-                int offset = 0;
-                offset += sizeof(float) * batch_size * num_heads * seqlen_q; // for softmax_lse
-                softmax_lse_accum = at::from_blob((char*)workspace_ptr + offset, {params.num_splits, batch_size, num_heads, seqlen_q}, at::dtype(at::kFloat).device(at::kCUDA));
-                offset += sizeof(float) * params.num_splits * batch_size * num_heads * seqlen_q;
-                out_accum = at::from_blob((char*)workspace_ptr + offset, {params.num_splits, batch_size, num_heads, seqlen_q, head_size_v}, at::dtype(at::kFloat).device(at::kCUDA));
+                softmax_lse_accum = at::from_blob((char*)workspace_ptr + lse_offset, {params.num_splits, batch_size, num_heads, seqlen_q}, at::dtype(at::kFloat).device(at::kCUDA));
+                out_accum = at::from_blob((char*)workspace_ptr + out_offset, {params.num_splits, batch_size, num_heads, seqlen_q, head_size_v}, at::dtype(at::kFloat).device(at::kCUDA));
 
                 params.oaccum_batch_stride = out_accum.stride(1);
                 params.lseaccum_batch_stride = softmax_lse_accum.stride(1);
             } else {
-                int offset = 0;
-                offset += sizeof(float) * total_q * num_heads; // for softmax_lse
-                softmax_lse_accum = at::from_blob((char*)workspace_ptr + offset, {params.num_splits, num_heads, total_q}, at::dtype(at::kFloat).device(at::kCUDA));
-                offset += sizeof(float) * params.num_splits * num_heads * total_q;
-                out_accum = at::from_blob((char*)workspace_ptr + offset, {params.num_splits, num_heads, total_q, head_size_v}, at::dtype(at::kFloat).device(at::kCUDA));
+                softmax_lse_accum = at::from_blob((char*)workspace_ptr + lse_offset, {params.num_splits, num_heads, total_q}, at::dtype(at::kFloat).device(at::kCUDA));
+                out_accum = at::from_blob((char*)workspace_ptr + out_offset, {params.num_splits, num_heads, total_q, head_size_v}, at::dtype(at::kFloat).device(at::kCUDA));
             }
         }
 #endif // FA3_HLLM_BUILD
