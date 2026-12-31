@@ -3017,7 +3017,13 @@ struct CollectiveMainloopFwdSm80 {
 #endif
         uint32_t prefetched_bm_bits = 0xFFFFu;
         uint32_t prefetched_bm_bits1 = 0xFFFFu;
+#if defined(USE_PPU) && !defined(FLASHATTENTION_QSA_FAST_TU)
+        // Keep fwd_step inlined in non-QSA TUs so QSA-only if-constexpr branches
+        // do not push it past LLVM's inline threshold and cause SGPR/stack spills.
+        auto fwd_step = [&](int const n_block, auto mask_fn, auto is_first_iter_type, auto check_inf_type, auto apply_union_mask_type, auto const& gp_st) __attribute__((always_inline)) {
+#else
         auto fwd_step = [&](int const n_block, auto mask_fn, auto is_first_iter_type, auto check_inf_type, auto apply_union_mask_type, auto const& gp_st) {
+#endif
             static constexpr bool ApplyUnionMask = decltype(apply_union_mask_type)::value;
             static constexpr bool Is_first_iter = decltype(is_first_iter_type)::value;
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
