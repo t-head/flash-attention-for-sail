@@ -785,3 +785,9 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
     return launch(no, yes, no, no);
 }
 #endif
+
+// Like the other standalone forward paths, build BSA once outside the generated instantiations.
+#include "bsa/forward.h"
+#ifdef FLASHATTENTION_HAS_BSA
+#include "bsa/forward.cuh"
+#endif

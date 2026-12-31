@@ -19,6 +19,10 @@
 #include <limits>
 #include <cutlass/numeric_types.h>
 #include "flash.h"
+#include "bsa/forward.h"
+#ifdef FLASHATTENTION_HAS_BSA
+#include "bsa/api.h"
+#endif
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
 #include "qsa/union_launch.h"
@@ -3205,6 +3209,11 @@ void mha_fwd_raw(void *stream, void *devPtrQ,
 #ifndef FA3_HLLM_BUILD
 // remove python dependency in hllm build
 TORCH_LIBRARY(flash_attn_3, m) {
+#ifdef FLASHATTENTION_HAS_BSA
+    m.def("bsa_fwd(Tensor q, Tensor k, Tensor v, Tensor q2k_block_index, Tensor? block_sizes, "
+          "Tensor? q2k_block_nums, int? block_sparse_num, float softmax_scale, bool return_softmax_lse) "
+          "-> (Tensor, Tensor?)");
+#endif
     m.def("fwd("
         "Tensor q,"
         "Tensor k,"
@@ -3308,10 +3317,19 @@ TORCH_LIBRARY(flash_attn_3, m) {
 }
 
 TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
+#ifdef FLASHATTENTION_HAS_BSA
+    m.impl("bsa_fwd", &flash::bsa::forward);
+#endif
     m.impl("fwd", &mha_fwd);
     m.impl("bwd", &mha_bwd);
     m.impl("qsa_bwd", &mha_qsa_bwd);
     m.impl("fwd_combine", &mha_combine);
     m.impl("get_scheduler_metadata", &mha_fwd_get_scheduler_metadata);
 }
+
+#ifdef FLASHATTENTION_HAS_BSA
+TORCH_LIBRARY_IMPL(flash_attn_3, Meta, m) {
+    m.impl("bsa_fwd", &flash::bsa::forward);
+}
+#endif
 #endif // FA3_HLLM_BUILD

@@ -15,6 +15,45 @@ import flash_attn_3._C # Registers operators with PyTorch
 
 flash_attn_3_cuda = torch.ops.flash_attn_3
 
+
+def flash_attn_bsa_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q2k_block_index: torch.Tensor,
+    block_sizes: Optional[torch.Tensor] = None,
+    *,
+    q2k_block_nums: Optional[torch.Tensor] = None,
+    block_sparse_num: Optional[int] = None,
+    softmax_scale: Optional[float] = None,
+    return_softmax_lse: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """Non-causal Q64/KV64 block-sparse MHA for inference on PPU SM89.
+
+    q is BF16 [B, Sq, H, 128]. k and v are BF16 [B, Sk, H, 128]. Both
+    sequence lengths must be positive multiples of 64. All tensors must
+    be contiguous and on the same device. All block metadata is int32.
+
+    q2k_block_index[b, h, i, :] lists physical KV block IDs for queries
+    64*i through 64*i+63. Its width W is the default number of entries.
+    Set block_sparse_num in [0, W] for a fixed prefix, or q2k_block_nums
+    [B, H, Sq/64] for per-row counts (clipped to [0, W]). Out-of-range
+    IDs are ignored. Repeated IDs contribute once per occurrence.
+    block_sizes [Sk/64] gives the valid prefix per physical KV block,
+    shared across batches and heads (clipped to [0, 64], default 64).
+
+    Returns BF16 output shaped like q and, if requested, FP32 natural-log
+    logsumexp [B, H, Sq]. Empty rows return zero output and -inf logsumexp.
+    """
+    if not hasattr(flash_attn_3_cuda, "bsa_fwd"):
+        raise RuntimeError("Block-sparse attention requires a PPU SM89 build with head dimension 128")
+    out, lse = flash_attn_3_cuda.bsa_fwd(
+        q, k, v, q2k_block_index, block_sizes, q2k_block_nums, block_sparse_num,
+        128 ** -0.5 if softmax_scale is None else softmax_scale, return_softmax_lse,
+    )
+    return (out, lse) if return_softmax_lse else out
+
+
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
