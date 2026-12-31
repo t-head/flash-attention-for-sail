@@ -1175,6 +1175,31 @@ def test_flash_attn_bwd_fake_shape(seqlen, d, softcap):
     assert fake.shape == real.shape
 
 
+@pytest.mark.skipif(DISABLE_BACKWARD, reason="backward is disabled")
+@pytest.mark.parametrize("d", [d for d in (128, 192) if d in COMPILED_HDIMS])
+@pytest.mark.parametrize("window", [(-1, -1)] + ([] if DISABLE_LOCAL else [(33, 17)]))
+def test_flash_attn_bwd_fixed_gqa_deterministic_request(d, window):
+    # Multiple batches and partial tiles exercise the fixed strides when the
+    # backward kernel also accepts packed inputs with cu_seqlens.
+    torch.manual_seed(42)
+    inputs = [
+        torch.randn(2, s, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for s, h in ((201, 4), (277, 2), (277, 2))
+    ]
+    refs = [x.detach().float().requires_grad_() for x in inputs]
+    out_ref, _ = attention_ref(*refs, window_size=window)
+    out = flash_attn_func(*inputs, window_size=window, deterministic=True)
+    dout = torch.randn_like(out)
+    expected = torch.autograd.grad(out_ref, refs, dout.float())
+    grads = torch.autograd.grad(out, inputs, dout, retain_graph=True)
+    for grad, ref in zip(grads, expected):
+        assert (grad.float() - ref).norm() < 0.015 * ref.norm()
+    # Sliding windows still use the non-deterministic fallback.
+    if window == (-1, -1):
+        for grad, repeat_grad in zip(grads, torch.autograd.grad(out, inputs, dout)):
+            assert torch.equal(grad, repeat_grad)
+
+
 @pytest.mark.skipif(DISABLE_HDIM64, reason="requires HD64")
 @pytest.mark.parametrize(
     "dtype", [torch.bfloat16] + ([] if DISABLE_FP16 else [torch.float16])

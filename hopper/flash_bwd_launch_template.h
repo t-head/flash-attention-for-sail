@@ -357,13 +357,28 @@ template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_c
          int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
          bool V_in_regs=false>
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
-    VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
-        BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
-            // Sliding-window (local) tiles skip a different m_block range per n_block, which the
-            // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
-            // local attention non-deterministic until that is implemented.
-            BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
-                run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
+    BOOL_SWITCH(params.deterministic, RequestedDeterministic, [&] {
+        // Sliding windows skip different m_blocks per n_block. The dQ semaphore cannot
+        // represent those gaps. Fold the flag in the template argument as BOOL_SWITCH
+        // instantiates both branches even when its condition is always false.
+        constexpr bool Deterministic = RequestedDeterministic && !Is_local;
+        VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Is_varlen, [&] {
+#if defined(USE_PPU) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+            // With null length pointers the varlen kernel uses the fixed batch strides.
+            // Keep fixed kernels for causal scheduling, SM89 HD64 and HD128 fast
+            // tiles (including fused Q/dO), and the HD256 deterministic dQ cursor.
+            constexpr bool FixedTile = Arch == 89 && (kHeadDim == 64 || (kHeadDim == 128 && kBlockN == 128));
+            constexpr bool FixedCursor = Arch == 89 && kHeadDim == 256 && kBlockN == 128
+                && Deterministic && std::is_same_v<T, cutlass::bfloat16_t>;
+            constexpr bool Varlen = Is_varlen || !(Is_causal || FixedTile || FixedCursor);
+#else
+            constexpr bool Varlen = Is_varlen;
+#endif
+            BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
+                run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap,
+                              Varlen, Deterministic, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB,
+                              dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV,
+                              AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });
     });

@@ -7,6 +7,7 @@
 
 #include "namespace_config.h"
 #include <c10/cuda/CUDAException.h>  // For C10_CUDA_CHECK and C10_CUDA_KERNEL_LAUNCH_CHECK
+#include <type_traits>
 
 #include "static_switch.h"
 #include "hardware_info.h"
@@ -40,10 +41,10 @@ DEFINE_FLASH_BACKWARD_KERNEL(flash_bwd_dq_dk_dv_loop_kernel, bool Is_dropout, bo
     #endif
 }
 
-DEFINE_FLASH_BACKWARD_KERNEL(flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap) {
+DEFINE_FLASH_BACKWARD_KERNEL(flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Is_even_K, bool Is_softcap) {
     #if defined(ARCH_SUPPORTS_FLASH)
         static_assert(!(Is_causal && Is_local));  // If Is_local is true, Is_causal should be false
-        FLASH_NAMESPACE::compute_dq_dk_dv_seqk_parallel<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap>(params);
+        FLASH_NAMESPACE::compute_dq_dk_dv_seqk_parallel<Kernel_traits, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_K, Is_softcap>(params);
     #else
         FLASH_UNSUPPORTED_ARCH
     #endif
@@ -89,31 +90,41 @@ void run_flash_bwd_seqk_parallel(Flash_bwd_params &params, hggcStream_t stream) 
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-    // We want to specialize to is_even_MN and not just is_even_M, since in the case where N is not
-    // a multiple of kBlockN, we'll need to apply mask in the loop.
-    const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_q % Kernel_traits::kBlockM == 0 && params.seqlen_k % Kernel_traits::kBlockN == 0;
-    const bool is_even_K = params.d == Kernel_traits::kHeadDim;
     constexpr int smem_size_dq_dk_dv = Kernel_traits::kSmemSize1colblock;
-    // printf("smem_size_dq_dk_dv = %d\n", smem_size_dq_dk_dv);
-    BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
-        EVENK_SWITCH(is_even_K, IsEvenKConst, [&] {
-            LOCAL_SWITCH((params.window_size_left >= 0 || params.window_size_right >= 0) && !params.is_causal, Is_local, [&] {
-                ALIBI_SWITCH(params.alibi_slopes_ptr != nullptr, Has_alibi, [&] {
-                    SOFTCAP_SWITCH(params.softcap > 0.0, Is_softcap, [&] {
-                        // If not IsEvenKConst, we also set IsEvenMNConst to false to reduce number of templates.
-                        // If head dim > 128, set IsEvenMNConst to false to reduce number of templates
-                        // If Is_local, set Is_causal to false
-                        auto kernel = &flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Kernel_traits, Is_dropout && !Is_softcap, Is_causal, Is_local && !Is_causal, Has_alibi, IsEvenMNConst && IsEvenKConst && !Is_local && !Has_alibi && Kernel_traits::kHeadDim <= 128, IsEvenKConst && !Has_alibi, Is_softcap>;
-                        // auto kernel = &flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Kernel_traits, false, Is_causal, false, false, true, true>;
-                        if (smem_size_dq_dk_dv >= 48 * 1024)  {
-                            hggcFuncSetAttribute(
-                                kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_dq_dk_dv);
+    LOCAL_SWITCH((params.window_size_left >= 0 || params.window_size_right >= 0) && !params.is_causal, Local, [&] {
+        constexpr bool Is_local = Local && !Is_causal;
+        SOFTCAP_SWITCH(params.softcap > 0.f, Softcap, [&] {
+            // The API rejects softcap with dropout, including for dropout-only tile shapes.
+            constexpr bool Is_softcap = Softcap && !Is_dropout;
+            auto launch = [&](auto even_mn, auto even_k) {
+                auto kernel = &flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<
+                    Kernel_traits, Is_dropout, Is_causal, Is_local,
+                    decltype(even_mn)::value, decltype(even_k)::value, Is_softcap>;
+                if constexpr (smem_size_dq_dk_dv >= 48 * 1024) {
+                    hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size_dq_dk_dv);
+                }
+                kernel<<<grid_n, Kernel_traits::kNThreads, smem_size_dq_dk_dv, stream>>>(params);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            };
+            // Softcap and sliding windows without dropout share the predicated path.
+            // Keep full-width dropout kernels for throughput. ALiBi always needs predicates.
+            if constexpr (!Is_softcap && (!Is_local || Is_dropout)) {
+                if (params.d == Kernel_traits::kHeadDim && params.alibi_slopes_ptr == nullptr) {
+                    if constexpr (!Is_local && Kernel_traits::kHeadDim <= 128) {
+                        if (!params.cu_seqlens_q && !params.cu_seqlens_k &&
+                            params.seqlen_q % Kernel_traits::kBlockM == 0 &&
+                            params.seqlen_k % Kernel_traits::kBlockN == 0) {
+                            return launch(std::true_type{}, std::true_type{});
                         }
-                        kernel<<<grid_n, Kernel_traits::kNThreads, smem_size_dq_dk_dv, stream>>>(params);
-                        C10_CUDA_KERNEL_LAUNCH_CHECK();
-                    });
-                });
-            });
+                    }
+                    return launch(std::false_type{}, std::true_type{});
+                }
+            }
+#if defined(FLASHATTENTION_DISABLE_UNEVEN_K) && defined(FLASHATTENTION_DISABLE_ALIBI)
+            return launch(std::false_type{}, std::true_type{});
+#else
+            return launch(std::false_type{}, std::false_type{});
+#endif
         });
     });
 
