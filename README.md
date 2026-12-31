@@ -29,6 +29,7 @@ Currently released version supports:
 - FP16 / BF16: forward and backward pass
 - FP8: forward pass (FA3 only)
 - Head dimensions up to 256
+- FlashAttention-3 supports BF16 and FP16 query-sparse attention (QSA) backward with paged KV caches at head dimension 256 on SM89.
 
 ## PPU Backend Extensions and Optimizations
 
@@ -469,7 +470,9 @@ def flash_attn_with_kvcache(
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in KV with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
 
-    Note: Does not support backward pass.
+    Backward is supported only for BF16/FP16 query-sparse attention (QSA) on
+    PPU 1.5 (SM89) with head dimension 256 and per-token KV gathers. It requires
+    a build with QSA and backward enabled.
 
     Arguments:
         q: (batch_size, seqlen, nheads, headdim)
