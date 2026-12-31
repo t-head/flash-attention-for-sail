@@ -1304,36 +1304,64 @@ def test_flash_attn_hd128_paged_team(dtype):
     assert (out[rows].float() - ref).abs().max().item() < tol
 
 
-@pytest.mark.skipif(
+requires_fp8_hd256_paged_decode = pytest.mark.skipif(
     cuda_cap != 89 or DISABLE_HDIM256 or DISABLE_FP8 or DISABLE_PAGEDKV
     or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE",
     reason="requires SM89 FP8 HD256 paged KV with variable cache lengths",
 )
+
+
+@requires_fp8_hd256_paged_decode
 @pytest.mark.parametrize("d", [208, 224, 240, 256])
+@pytest.mark.parametrize("page", [16, 32, 128])
 @pytest.mark.parametrize("window", [-1] if DISABLE_LOCAL else [-1, 127])
 @pytest.mark.parametrize("splits", [1] if DISABLE_SPLIT else [0, 1, 7])
-def test_flash_attn_fp8_hd256_paged_decode(d, window, splits):
+def test_flash_attn_fp8_hd256_paged_decode(d, page, window, splits):
     torch.manual_seed(47)
-    lengths = torch.tensor([1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257], device="cuda", dtype=torch.int32)
-    batch, page, columns = lengths.numel(), 128, 3
+    lengths = [1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 257]
+    batch, columns = len(lengths), math.ceil(max(lengths) / page)
+    lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     table = torch.randperm(batch * columns, device="cuda", dtype=torch.int32).view(batch, columns)
     q = torch.randn(batch, 1, 32, d, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
     kv = torch.randn(batch * columns, page, 2, 1, d, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
     k, v = kv.unbind(2)
 
-    def run(k, v, pages):
+    def run(leftpad=None):
         return flash_attn_with_kvcache(
-            q, k, v, cache_seqlens=lengths, page_table=pages, window_size=(window, -1),
-            num_splits=splits, return_softmax_lse=True,
+            q, k, v, cache_seqlens=lengths, page_table=table, cache_leftpad=leftpad,
+            window_size=(window, -1), num_splits=splits, return_softmax_lse=True,
         )[:2]
 
-    # Re-express each physical page as four 32-token pages. This preserves
-    # the logical sequence and split policy but uses the per-column loader.
-    small_pages = table.unsqueeze(-1) * 4 + torch.arange(4, dtype=torch.int32, device="cuda")
-    ref, ref_lse = run(k.reshape(-1, 32, 1, d), v.reshape(-1, 32, 1, d), small_pages.flatten(1))
-    out, lse = run(k, v, table)
+    # Zero left padding keeps the same KV positions but forces per-column loads.
+    ref, ref_lse = run(torch.zeros_like(lengths))
+    out, lse = run()
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
     torch.testing.assert_close(lse, ref_lse, rtol=0, atol=0)
+
+
+@requires_fp8_hd256_paged_decode
+@pytest.mark.skipif(not is_sm89_ppu or DISABLE_SPLIT, reason="requires PPU AIU and split KV")
+@pytest.mark.parametrize("batch,kv_heads,splits,expect_aiu", [
+    (7, 1, 7, False),
+    (4, 2, 7, True),
+    (7, 1, 1, True),
+])
+def test_flash_attn_fp8_hd256_paged_decode_dispatch(batch, kv_heads, splits, expect_aiu):
+    if torch.profiler.ProfilerActivity.CUDA not in torch.profiler.supported_activities():
+        pytest.skip("requires device kernel profiling")
+    page, pages = 16, 32
+    q = torch.zeros(batch, 1, 8, 256, device="cuda", dtype=torch.float8_e4m3fn)
+    kv = torch.zeros(batch * pages, page, 2, kv_heads, 256, device="cuda", dtype=q.dtype)
+    table = torch.arange(batch * pages, device="cuda", dtype=torch.int32).view(batch, pages)
+    lengths = torch.full((batch,), page * pages, device="cuda", dtype=torch.int32)
+    with torch.profiler.profile() as profiler:
+        flash_attn_with_kvcache(q, *kv.unbind(2), cache_seqlens=lengths, page_table=table, num_splits=splits)
+        torch.accelerator.synchronize()
+    kernels = [event.name for event in profiler.events()
+               if event.device_type != torch.autograd.DeviceType.CPU and "CollectiveMainloopFwdSm80" in event.name]
+    # PagedKV, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV.
+    loader = "true, true, 16, false," if expect_aiu else "true, false, 1, false,"
+    assert any(loader in name for name in kernels), kernels
 
 
 @pytest.mark.skipif(DISABLE_BACKWARD or os.getenv("FLASH_ATTENTION_DISABLE_VARLEN", "FALSE") == "TRUE" or 128 not in COMPILED_HDIMS, reason="requires backward and varlen")

@@ -768,6 +768,17 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                                     // scattered per column and must take the per-column load, which
                                     // honors every entry individually.
                                     PAGEDKVAIU_SWITCH(!params.leftpad_k && (!Is_QSA || params.qsa_allow_aiu) && params.page_size % 16 == 0, params.page_size, PagedKVAiu, kBlockNPagedPerAiuLoad, [&] {
+                                        // The FP8 HD256 tile spans two independently addressed 16-token groups.
+                                        // With few KV heads across the batch, short split chunks favor per-column loads.
+                                        if constexpr (kBlockM16 && Is_FP8 && kHeadDim == 256 && !AppendKV && kBlockNPagedPerAiuLoad == 16) {
+                                            bool const use_aiu = params.seqlen_q == 1 && params.v_dim_stride == 1
+                                                && (!Split || int64_t(params.b) * params.h_k >= 8);
+                                            if (use_aiu) {
+                                                return run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out,
+                                                    Is_causal, Is_local, Has_softcap, Varlen, true /*PagedKV*/, true /*PagedKVAiu*/, 16,
+                                                    false, HasQv, PackGQA, Split, V_colmajor, false, true /*kBlockM16*/, false>(params, stream);
+                                            }
+                                        }
                                         if constexpr (kBlockM16 && (kBlockN16 || kBlockNPagedPerAiuLoad == 16)) {
                                             run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, true /*PagedKVNonTMA*/, Is_QSA && PagedKVAiu, Is_QSA ? kBlockNPagedPerAiuLoad : 1, !Is_QSA && AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, false /*kBlockM128*/, true /*kBlockM16*/, kBlockN16, Is_QSA>(params, stream);
                                         } else {
