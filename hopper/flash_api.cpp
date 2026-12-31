@@ -21,6 +21,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "qsa/dispatch.h"
+#include "qsa/fp8_warp_layout.h"
 #include "qsa/union_launch.h"
 #include "flash_fwd_dispatch.h"
 #include "decode_scratch.h"
@@ -557,6 +558,9 @@ void run_mha_fwd_combine(Flash_fwd_params &params, hggcStream_t stream, bool ena
                          bool dynamic_decode=false) {
     #ifndef FLASHATTENTION_DISABLE_SPLIT
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+#ifdef FLASHATTENTION_QSA_FP8
+    if (params.is_qsa && run_qsa_fp8_warp_merge(params, stream)) { return; }
+#endif
     if (params.is_qsa && run_qsa_decode_combine(params, stream)) { return; }
 #endif
     // Upstream prepare only splits requests whose Q length is at most 16.
@@ -701,6 +705,42 @@ inline int get_qsa_num_splits(Flash_fwd_params const& params, int num_n_blocks, 
     if (qsa_fp8_uses_tuned_layout(params)) {
         int64_t const blocks = std::max<int64_t>(1, int64_t(params.total_q) * params.h_k);
         int const tiles = (params.seqlen_k + 31) / 32;
+        bool const short_selector = qsa_fp8_short_selector(params);
+        if (short_selector && (qsa_fp8_uses_warp_layout(params) || qsa_fp8_compact_grid(params))) {
+            // At N=128 the selector spans 16 or 17 tiles. Aim for
+            // roughly one wave, avoiding extra empty partitions in the merge.
+            int const ctas = params.total_q * params.h_k, sm = params.num_sm;
+            if (ctas <= 0 || sm <= 0) return 1;
+            if (params.h == 8 || params.h == 12) {
+                // Use two waves for a short grid, then four with the smaller tile.
+                if (ctas * 17 <= sm) return 17;
+                if (ctas * 9 <= sm + sm / 2) return 9;
+                if (ctas * 6 <= 2 * sm) return 6;
+                if (ctas * 4 <= 2 * sm) return 4;
+                if (ctas * 3 <= 2 * sm) return 3;
+                if (ctas <= sm) return 2;
+                if (ctas * 3 <= 4 * sm) return 3;
+                if (params.h == 8 && ctas <= 2 * sm) return 2;
+                return 1;
+            }
+            if (3 * ctas <= sm) {
+                int const target = (sm + ctas - 1) / ctas;
+                int const span = (17 + target - 1) / target;
+                return (17 + span - 1) / span;
+            }
+            // Smaller CTAs can hide sparse loads with more independent work.
+            if (8 * ctas <= 3 * sm) return 5;
+            if (2 * ctas <= sm) return 2;
+            if (3 * ctas <= 2 * sm) return 3;
+            if (ctas <= sm) return 1;
+            if (3 * ctas <= 4 * sm) return params.h == 6 ? 1 : 3;
+            if (2 * ctas <= 3 * sm) return 2;
+            // On the two-warp kernel the third partition can fill the
+            // remaining slots through seven resident CTAs per SM.
+            if (ctas > 2 * sm + sm / 12 && 3 * ctas <= 7 * sm) return 3;
+            if (params.h_k == 1 && 6 * ctas > 19 * sm && 2 * ctas <= 7 * sm) return 2;
+            return 1;
+        }
         int const slots = params.num_sm * 16;
         // For blocks >= 8 with wide head count (total_q*h >= 96), cap splits at 32 so
         // head-parallel combine stays in the fast 32-split regime.
@@ -1722,7 +1762,30 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             || (union_requests > 1 && total_q <= int64_t(union_requests) * 8 && total_q < 1024)))
         || (!qsa_query_loc_ && params.seqlen_q == 1 && total_q < 512
             && int64_t(num_pages) * page_size >= int64_t(total_q) * 4096));
-    bool const can_union = !prepare_only && qsa_union_window && !fp8_union_decode_skip
+    // The indexer appends up to three tokens after 512 four-token
+    // blocks. Long prefill chunks can amortize the masked Union planner
+    // even without request boundaries. Compact pools with many short
+    // requests benefit from the masked planner at smaller chunk sizes.
+    int64_t const kv_capacity = int64_t(num_pages) * page_size;
+    bool const packed_prefill = params.seqlen_k == 2051 &&
+        ((total_q >= 8192 && kv_capacity <= 8LL * total_q) ||
+         (kv_capacity > total_q &&
+          ((params.h == 6 && total_q >= 2048 && kv_capacity <= 4096) ||
+           (params.h == 24 && total_q >= 3072 && kv_capacity <= 2LL * total_q))));
+    // Avoid cutting full five-row groups into four-row windows on small grids.
+    bool const four_queries = params.h == 24 && params.h_k == 2 && qsa_four_row_groups(params) &&
+        (total_q > 1024 || total_q % 5 != 0 ||
+         (total_q > 256 && qsa_aligned_groups(params) && params.num_pages % (total_q / 5) != 0)) &&
+        params.total_q >= 192 && params.num_pages <= (1 << 17) &&
+        params.page_size == 64 && params.seqlen_k == 2051;
+    bool const fp8_flat_warps = qsa_fp8_compact_grid(union_candidate) ||
+        (!qsa_query_loc_ && !packed_prefill && !four_queries && qsa_fp8_uses_warp_layout(union_candidate));
+    // A large pool divisible into whole per-row page ranges also fits
+    // independent Decode. Keep its original warp path in that case.
+    bool const grouped_history = !qsa_query_loc_ && four_queries && qsa_aligned_groups(params) &&
+                                 params.num_pages % total_q != 0;
+    bool const can_union = !fp8_flat_warps && !prepare_only && qsa_union_window
+        && (!fp8_union_decode_skip || grouped_history)
         && (!pack_gqa_.has_value() || pack_gqa_.value())
         && run_qsa_union_supported(union_candidate)
         && q.is_contiguous() && k.stride(-1) == 1 && v.stride(-1) == 1 && out.is_contiguous()
@@ -2245,18 +2308,39 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         bool launched = false;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && !defined(FA3_HLLM_BUILD)
         if (can_union && run_qsa_union_supported(params)) {
-            int const requests = qsa_query_loc_ ? int(qsa_query_loc_->numel() - 1)
-                : (params.seqlen_q == 1 ? 1 : params.b);
-            int32_t const* loc = qsa_query_loc_ ? qsa_query_loc_->data_ptr<int32_t>()
-                : (params.seqlen_q == 1 ? nullptr : params.cu_seqlens_q);
-            flash::QsaUnionWorkspaceLayout layout(params, requests);
-            auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
-            run_qsa_union_pipeline(params, loc, requests, workspace.data_ptr(), layout, stream);
+#ifdef FLASHATTENTION_QSA_FP8
+            if (!qsa_query_loc_ && page_table.size(1) >= params.seqlen_k &&
+                qsa_fp8_flat_prompt(params, kv_capacity, four_queries)) {
+                // Aligned groups record a different leading span per row.
+                int const words = params.h == 24 && qsa_aligned_groups(params) ? total_q : (total_q + 3) / 4;
+                auto plan = torch::empty({words}, opts.dtype(torch::kInt32));
+                run_qsa_fp8_prompt(params, plan.data_ptr<int>(), stream, qsa_four_row_groups(params));
+            } else
+#endif
+            {
+                int32_t const* loc = qsa_query_loc_ ? qsa_query_loc_->data_ptr<int32_t>()
+                    : (params.seqlen_q == 1 ? nullptr : params.cu_seqlens_q);
+                flash::QsaUnionWorkspaceLayout layout(params, union_requests);
+                auto workspace = at::empty({layout.elements()}, page_table.options().dtype(at::kByte));
+                run_qsa_union_pipeline(params, loc, union_requests, workspace.data_ptr(), layout, stream);
+            }
             launched = true;
         }
 #endif
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA) && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FLASHATTENTION_DISABLE_SPLIT) && !defined(FA3_HLLM_BUILD)
         launched = launched || (num_splits <= 0 && run_qsa_sm80_split_tail(params, softmax_lse, stream));
+#ifdef FLASHATTENTION_QSA_FP8
+        // Rebuild the union plan on the current stream on every replay.
+        // Layout: group codes, scheduled rows, then optional segment records.
+        if (!launched && qsa_fp8_union_shape(params) && qsa_fp8_uses_warp_layout(params)
+            && page_table.size(1) >= params.seqlen_k) {
+            int const groups = qsa::union_groups(params);
+            int const extra = qsa::can_pack_union(params) ? qsa::UnionWords : 0;
+            auto plan = torch::empty({groups * (1 + extra) + total_q}, opts.dtype(torch::kInt32));
+            run_qsa_fp8_union(params, plan.data_ptr<int>(), stream);
+            launched = true;
+        }
+#endif
 #endif
 #ifdef FLASHATTENTION_HAS_D256_FWD
         // The four-team single-tile grid cannot honor a reduced CU budget.
@@ -3204,7 +3288,201 @@ void mha_fwd_raw(void *stream, void *devPtrQ,
 
 #ifndef FA3_HLLM_BUILD
 // remove python dependency in hllm build
+#ifdef FLASHATTENTION_QSA_FP8
+namespace qsa {
+// Verify and single-query attention share the on-device slot table.
+// Keep the logical selectors on device, including CUDA graph replay.
+template<bool Paged>
+static at::Tensor fp8_mapped(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                             const at::Tensor &indices, const at::Tensor &row, const at::Tensor &req,
+                             const at::Tensor &length, const at::Tensor &slots, double scale,
+                             std::optional<at::Tensor> positions, int64_t queries) {
+    CHECK_DEVICE(q);
+    at::cuda::CUDAGuard device_guard{q.device()};
+    auto const* props = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(props->major == 8 && props->minor == 9, "FP8 QSA requires PPU0015");
+    TORCH_CHECK(Paged ? queries == 1 : (queries >= 2 && queries <= 16));
+    TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(0) <= (Paged ? 65535 : 48 * queries) &&
+                q.size(0) % queries == 0);
+    bool const group16 = Paged && (q.size(1) == 16 || q.size(1) == 32 || q.size(1) == 64);
+    TORCH_CHECK(q.size(1) == 6 || (Paged && q.size(1) == 24) || group16);
+    int const rows = q.size(0), heads = q.size(1);
+    int const kv = group16 ? heads / 16 : (heads == 6 ? 1 : 2);
+    CHECK_SHAPE(q, rows, heads, 256);
+    TORCH_CHECK(k.dim() == 3 && k.size(0) > 0 && k.size(0) < (1 << 24) && k.size(0) % 64 == 0);
+    // Prefix tiles encode byte offsets in 32 bits.
+    TORCH_CHECK(!group16 || k.size(0) * kv <= (1 << 24));
+    CHECK_SHAPE(k, k.size(0), kv, 256);
+    CHECK_SHAPE(v, k.size(0), kv, 256);
+    TORCH_CHECK(indices.dim() == 2);
+    int const width = positions ? 512 : (Paged && indices.size(1) == 2048 ? 2048 : 2051);
+    CHECK_SHAPE(indices, rows, width);
+    if (positions) {
+        CHECK_SHAPE((*positions), rows);
+        CHECK_CONTIGUOUS((*positions));
+        TORCH_CHECK(positions->device() == q.device() && positions->scalar_type() == at::kInt);
+    }
+    CHECK_SHAPE(row, rows);
+    TORCH_CHECK(req.dim() == 1 && req.size(0) > 0 && req.size(0) <= rows);
+    TORCH_CHECK(Paged || req.size(0) == rows);
+    CHECK_SHAPE(length, req.size(0));
+    TORCH_CHECK(slots.dim() == 2 && slots.stride(1) == 1 && slots.size(0) > 0 && slots.size(0) <= INT_MAX &&
+                slots.size(1) > 0 && slots.size(1) <= INT_MAX && slots.stride(0) <= INT_MAX);
+    for (auto t : {&q, &k, &v}) {
+        CHECK_CONTIGUOUS((*t));
+        TORCH_CHECK(t->device() == q.device() && uintptr_t(t->data_ptr()) % 16 == 0);
+    }
+    for (auto t : {&slots, &indices, &row, &req, &length}) {
+        TORCH_CHECK(t->device() == q.device() && t->scalar_type() == at::kInt);
+        if (t != &slots) CHECK_CONTIGUOUS((*t));
+    }
+    TORCH_CHECK(q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::ScalarType::Float8_e4m3fn &&
+                v.scalar_type() == k.scalar_type());
+    TORCH_CHECK(std::isfinite(scale) && scale > 0.0
+                && scale <= std::numeric_limits<float>::max() / 1.4426950408889634
+                && static_cast<float>(scale) > 0.f,
+                "FP8 QSA requires a positive scale with a finite FP32 log2 conversion");
+    auto fp32 = q.options().dtype(at::kFloat);
+    Flash_fwd_params p{};
+    p.q_ptr = q.data_ptr();
+    p.k_ptr = k.data_ptr();
+    p.v_ptr = v.data_ptr();
+    p.page_table = indices.data_ptr<int>();
+    p.page_table_batch_stride = width;
+    p.seqused_k = positions ? positions->data_ptr<int>() : nullptr;
+    p.scale_softmax = scale;
+    p.num_pages = k.size(0) / 64;
+    p.total_q = rows;
+    p.seqlen_q = queries;
+    p.seqlen_k = width == 2048 ? 2048 : 2051;
+    p.b = req.size(0);
+    p.h = heads;
+    p.h_k = kv;
+    auto launch = [&](PagedOutput const *prepared = nullptr) {
+        run_fp8_verify(p, row.data_ptr<int>(), req.data_ptr<int>(), length.data_ptr<int>(), slots.data_ptr<int>(),
+                       slots.stride(0), slots.size(1), slots.size(0), at::cuda::getCurrentCUDAStream().stream(), prepared);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+    // On the 39-CU target a three-wave grid can amortize a mapped table.
+    // For the partial wave above four full waves, fuse the gather instead.
+    // The request table shape is only a hint. Reuse requires a slot check.
+    constexpr int CUs = 39;
+    bool const quad = Paged && heads == 24 && p.b == rows && slots.size(0) * 4 == rows &&
+                      width != 2048 && qsa_aligned_groups(p);
+    bool const warp_grid = quad && rows > 2 * CUs && rows <= 3 * CUs && slots.size(1) > 2048;
+    bool const fused_quad = quad && rows > 4 * CUs && rows < 192;
+    bool const direct = width == 2048
+        ? rows <= 512
+        : (rows <= 96 && !warp_grid) || fused_quad || (rows <= 256 && k.size(0) <= 256);
+    if (Paged && (!direct || group16)) {
+        auto idx = indices.options();
+        auto quant = at::empty_like(q, k.options());
+        auto mapped = at::empty({rows, 1, p.seqlen_k}, idx);
+        auto counts = at::empty({rows}, idx);
+        auto cu = at::empty({rows + 1}, idx);
+        auto qs = at::empty({rows, kv}, fp32);
+        auto unit = at::empty_like(qs);
+        PagedOutput prepared{quant.data_ptr(), qs.data_ptr<float>(), unit.data_ptr<float>(),
+                             mapped.data_ptr<int>(), counts.data_ptr<int>(), cu.data_ptr<int>()};
+        launch(&prepared);
+        // Keep the masked planner for aligned batches that fit the
+        // small page map and long histories with mostly private tails.
+        bool const packed = rows % UnionChunk == 0 && rows >= 2 * slots.size(1) &&
+                            p.num_pages <= UnionPages;
+        bool const compact = heads == 24 && k.size(0) > rows && slots.size(1) <= 4096 &&
+            rows < (slots.size(1) <= 2048 ? 4096 : 20480) && !packed;
+        bool const history = slots.size(1) > 4096 &&
+            (rows <= 512 || (rows >= 3072 && k.size(0) > rows && k.size(0) <= 8LL * rows));
+        bool const four = quad && ((rows >= 192 && (rows > 256 || rows % 5 != 0)) ||
+            (rows > 3 * CUs && (slots.size(1) <= 2048 || slots.size(1) > 65536)));
+        // The small independent split kernels only handle six or twelve
+        // heads per KV head. Keep interior holes in the per-row tail for
+        // other group sizes. A compact batch can use the masked planner.
+        int const min_rows = (kv == 4 && k.size(0) <= 4096) || (kv == 2 && k.size(0) <= 3072)
+            ? 1536 : 3072;
+        bool const flat16 = group16 && (width == 2048 || rows < min_rows || k.size(0) <= 2048 ||
+            k.size(0) > 2 * rows || (heads == 16 && rows < 8192 && slots.size(1) <= 256));
+        if (flat16 || (!group16 && !warp_grid && width != 2048 && (compact || history || four) &&
+                       p.num_pages <= (1 << 17))) {
+            auto out = at::empty_like(q);
+            auto lse = at::empty({heads, rows}, fp32);
+            p.q_ptr = prepared.q;
+            p.o_ptr = out.data_ptr();
+            p.page_table = prepared.table;
+            p.page_table_batch_stride = p.seqlen_k;
+            p.seqused_k = prepared.lengths;
+            p.q_descale_ptr = prepared.scale;
+            p.k_descale_ptr = p.v_descale_ptr = prepared.unit;
+            p.q_descale_batch_stride = p.k_descale_batch_stride = p.v_descale_batch_stride = kv;
+            p.q_descale_head_stride = p.k_descale_head_stride = p.v_descale_head_stride = 1;
+            p.softmax_lse_ptr = lse.data_ptr();
+            p.num_splits = 1;
+            p.page_size = 64;
+            // Short contexts have nested lists. Wider contexts also
+            // need a private tail for groups that share only a prefix.
+            int const group = group16 ? 4 : 10 / kv;
+            bool const nested = !group16 && !four && slots.size(1) <= 2048;
+            at::Tensor common;
+            if (!nested) common = at::empty({four ? rows : (rows + group - 1) / group}, idx);
+            run_qsa_fp8_prompt(p, nested ? nullptr : common.data_ptr<int>(),
+                               at::cuda::getCurrentCUDAStream().stream(), four);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return out;
+        }
+        auto result = mha_fwd(quant, k.view({-1, 64, kv, 256}), v.view({-1, 64, kv, 256}),
+                              {}, {}, {}, {}, cu, {}, {}, {}, counts, 1, p.seqlen_k, mapped,
+                              {}, {}, {}, {}, {}, qs, unit, unit, scale, true, -1, -1, 0, 0., false,
+                              {}, 0, true, 0);
+        return std::get<0>(result);
+    }
+    // A single row per request allows the independent Verify splits
+    // to cover the 2048 selectors and up to three causal tail tokens.
+    bool const split_tail = heads == 6 && rows == p.b && rows <= 24 &&
+                            width != 2048 && slots.size(1) > 2048;
+    int const parts = Paged && !split_tail ? fp8_paged_parts(rows * kv, width, heads)
+                                           : fp8_verify_parts(rows, queries);
+    auto out = at::empty_like(q);
+    p.o_ptr = out.data_ptr();
+    p.num_splits = parts;
+    if (Paged && parts == 1) {
+        launch();
+        return out;
+    }
+    auto acc = at::empty({parts, heads, rows, 256}, fp32);
+    auto lse = at::empty({parts + int(!Paged), heads, rows}, fp32);
+    p.oaccum_ptr = acc.data_ptr();
+    p.softmax_lseaccum_ptr = lse.data_ptr();
+    if constexpr (!Paged) p.softmax_lse_ptr = lse.data_ptr<float>() + parts * rows * heads;
+    p.oaccum_row_stride = 256;
+    p.oaccum_head_stride = rows * 256;
+    p.oaccum_split_stride = rows * heads * 256;
+    p.lseaccum_head_stride = rows;
+    p.lseaccum_split_stride = rows * heads;
+    launch();
+    return out;
+}
+// Single-query row layout: q[rows,H,256], contiguous 64-slot K/V
+// pages flattened to [slots,KV,256]. row maps a query to a request
+// batch entry. req maps that entry to the physical slot table. length
+// bounds logical tokens per batch entry. Supply causal selectors as
+// 2048/2051 token IDs or 512 four-token blocks plus zero-based positions.
+static at::Tensor fp8_paged(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                            const at::Tensor &indices, const at::Tensor &row, const at::Tensor &req,
+                            const at::Tensor &length, const at::Tensor &slots, double scale,
+                            std::optional<at::Tensor> positions) {
+    return fp8_mapped<true>(q, k, v, indices, row, req, length, slots, scale, positions, 1);
+}
+} // namespace qsa
+#endif
+
 TORCH_LIBRARY(flash_attn_3, m) {
+#ifdef FLASHATTENTION_QSA_FP8
+    m.def("qsa_fp8_paged(Tensor q, Tensor k, Tensor v, Tensor indices, Tensor row, Tensor req, "
+          "Tensor length, Tensor slots, float scale, Tensor? positions=None) -> Tensor");
+    m.def("qsa_fp8_verify(Tensor q, Tensor k, Tensor v, Tensor indices, Tensor row, Tensor req, "
+          "Tensor length, Tensor slots, float scale, Tensor? positions=None, int queries_per_req=3) -> Tensor");
+#endif
+
     m.def("fwd("
         "Tensor q,"
         "Tensor k,"
@@ -3308,6 +3586,10 @@ TORCH_LIBRARY(flash_attn_3, m) {
 }
 
 TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
+#ifdef FLASHATTENTION_QSA_FP8
+    m.impl("qsa_fp8_paged", &qsa::fp8_paged);
+    m.impl("qsa_fp8_verify", &qsa::fp8_mapped<false>);
+#endif
     m.impl("fwd", &mha_fwd);
     m.impl("bwd", &mha_bwd);
     m.impl("qsa_bwd", &mha_qsa_bwd);

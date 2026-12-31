@@ -4,6 +4,7 @@
 #include "flash_fwd_launch_template.h"
 #include "named_barrier.hpp"
 #include "qsa/union_launch.h"
+#include "qsa/fp8_warp_layout.h"
 #include <cooperative_groups.h>
 #include <climits>
 #include <type_traits>
@@ -118,7 +119,11 @@ struct SharedStorage {
     int prefix, hits[2], shared_count, runs, carry;
 };
 
+// Last word of the existing 84-word status array, reset by init_validate.
+constexpr int PrefixFlag = 83;
+
 struct Workspace {
+    bool probe_prefix = false;
     int *flags, *fallback, *routes, *private_counts, *chunks;
     int *cu_q, *cu_k, *used_q, *used_k, *sources, *tiles;
     int *micro_start, *micro_len, *micro_lead, *micro_max, *cand_start, *cand_len;
@@ -252,11 +257,8 @@ __device__ __forceinline__ bool range_descale_uniform(int const* grp, int begin,
 __device__ __forceinline__ bool descale_diff_req(Flash_fwd_params const& p, int req_a, int req_b) {
     if (req_a == req_b) { return false; }
     for (int h = 0; h < p.h_k; ++h) {
-        if (p.q_descale_ptr && p.q_descale_batch_stride != 0) {
-            float const a = __ldg(p.q_descale_ptr + int64_t(req_a) * p.q_descale_batch_stride + int64_t(h) * p.q_descale_head_stride);
-            float const b = __ldg(p.q_descale_ptr + int64_t(req_b) * p.q_descale_batch_stride + int64_t(h) * p.q_descale_head_stride);
-            if (__float_as_uint(a) != __float_as_uint(b)) { return true; }
-        }
+        // Q is scaled per row in both FP8 Union kernels. Only K and V
+        // still share one scale per head across the group.
         if (p.k_descale_ptr && p.k_descale_batch_stride != 0) {
             float const a = __ldg(p.k_descale_ptr + int64_t(req_a) * p.k_descale_batch_stride + int64_t(h) * p.k_descale_head_stride);
             float const b = __ldg(p.k_descale_ptr + int64_t(req_b) * p.k_descale_batch_stride + int64_t(h) * p.k_descale_head_stride);
@@ -5577,6 +5579,79 @@ __device__ __forceinline__ void init_masked(Flash_fwd_params const& p, int const
     m.avail_mask_bytes = w.avail_mask_bytes;
 }
 
+// For a compact batch of short prompts, one warp can verify a whole
+// causal row. Only publish dense segments once every position, group
+// boundary and KV scale has been checked on the current graph replay.
+__device__ __forceinline__ bool short_dense(Flash_fwd_params const& p, Workspace const& w,
+                                          int *scratch) {
+    // init_validate zeroes these two scratch words before the grid barrier.
+    constexpr int Ends = 81, Rejected = 82, Limit = 256;
+    int const t = threadIdx.x, lane = t % 32;
+    int const rows = p.total_q;
+    auto table = [&](int row) { return p.page_table + row * p.page_table_batch_stride; };
+    bool bad = false;
+    for (int row = blockIdx.x * Warps + t / 32; row < rows; row += gridDim.x * Warps) {
+        auto ids = table(row);
+        int const n = p.seqused_k[row], first = ids[0];
+        bool const valid = n > 0 && n <= Limit && n <= p.num_pages * 64 && unsigned(first) <= unsigned(p.num_pages * 64 - n);
+        bad |= !valid;
+        if (!valid) continue;
+        #pragma unroll
+        for (int j = lane; j < Limit; j += 32)
+            bad |= j < n && ids[j] != first + j;
+        if (!lane) {
+            bool const end = row + 1 == rows || p.seqused_k[row + 1] != n + 1 || table(row + 1)[0] != first;
+            if (end) {
+                int pos = atomicAdd(w.flags + Ends, 1);
+                if (pos < Limit) w.chunk_keys[pos] = row + 1;
+            } else if (union_has_batch_descale(p)) {
+                bad |= load(w.descale_same + row + 1) != 0;
+            }
+        }
+    }
+    if (__syncthreads_or(bad) && !t) atomicExch(w.flags + Rejected, 1);
+    cooperative_groups::this_grid().sync();
+    int const count = load(w.flags + Ends);
+    if (!count || count > Limit || load(w.flags + Rejected)) return false;
+    if (!blockIdx.x) {
+        MaskedWorkspace mw(rows, Limit, w.chunk_keys);
+        // Ends arrive out of order. Rank in shared memory to keep the
+        // scheduler's query offsets monotonic and deterministic.
+        if (t < Limit) scratch[t] = t < count ? load(w.chunk_keys + t) : INT_MAX;
+        __syncthreads();
+        if (t < count) {
+            int rank = 0;
+            #pragma unroll 4
+            for (int i = 0; i < count; ++i) rank += scratch[i] < scratch[t];
+            scratch[Limit + rank] = scratch[t];
+        }
+        __syncthreads();
+        if (t < Limit) {
+            int const end = t < count ? scratch[Limit + t] : rows;
+            int const start = !t ? 0 : t < count ? scratch[Limit + t - 1] : rows;
+            mw.cu_q_masked[t] = start;
+            mw.cu_k_masked[t] = t < count ? table(start)[0] : 0;
+            mw.used_q_masked[t] = end - start;
+            mw.used_k_masked[t] = t < count ? p.seqused_k[end - 1] : 0;
+            scratch[t] = (end - start + 3) / 4;
+        }
+        __syncthreads();
+        if (t <= Limit) {
+            int offset = 0;
+            #pragma unroll 4
+            for (int i = 0; i < min(t, count); ++i) offset += scratch[i];
+            mw.tiles_masked[t] = offset;
+        }
+        if (!t) {
+            mw.cu_q_masked[Limit] = rows;
+            mw.cu_k_masked[Limit] = 0;
+            w.flags[8] = w.flags[71] = w.flags[72] = 1;
+            w.flags[18] = rows;
+        }
+    }
+    return true;
+}
+
 template<int HashSize>
 __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_params p, int const* loc,
     int requests, Workspace w, int chunks, int set_chunks, int width, int slots, int private_width, bool allow_partial) {
@@ -5590,7 +5665,38 @@ __global__ __launch_bounds__(Threads, 2) void qsa_union_prepare_sm89(Flash_fwd_p
         && p.k_batch_stride == int64_t(p.page_size) * p.k_row_stride
         && p.v_batch_stride == int64_t(p.page_size) * p.v_row_stride;
     init_validate(p, loc, requests, w);
+    // A long shared selector can occur in a flat batch with no request
+    // boundaries. Sample pairs of full lists within the chunk. Short
+    // runs are cheaper with the regular masked planner.
+    // The prefix kernel checks every reused position and every scale.
+    if (w.probe_prefix && !blockIdx.x) {
+        __syncthreads();
+        int const t = threadIdx.x;
+        bool match = false;
+        if (t < 32) {
+            // Use a shallower probe on long H6/H24 chunks. Prefix
+            // tiles also pay off when only a quarter of the list is shared.
+            bool const long_chunk = p.h == 6 || p.h == 24;
+            int const gap = long_chunk ? 1536 : 256;
+            int const probe = long_chunk ? 448 : 1024;
+            int const a = int(int64_t(p.total_q - gap - 1) * t / 31), b = a + gap;
+            auto first = p.page_table + a * p.page_table_batch_stride;
+            auto next = p.page_table + b * p.page_table_batch_stride;
+            match = p.seqused_k[a] >= 2048 && p.seqused_k[b] >= 2048 &&
+                first[0] == next[0] && first[probe] == next[probe];
+        }
+        if (__syncthreads_or(match) && t < 84) w.flags[t] = t == PrefixFlag;
+    }
     grid.sync();
+    if (w.probe_prefix && load(w.flags + PrefixFlag)) return;
+    // The first two samples only control whether to try the full check.
+    if (can_early && !loc && p.is_e4m3 && p.h == 16 * p.h_k && p.page_size == 64 &&
+        (p.h_k == 1 || p.h_k == 2 || p.h_k == 4) && p.page_table_batch_stride >= p.seqlen_k &&
+        p.seqlen_q == 1 && p.seqlen_k == 2051 && p.b == p.total_q && p.total_q >= 256 &&
+        p.total_q <= 65535 && w.mask_stride >= 4 && p.num_pages > 0 && p.num_pages <= 65536 &&
+        (p.h_k > 1 || p.num_pages > 64 || p.total_q > 2048) &&
+        unsigned(p.seqused_k[p.total_q / 2]) <= 256 && unsigned(p.seqused_k[p.total_q - 1]) <= 256 &&
+        short_dense(p, w, s.expected)) return;
     if (union_has_batch_descale(p)) {
         int const n_slots = min(int(gridDim.x), 512);
         int local_bits = threadIdx.x < n_slots ? load(w.descale_same + p.total_q + threadIdx.x) : 0;
@@ -5881,6 +5987,15 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
         && p.total_q >= (cap <= 6000 ? 2048 : (cap <= 6400 ? 4096 : 4608));
     bool const long_gqa16 = p.h_k > 0 && p.h == 16 * p.h_k && (p.is_e4m3 || !(short_multi || short_single));
     Workspace w(buffer, l, p, max_segments, long_gqa16);
+#ifdef FLASHATTENTION_QSA_FP8
+    // On a compact 16:1 pool the two-stage fallback must preserve
+    // holes, including in a row whose last physical slot is invalid.
+    bool const compact16 = p.h == 16 * p.h_k && (p.h_k == 2 || p.h_k == 4) &&
+                           p.total_q >= 1536 && cap <= 4096 && p.page_size == 64 && qsa_fp8_warp_strides(p);
+    w.probe_prefix = !loc && (p.total_q >= 3072 || compact16) && p.seqlen_k == 2051
+        && cap > 2048 && cap <= (1 << 23) && p.num_splits == 1
+        && (qsa_fp8_uses_warp_layout(p, true) || qsa_probe_prompt_groups(p) || compact16);
+#endif
     if (l.hash_size == 4096) { launch_prepare<4096>(p, loc, requests, w, l, stream); }
     else { launch_prepare<16384>(p, loc, requests, w, l, stream); }
     bool const has_batch_descale = union_has_batch_descale(p);
@@ -5900,7 +6015,23 @@ void run_qsa_union_pipeline(Flash_fwd_params const& p, int const* loc, int reque
         fallback.is_varlen_q = true;
         if (has_batch_descale) { fallback.seqlens_rotary = w.row_req; }
     }
-    run_mha_fwd(fallback, stream);
+    // Flat queries use the original row number for every descale. A
+    // rejected group can still contain holes inside its selected prefix.
+#ifdef FLASHATTENTION_QSA_FP8
+    if (w.probe_prefix || (qsa_fp8_uses_warp_layout(p) && qsa_fp8_union_shape(p))) {
+        // When the probe wins all other launch counts are zero. The
+        // per-row fallback bitmap can then hold the prefix lengths.
+        if (w.probe_prefix) {
+            run_qsa_flat_prefix(p, w.fallback_q, stream, w.flags + PrefixFlag,
+                               fallback.qsa_any_fallback_ptr, fallback.seqused_k);
+        } else {
+            run_qsa_fp8_union_fallback(fallback, stream);
+        }
+    } else
+#endif
+    {
+        run_mha_fwd(fallback, stream);
+    }
     if (!p.is_e4m3 && l.max_priv_rows) {
         fallback.seqused_q = nullptr;
         fallback.o_ptr = w.priv; fallback.softmax_lse_ptr = w.priv_lse;
