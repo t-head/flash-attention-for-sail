@@ -660,6 +660,51 @@ struct PagedKVManager {
         }
     }
 
+#if USE_AIU
+    template<int Count>
+    CUTLASS_DEVICE void prefetch_compact(int const* task, int block, int (&next)[Count]) const {
+        auto coords = gmem_thr_copy_kv.partition_S(make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{}));
+        static_assert(CUTE_STATIC_V(size<1>(coords)) <= Count);
+        int const row_stride = int(get<0>(stride(mK_paged.layout())));
+        auto entries = reinterpret_cast<unsigned const*>(task + qsa::CompactHeader) + block * kBlockN;
+        #pragma unroll
+        for (int i = 0; i < size<1>(coords); ++i) {
+            int const row = get<0>(coords(_0{}, i, _0{}));
+            // Valid Compact offsets fit signed int32. Sign-extend the zero slot.
+            next[i] = (int(__ldg(entries + row)) >> QsaConfig::MaskWidth) * row_stride;
+        }
+    }
+
+    // The compact route requires identical, contiguous K/V strides. Reuse K
+    // offsets for V and prefetch the next tile while issuing the V copies.
+    template<bool Key, class Smem, int Count>
+    CUTLASS_DEVICE void load_compact(int const* task, Element const* base, int head, int block,
+                                      int (&offsets)[Count], int (&next)[Count], Smem smem) const {
+        auto dst = gmem_thr_copy_kv.partition_D(smem);
+        auto coords = gmem_thr_copy_kv.partition_S(make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{}));
+        static_assert(CUTE_STATIC_V(size<1>(dst)) == CUTE_STATIC_V(size<1>(coords)));
+        if constexpr (!Key) { prefetch_compact(task, max(0, block - 1), next); }
+        #pragma unroll
+        for (int i = 0; i < size<1>(dst); ++i) {
+            if constexpr (Key) { offsets[i] = next[i]; }
+            // Keep the physical token and head offsets in the same 32-bit address calculation.
+            auto src = base + (QsaConfig::ZeroKV ? max(0, offsets[i]) : offsets[i]) + head * kHeadDim;
+            #pragma unroll
+            for (int k = 0; k < size<2>(dst); ++k) {
+                int const col = get<1>(coords(_0{}, i, k));
+                using Vector = cute::uint128_t;
+                auto const& source = *reinterpret_cast<Vector const*>(src + col);
+                auto& target = *reinterpret_cast<Vector*>(dst(_, i, k).data().get());
+                if constexpr (QsaConfig::ZeroKV) {
+                    PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<Vector>::copy(source, target, offsets[i] >= 0);
+                } else {
+                    PPU_CP_ASYNC_CACHEGLOBAL<Vector>::copy(source, target);
+                }
+            }
+        }
+    }
+#endif
+
     template <bool Seqlenk_mask=false>
     CUTLASS_DEVICE
     void prefetch_K_tokens(const int n_block, TensorQsaTokens &tokens) {

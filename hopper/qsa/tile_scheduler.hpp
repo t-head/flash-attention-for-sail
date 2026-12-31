@@ -121,6 +121,32 @@ public:
     }
 
 };
+
+// Each packed tile is a short variable-length sequence. Start with
+// the longer causal suffix so short prefix tiles fill the last wave.
+class QsaCompactTileScheduler : public SingleTileScheduler<false, false> {
+    using Base = SingleTileScheduler<false, false>;
+public:
+    using Base::Base;
+    using typename Base::Params;
+    using typename Base::WorkTileInfo;
+    // A single KV head can reuse resident CTAs when Compact is selected.
+    static dim3 get_grid_shape(Params const& p, int slots) {
+        int const n = p.num_head == 1 && slots > 0 ? std::min(slots, p.num_batch) : p.num_batch;
+        return {uint32_t(n), uint32_t(p.num_head), 1};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {0, int(blockIdx.y), p.num_batch - 1 - int(blockIdx.x), 0};
+    }
+    template<bool IsProducerWarp=false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const&, WorkTileInfo const& tile) const {
+        int const next = tile.bidb - int(gridDim.x);
+        if (next >= 0) { __syncthreads(); }
+        return {0, tile.bidh, next, 0};
+    }
+};
+
 class QsaPrefixTileScheduler : public QsaSingleTileScheduler<true, false, false, true> {
     using Base = QsaSingleTileScheduler<true, false, false, true>;
 public:
