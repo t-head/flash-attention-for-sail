@@ -15,6 +15,7 @@
 
 #include "seqlen.h"
 #include "utils.h"
+#include "vit_l4.h"
 
 namespace flash {
 
@@ -27,7 +28,7 @@ using namespace cute;
 // on the read side, exactly like CollectiveEpilogueBwd does for the non-GQA path.  Only ever set for
 // the dK/dV instantiation; dQaccum is already fully compensated inside the mainloop.
 template <class TileShape_MK_, class Element, class ElementAccum, class ArchTag_, int kNThreads, class TiledMma, bool dQ_swapAB,
-          bool Defer_CVT_HeaddimSwap = false>
+          bool Defer_CVT_HeaddimSwap = false, bool ColPermL4 = false>
 class FlashAttnBwdPostprocessConvertdQ {
 
 public:
@@ -287,9 +288,15 @@ public:
 
         // Step 5: Copy dQ from register to gmem
         // Clear_OOB_K must be false since we don't want to write zeros to gmem
+        if constexpr (ColPermL4) {
+            // hd=192 mainloop: the head-dim chunks are in logical order; store them back to
+            // gmem column order (h192_gcol). Rows past the sequence and columns past d are skipped.
+            flash::vit_l4_store<kHeadDim>(tdQrdQ, gdQ, tdQcdQ, get<1>(params.shape_dQ), std::min(seqlen_info.seqlen - m_block * kBlockM, kBlockM));
+        } else {
         flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
             gmem_tiled_copy_dQ, tdQrdQ, tdQgdQ, tdQcdQ, tdQpdQ, std::min(seqlen_info.seqlen - m_block * kBlockM, kBlockM)
         );
+        }
     }
 
 };

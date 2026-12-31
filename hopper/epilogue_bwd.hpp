@@ -16,6 +16,7 @@
 #include "seqlen.h"
 #include "named_barrier.hpp"
 #include "utils.h"
+#include "vit_l4.h"
 
 
 namespace flash {
@@ -45,7 +46,7 @@ CUTLASS_DEVICE int cvt_swzl_acc_permute_index_hdim256(int i) {
 }
 
 template <class TileShape_MNK_, class Element_, class ArchTag_,
-          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1>
+          int NumEpilogueThreads_, bool Varlen_, bool dKV_swapAB_, int AtomLayoutKdKV=1, bool ColPermL4=false>
 struct CollectiveEpilogueBwd {
 
     using TileShape_MNK = TileShape_MNK_;
@@ -365,12 +366,20 @@ struct CollectiveEpilogueBwd {
             // flash::named_barrier_arrive(NumEpilogueThreads + cutlass::NumThreadsPerWarp, static_cast<uint32_t>(BwdNamedBarriers::KVEmpty) /*id*/);
             // Construct identity layout for gdKV
             // Clear_OOB_K must be false since we don't want to write zeros to gmem
+            if constexpr (ColPermL4) {
+                // hd=192 mainloop: the head-dim chunks are in logical order; store them back to
+                // gmem column order (h192_gcol). Rows past the sequence and columns past d are skipped.
+                int const rows = std::min(seqlen_info.seqlen - n_block * kBlockN, kBlockN);
+                flash::vit_l4_store<kHeadDim>(tdKVrdV, gdV, tdKVcdKV, get<1>(params.shape_dV), rows);
+                flash::vit_l4_store<kHeadDim>(tdKVrdK, gdK, tdKVcdKV, get<1>(params.shape_dK), rows);
+            } else {
             flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
                 gmem_tiled_copy_dKV, tdKVrdV, tdKVgdV, tdKVcdKV, tdKVpdV, std::min(seqlen_info.seqlen - n_block * kBlockN, kBlockN)
             );
             flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
                 gmem_tiled_copy_dKV, tdKVrdK, tdKVgdK, tdKVcdKV, tdKVpdK, std::min(seqlen_info.seqlen - n_block * kBlockN, kBlockN)
             );
+            }
         }
     }
 

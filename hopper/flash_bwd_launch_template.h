@@ -23,6 +23,10 @@
 #include "mainloop_bwd_sm90_tma_gmma_ws.hpp"
 #endif
 #include "mainloop_bwd_sm80.hpp"
+#ifdef USE_PPU
+#include "bwd_ppu_config.h"
+#include "mainloop_bwd_h192.hpp"
+#endif
 #include "epilogue_bwd.hpp"
 #ifndef FLASHATTENTION_DISABLE_SM90
 #include "flash_bwd_kernel_sm90.h"
@@ -62,21 +66,33 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     // Stages_dS_or_QSm80 is Stages_dS if Sm90 and Stages if Sm80
     static constexpr int Stages = Arch >= 90 ? 2 : Stages_dS_or_QSm80;
     static constexpr int Stages_dS = Arch >= 90 ? Stages_dS_or_QSm80 : 1;
+    using MainloopSm80 = flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
+        Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
+        SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+#ifdef USE_PPU
+    // FA3_BWD192 (bwd_ppu_config.h): the PPU 1.5 hd=192 128 x 128 kernel runs its own main loop
+    // (mainloop_bwd_h192.hpp); the layout arguments only size the epilogue / postprocess
+    // (NumMmaThreads = 512). Deterministic is excluded here: run_mha_bwd_hdim192 only dispatches
+    // to this tile when params.deterministic is false. The swap / V_in_regs flags keep the
+    // generic-kernel fallback dispatch (dKV_swapAB = true, V_in_regs = true) on MainloopSm80.
+    static constexpr bool kH192 = FA3_BWD192 && Arch == 89 && kHeadDim == 192 && kBlockM == 128 && kBlockN == 128
+        && !Is_local && !Has_softcap && !Deterministic && !dKV_swapAB && !V_in_regs;
+    using MainloopH192 = flash::CollectiveMainloopBwdH192<TileShape_MNK, Element, ElementAccum, ArchTag,
+        Is_causal, Is_local, Has_softcap, Varlen, Deterministic, GQA>;
+    using MainloopBwd = std::conditional_t<kH192, MainloopH192, MainloopSm80>;
+#else
+    using MainloopBwd = MainloopSm80;
+#endif
 #ifndef FLASHATTENTION_DISABLE_SM90
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
         flash::CollectiveMainloopBwdSm90<Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, cutlass::arch::PPU0015,
             Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
             SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>,
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>
+        MainloopBwd
     >;
 #else
-    using CollectiveMainloop =
-        flash::CollectiveMainloopBwdSm80<Stages, Stages_dO, TileShape_MNK, Element, ElementAccum, ArchTag,
-            Is_causal, Is_local, Has_softcap, Varlen, Deterministic,
-            SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>;
+    using CollectiveMainloop = MainloopBwd;
 #endif
     constexpr bool HeadMajorDqFlags = CollectiveMainloop::HeadMajorDqFlags;
     using TileShape_MK = cute::Shape<Int<kBlockM>, Int<kHeadDim>>;
@@ -110,7 +126,7 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
 
     using CollectiveEpilogue = std::conditional_t<
         !GQA,
-        flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV>,
+        flash::CollectiveEpilogueBwd<TileShape_MNK, Element, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, dKV_swapAB, NumMmaWarpGroups * (Arch >= 90 ? 1 : cutlass::NumWarpsPerWarpGroup) / AtomLayoutNdKV, CollectiveMainloop::kL4>,
         flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, Deterministic>
     >;
 #ifdef USE_PPU
@@ -280,7 +296,10 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
     using PostprocessKernel = flash::FlashAttnBwdPostprocessConvertdQ<TileShape_MK, Element, ElementAccum, ArchTag,
         AttnKernel::CollectiveMainloop::NumMmaThreads,
         typename AttnKernel::CollectiveMainloop::TiledMmadQ,
-        AttnKernel::CollectiveMainloop::dQ_swapAB
+        AttnKernel::CollectiveMainloop::dQ_swapAB,
+        false /*Defer_CVT_HeaddimSwap*/,
+        // hd=192 main loop: dQaccum columns are in the logical (permuted) order; undo it on the store side.
+        AttnKernel::CollectiveMainloop::kL4
         >;
     typename PostprocessKernel::Arguments postprocess_args {
         static_cast<ElementAccum const*>(params.dq_accum_ptr),
@@ -311,7 +330,9 @@ void run_flash_bwd(Flash_bwd_params &params, hggcStream_t stream) {
             AttnKernel::CollectiveMainloop::dKV_swapAB,
             // The GQA epilogue leaves the headdim bit3<->bit6 CVT permutation in dKaccum/dVaccum for
             // hdim256; undo it here, on the read side.
-            AttnKernel::CollectiveEpilogue::Use_CVT_SWZL_LD && kHeadDim == 256
+            AttnKernel::CollectiveEpilogue::Use_CVT_SWZL_LD && kHeadDim == 256,
+            // hd=192 main loop: the GQA epilogue writes dKaccum/dVaccum in the logical column order.
+            AttnKernel::CollectiveMainloop::kL4
             >;
         typename PostprocessKerneldKV::Arguments postprocess_dK_args {
             static_cast<ElementAccum const*>(params.dk_accum_ptr),
@@ -355,14 +376,14 @@ template<int Arch, typename T, int kBlockM, int kBlockN, int kHeadDim, bool Is_c
          int Stages_dO=2, int Stages_dS_or_QSm80=2,
          bool SdP_swapAB=true, bool dKV_swapAB=false, bool dQ_swapAB=false,
          int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-         bool V_in_regs=false>
+         bool V_in_regs=false, bool AllowDeterministic=true>
 void run_mha_bwd_dispatch(Flash_bwd_params &params, hggcStream_t stream) {
     VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k, Varlen, [&] {
         BOOL_SWITCH(params.h != params.h_k, GQA, [&] {
             // Sliding-window (local) tiles skip a different m_block range per n_block, which the
             // n_block-ordered dQ semaphore protocol cannot represent without extra arrives; keep
             // local attention non-deterministic until that is implemented.
-            BOOL_SWITCH(params.deterministic && !Is_local, Deterministic, [&] {
+            BOOL_SWITCH(params.deterministic && !Is_local && AllowDeterministic, Deterministic, [&] {
                 run_flash_bwd<Arch, kHeadDim, kBlockM, kBlockN, T, Is_causal, Is_local, Has_softcap, Varlen /*Varlen*/, Deterministic /*Deterministic*/, GQA, Stages_dO, Stages_dS_or_QSm80, SdP_swapAB, dKV_swapAB, dQ_swapAB, NumMmaWarpGroups, AtomLayoutMSdP, AtomLayoutNdKV, AtomLayoutMdQ, V_in_regs>(params, stream);
             });
         });
@@ -475,6 +496,17 @@ void run_mha_bwd_hdim192(Flash_bwd_params &params, hggcStream_t stream) {
         if constexpr (Arch == 80) {
             run_mha_bwd_dispatch<Arch, T, 64, 64, 192, Is_causal, Is_local, Has_softcap, 1, 2, false, true, false, 2, 4, 2, 2, false>(params, stream);   // (80 / (8 / 4)) % 16 != 0, MmaSdPEvenN = false
         } else {
+#if FA3_BWD192
+            // 128 x 128, 16 warps, dedicated main loop (mainloop_bwd_h192.hpp). The hd=192 tile
+            // has no deterministic dQ semaphore protocol, so deterministic requests keep the
+            // generic kernel below.
+            if constexpr (!Is_local && !Has_softcap) {
+                if (!params.deterministic) {
+                    run_mha_bwd_dispatch<Arch, T, 128, 128, 192, Is_causal, Is_local, Has_softcap, 1, 1, false, false, false, 4, 4, 4, 4, false, false /*AllowDeterministic*/>(params, stream);
+                    return;
+                }
+            }
+#endif
             run_mha_bwd_dispatch<Arch, T, 128, 128, 192, Is_causal, Is_local, Has_softcap, 1, 1, false, true, false, 4, 2, 4, 4, true>(params, stream);
         }
 #else

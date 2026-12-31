@@ -50,6 +50,8 @@ struct CollectiveMainloopBwdSm90 {
     static constexpr bool Has_softcap = Has_softcap_;
     static constexpr bool Varlen = Varlen_;
     static constexpr bool HeadMajorDqFlags = false;
+    // Interface constant shared with CollectiveMainloopBwdH192: head-dim columns stay in gmem order.
+    static constexpr bool kL4 = false;
 
     static constexpr bool SdP_swapAB = SdP_swapAB_;
     static constexpr bool dKV_swapAB = dKV_swapAB_;
