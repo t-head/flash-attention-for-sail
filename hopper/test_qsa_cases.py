@@ -1871,5 +1871,356 @@ def test_qsa_backward_windowed_groups(monkeypatch, group, kv_heads, pool):
         assert (actual.float() - ref).norm() < 0.02 * ref.norm()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("pool,kv_heads,ratio", [
+    *((8208, 1, g) for g in range(1, 17)), (65536, 2, 12),
+])
+def test_qsa_deterministic_paged_prefixes(monkeypatch, pool, kv_heads, ratio):
+    """History and page padding can put valid KV ids far beyond the query count."""
+    monkeypatch.delenv("FA3_QSA_BWD_2Q", raising=False)
+    monkeypatch.delenv("FA3_QSA_BWD_QUERY_GROUP", raising=False)
+    rows, width = 513, 128
+    gen = torch.Generator(device="cuda").manual_seed(256)
+
+    def normal(shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    q, dout = (normal((rows, ratio * kv_heads, 256)) for _ in range(2))
+    k, v = (normal((pool // 16, 16, kv_heads, 256)) for _ in range(2))
+    cu = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    lengths = cu[:-1] % width + 1
+    lengths[-1] = width
+    # Mix windows, leave padding inactive and put the last query entirely
+    # in the tail of the physical pool. The last query group is incomplete.
+    ids = (cu[:rows, None] * 17 + cu[None, :width] * 67) % (pool - 1)
+    ids[:, 0] = pool - 1
+    ids[-1] = pool - 1 - cu[:width]
+    ids.masked_fill_(cu[None, :width] >= lengths[:, None], 0)
+    table = ids.unsqueeze(1)
+
+    def backward():
+        return _qsa_native_backward(dout, q, k, v, out, lse, table, cu, 1,
+                                    cache=lengths, causal=True, deterministic=True)
+
+    with _qsa_full_precision_matmul():
+        refs = [x.float().requires_grad_() for x in (q, k, v)]
+        ref, logsum, _ = _qsa_differentiable_sparse_ref(*refs, table, cu, lengths, causal=True)
+        expected = torch.autograd.grad(ref, refs, dout.float())
+    out, lse = ref.detach().to(q.dtype), logsum.detach().contiguous()
+    actual = backward()
+    for grad, repeat, fp32 in zip(actual, backward(), expected):
+        _assert_bitwise_equal(grad, repeat)
+        assert (grad.float() - fp32).norm() < 0.02 * fp32.norm()
+    # The bitmap enumerates physical keys in the same order even when
+    # O/LSE stay fixed and the live prefixes are permuted.
+    col = cu[None, :width]
+    reverse = torch.where(col < lengths[:, None], lengths[:, None] - 1 - col, col)
+    ids.copy_(ids.gather(1, reverse.long()))
+    for grad, permuted in zip(actual, backward()):
+        _assert_bitwise_equal(grad, permuted)
+
+    # Duplicate high ids must retain their multiplicity on the indexed path.
+    ids[-1, 0] = ids[-1, -1]
+    with _qsa_full_precision_matmul():
+        ref, logsum, _ = _qsa_differentiable_sparse_ref(*refs, table, cu, lengths, causal=True)
+    out, lse = ref.detach().to(q.dtype), logsum.detach().contiguous()
+    actual = backward()
+    monkeypatch.setenv("FA3_QSA_BWD_2Q", "0")
+    for grad, indexed in zip(actual, backward()):
+        _assert_bitwise_equal(grad, indexed)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("rows,ratio,kv_heads,variant", [
+    (8192, 12, 1, "band"), (8256, 12, 1, "band"), (8256, 12, 1, "hole"), (8256, 12, 1, "repeat"),
+    (8192, 8, 2, "band"), (8256, 1, 1, "band"), (8256, 6, 1, "hole"), (8256, 9, 2, "band"),
+    (8256, 13, 1, "band"), (8256, 16, 2, "hole"), (8256, 16, 1, "repeat"),
+])
+def test_qsa_causal_band(rows, ratio, kv_heads, variant):
+    """Compare the active gradients against the actual sparse selection, including the last window."""
+    interface = _qsa_training_interface()
+    width = 2048
+    gen = torch.Generator(device="cuda").manual_seed(1217)
+
+    def normal(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    heads = ratio * kv_heads
+    q = normal(rows, heads, 256)
+    k, v = (normal(rows // 64, 64, kv_heads, 256) for _ in range(2))
+    cu = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    r = torch.arange(rows, device="cuda", dtype=torch.int32)
+    lengths = (r + 1).clamp(max=width)
+    ids = (r + 1 - lengths)[:, None] + r[:width]
+    ids.masked_fill_(r[:width] >= lengths[:, None], -1)
+    if variant == "hole":
+        # Change a single interior key across the window boundary.
+        ids[-1, -2] = 0
+    elif variant == "repeat":
+        ids[-1, -2] = ids[-1, 12]
+    table = ids.unsqueeze(1)
+    active = [0, 2046, 2047, 2048, 8191, rows - 1] if rows > 8192 else [0, 2046, 2047, 2048, 8191]
+    dout = torch.zeros_like(q)
+    dout[active] = normal(len(active), heads, 256)
+    with _qsa_full_precision_matmul(), _qsa_deterministic_algorithms(False):
+        refs = [x.float().requires_grad_() for x in (q[active], k, v)]
+        ref, ref_lse, _ = _qsa_differentiable_sparse_ref(
+            *refs, table[active], r[:len(active) + 1], lengths[active], causal=True)
+        grads = torch.autograd.grad(ref, refs, dout[active].float())
+        for det in (False, True):
+            out, lse = interface.flash_attn_with_kvcache(
+                q, k, v, page_table=table, cache_seqlens=cu[1:], cu_seqlens_q=cu,
+                max_seqlen_q=rows, causal=True, pack_gqa=True, num_splits=1,
+                return_softmax_lse=True, deterministic=det)[:2]
+            dq, dk, dv = _qsa_native_backward(
+                dout, q, k, v, out, lse, table, cu, rows, cache=cu[1:], causal=True, deterministic=det)
+            if det:
+                repeated = _qsa_native_backward(
+                    dout, q, k, v, out, lse, table, cu, rows, cache=cu[1:], causal=True, deterministic=True)
+                for grad, other in zip((dq, dk, dv), repeated):
+                    _assert_bitwise_equal(grad, other)
+            for actual, expected in zip((out[active], lse[:, active], dq[active], dk, dv), (ref, ref_lse, *grads)):
+                assert (actual.float() - expected).norm() < 0.01 * expected.norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("split", [731, 2048])
+def test_qsa_gathered_kv_backward(monkeypatch, split):
+    """Local queries see gathered history, then start a new document at the split."""
+    monkeypatch.delenv("FA3_QSA_BWD_2Q", raising=False)
+    monkeypatch.delenv("FA3_QSA_BWD_QUERY_GROUP", raising=False)
+    interface = _qsa_training_interface()
+    rows, width, pool = 2048, 2048, 32768
+    gen = torch.Generator(device="cuda").manual_seed(628)
+
+    def normal(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    q = normal(rows, 12, 256)
+    k, v = (normal(pool // 64, 64, 1, 256) for _ in range(2))
+    cu = torch.tensor([0, split] + ([rows] if split < rows else []), device="cuda", dtype=torch.int32)
+    cache = cu.diff()
+    cache[0] += 4096
+    maximum = max(split, rows - split)
+    r = torch.arange(rows, device="cuda", dtype=torch.int32)
+    counts = torch.where(r < split, width, r - split + 1)
+    # The first segment has sparse history and the second has no history.
+    # Both ends of the KV pool are unused. Only the live prefix participates.
+    ids = torch.where((r < split)[:, None], 8192 + 2 * r.flip(0), 16384 + r)
+    ids.masked_fill_(r >= counts[:, None], -1)
+    table = ids[:, None]
+    active = sorted({0, split - 1, min(split, rows - 1), min(split + 1, rows - 1), rows - 1})
+    dout = torch.zeros_like(q)
+    dout[active] = normal(len(active), 12, 256)
+    with _qsa_full_precision_matmul(), _qsa_deterministic_algorithms(False):
+        refs = [x.float().requires_grad_() for x in (q[active], k, v)]
+        ref, _, _ = _qsa_differentiable_sparse_ref(
+            *refs, table[active], r[:len(active) + 1], counts[active], causal=True)
+        grads = torch.autograd.grad(ref, refs, dout[active].float())
+        out, lse = interface.flash_attn_with_kvcache(
+            q, k, v, page_table=table, cache_seqlens=cache, cu_seqlens_q=cu, max_seqlen_q=maximum,
+            causal=True, pack_gqa=True, num_splits=1, return_softmax_lse=True)[:2]
+
+        def backward(det):
+            return _qsa_native_backward(dout, q, k, v, out, lse, table, cu, maximum,
+                                        cache=cache, causal=True, deterministic=det)
+
+        for det in (False, True):
+            dq, dk, dv = backward(det)
+            for actual, expected in zip((dq[active], dk, dv), grads):
+                assert (actual.float() - expected).norm() < 0.01 * expected.norm()
+            for grad in (dk, dv):
+                assert not grad[:8192 // 64].count_nonzero()
+                assert not grad[24576 // 64:].count_nonzero()
+        with _qsa_deterministic_algorithms(True):
+            for actual, repeated in zip((dq, dk, dv), backward(False)):
+                _assert_bitwise_equal(actual, repeated)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("rows,kv_heads", [(8192, 1), (8256, 2)])
+def test_qsa_deterministic_grouped_single_sequence(monkeypatch, rows, kv_heads):
+    """A packed document has the same live prefixes as one explicit length per query."""
+    monkeypatch.delenv("FA3_QSA_BWD_2Q", raising=False)
+    monkeypatch.delenv("FA3_QSA_BWD_QUERY_GROUP", raising=False)
+    interface = _qsa_training_interface()
+    width = 2048
+    gen = torch.Generator(device="cuda").manual_seed(615)
+
+    def normal(shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    q, dout = (normal((rows, 12 * kv_heads, 256)) for _ in range(2))
+    k, v = (normal((rows // 64, 64, kv_heads, 256)) for _ in range(2))
+    cu = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    singletons = torch.arange(rows + 1, device="cuda", dtype=torch.int32)
+    lengths = singletons[1:].clamp(max=width)
+    col = singletons[:width]
+    ids = (singletons[1:] - lengths)[:, None] + col
+    ids.masked_fill_(col >= lengths[:, None], -1)
+    table = ids.unsqueeze(1)
+
+    if rows > 8192:
+        # Exercise a partial final window and sparse cross-window keys.
+        # A query with only one key in a window still needs its full delta.
+        active = [8190, 8191, 8192, 8193, rows - 1]
+        ids[8192:, :-1] = 3 * col[:-1]
+        ids[8192:, -1] = singletons[8192:rows]
+        ids[-1, -64:] = singletons[8192:rows]
+        grad = torch.zeros_like(dout)
+        grad[active] = dout[active]
+        dout = grad
+        with _qsa_full_precision_matmul():
+            refs = [x.float().requires_grad_() for x in (q[active], k, v)]
+            out_ref, _, _ = _qsa_differentiable_sparse_ref(
+                *refs, table[active], singletons[:len(active) + 1], lengths[active], causal=True)
+            fp32 = torch.autograd.grad(out_ref, refs, dout[active].float())
+
+    def forward():
+        return interface.flash_attn_with_kvcache(
+            q, k, v, page_table=table, cache_seqlens=cu[1:], cu_seqlens_q=cu, max_seqlen_q=rows,
+            causal=True, pack_gqa=True, num_splits=1, return_softmax_lse=True, deterministic=True)[:2]
+
+    def backward(offsets, maximum, cache, explicit=True):
+        return _qsa_native_backward(dout, q, k, v, out, lse, table, offsets, maximum,
+                                    cache=cache, causal=True, deterministic=explicit)
+
+    with _qsa_deterministic_algorithms(False):
+        out, lse = forward()
+        expected = backward(singletons, 1, lengths)
+    for global_mode in (False, True):
+        with _qsa_deterministic_algorithms(global_mode):
+            actual = backward(cu, rows, cu[1:], explicit=not global_mode)
+        for grad, ref in zip(actual, expected):
+            _assert_bitwise_equal(grad, ref)
+
+    if rows > 8192:
+        dq, dk, dv = actual
+        for result, ref in zip((dq[active], dk, dv), fp32):
+            assert (result.float() - ref).norm() < 0.02 * ref.norm()
+
+    # Keep O/LSE fixed while permuting the live keys. In the last group
+    # both endpoints now miss the window containing the largest keys.
+    ids[width - 1:] = ids[width - 1:].roll(127, dims=-1)
+    ids[3, :4] = ids[3, :4].flip(0)
+    ids.masked_fill_(col >= lengths[:, None], 0)
+    with _qsa_deterministic_algorithms(False):
+        permuted = backward(cu, rows, cu[1:])
+    with _qsa_deterministic_algorithms(True):
+        per_query = backward(singletons, 1, lengths, explicit=False)
+    for grad, other, ref in zip(permuted, per_query, expected):
+        _assert_bitwise_equal(grad, ref)
+        _assert_bitwise_equal(other, ref)
+
+    # Non-adjacent repeated keys have multiplicity. Keep the tile reduction.
+    table[-1, 0, -1] = table[-1, 0, 17]
+    out, lse = forward()
+    actual = backward(cu, rows, cu[1:])
+    per_query = backward(singletons, 1, lengths)
+    monkeypatch.setenv("FA3_QSA_BWD_2Q", "0")
+    for grad, other, ref in zip(actual, per_query, backward(cu, rows, cu[1:])):
+        _assert_bitwise_equal(grad, ref)
+        _assert_bitwise_equal(other, ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("membership", ["unique", "duplicate", "future"])
+@pytest.mark.parametrize("kv_heads", [1, 2, 3, 4])
+def test_qsa_backward_sparse_prefixes(membership, kv_heads, deterministic):
+    # Exercise the training geometry, including empty and singleton rows, keys
+    # on opposite sides of a tile boundary, and legal indexed fallback cases.
+    device, dtype = "cuda", torch.bfloat16
+    rows, heads, dim, width = 8192, 8 * kv_heads, 256, 2051
+    active = [1, 1024, 3073, rows - 1]
+    selected = [[0], [4, 1023, 1024], [1024, 1023, 2049, 0], [8191, 0, 1024]]
+    if membership == "duplicate":
+        selected[2][0] = selected[2][1]
+    elif membership == "future":
+        selected[1][0] = rows - 1
+
+    gen = torch.Generator(device=device).manual_seed(129)
+    def normal(shape):
+        return torch.randn(shape, generator=gen, device=device, dtype=dtype)
+
+    q, dout = [normal((rows, heads, dim)) for _ in range(2)]
+    k, v = [normal((rows, 1, kv_heads, dim)) for _ in range(2)]
+    indices = torch.zeros((rows, 1, width), device=device, dtype=torch.int32)
+    lengths = torch.zeros(rows, device=device, dtype=torch.int32)
+    for row, keys in zip(active, selected):
+        lengths[row] = len(keys)
+        indices[row, 0, :len(keys)] = torch.tensor(keys, device=device, dtype=torch.int32)
+    cu = torch.arange(rows + 1, device=device, dtype=torch.int32)
+    with _qsa_full_precision_matmul():
+        leaves = [x.float().requires_grad_() for x in (q[active], k, v)]
+        # The other padded indices have zero weight. Limit the reference to the
+        # occupied columns so its allocations do not depend on table capacity.
+        out_ref, lse_ref, _ = _qsa_differentiable_sparse_ref(
+            *leaves, indices[active, :, :4], cu[:len(active) + 1], lengths[active], causal=True)
+        expected = torch.autograd.grad(out_ref, leaves, dout[active].float())
+
+    out = torch.zeros_like(q)
+    out[active] = out_ref.detach().to(dtype)
+    lse = torch.full((heads, rows), -torch.inf, device=device)
+    lse[:, active] = lse_ref.detach()
+    with _qsa_deterministic_algorithms(False):
+        dq, dk, dv = _qsa_native_backward(
+            dout, q, k, v, out, lse, indices, cu, 1, cache=lengths, causal=True, deterministic=deterministic)
+    assert torch.count_nonzero(dq[lengths <= 1]).item() == 0
+    for actual, reference in zip((dq[active], dk, dv), expected):
+        assert torch.isfinite(actual).all()
+        assert (actual.float() - reference).norm() < 0.02 * reference.norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="QSA requires a CUDA-compatible device")
+@pytest.mark.parametrize("kv_heads", [1, 2, 3])
+def test_qsa_deterministic_paged_gqa8(kv_heads):
+    """Compare the two determinism entry points, including an odd KV-head tail."""
+    interface = _qsa_training_interface()
+    rows, width, heads = 8192, 2051, 8 * kv_heads
+    gen = torch.Generator(device="cuda").manual_seed(371)
+    def normal(shape):
+        return torch.randn(shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    q = normal((rows, heads, 256))
+    k, v = (normal((128, 64, kv_heads, 256)) for _ in range(2))
+    cu = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
+    lengths = cu[1:].clamp(max=width)
+    # Reversed, overlapping prefixes exercise the grouped reduction.
+    cols = torch.arange(width, dtype=torch.int32, device="cuda")
+    indices = (cu[:-1, None] - cols).clamp_min_(0).unsqueeze(1)
+    active = [0, 513, 1024, 2049, 2051, 3073, rows - 1]
+    dout = torch.zeros_like(q)
+    dout[active] = normal((len(active), heads, 256))
+    # All other upstream gradients vanish, so this small FP32 reference covers
+    # the full dK and dV as well as the selected output and dQ rows.
+    with _qsa_deterministic_algorithms(False), _qsa_full_precision_matmul():
+        leaves = [x.float().requires_grad_() for x in (q[active], k, v)]
+        y_ref, lse_ref, _ = _qsa_differentiable_sparse_ref(
+            *leaves, indices[active], cu[:len(active) + 1], lengths[active], causal=True)
+        grads_ref = torch.autograd.grad(y_ref, leaves, dout[active].float())
+    for x in (q, k, v):
+        x.requires_grad_()
+    first = None
+    for global_mode in (False, True, False):
+        with _qsa_deterministic_algorithms(global_mode):
+            y, lse, *_ = interface.flash_attn_with_kvcache(
+                q, k, v, page_table=indices, cache_seqlens=lengths, cu_seqlens_q=cu,
+                max_seqlen_q=1, causal=True, pack_gqa=True, num_splits=0 if global_mode else 1,
+                return_softmax_lse=True, deterministic=not global_mode)
+        with _qsa_deterministic_algorithms(False):
+            dq, dk, dv = torch.autograd.grad(y, (q, k, v), dout)
+        result = (y.detach(), lse, dq, dk, dv)
+        if first is None:
+            first = result
+            torch.testing.assert_close(lse[:, active], lse_ref, rtol=3e-6, atol=2e-5)
+            for actual, expected in zip((y[active], dq[active], dk, dv), (y_ref, *grads_ref)):
+                assert (actual.float() - expected).norm() < 0.02 * expected.norm()
+            assert torch.count_nonzero(dq[0]).item() == 0
+        else:
+            for actual, expected in zip(result, first):
+                _assert_bitwise_equal(actual, expected)
+
+
 if __name__ == "__main__":
     sys.exit(main())
