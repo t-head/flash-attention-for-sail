@@ -244,6 +244,20 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using ElementS = cutlass::bfloat16_t;
 
 #ifdef USE_PPU
+#if defined(FLASHATTENTION_DISABLE_SM90)
+    // Match the host dispatch below. Keep dense training and reads from a
+    // paged cache with sequence metadata, but leave in-kernel KV appends alone.
+    static constexpr bool HasDeterministicKernel = cute::is_same_v<Element, cutlass::bfloat16_t>
+        && !Split && !Is_QSA && !UseDecoupled && !PreparedDecode && !TeamPingPong && !DenseCausalM64
+        && !AppendKV && (!PagedKVNonTMA || Varlen)
+        && !kBlockM128 && !kBlockM16 && kHeadDim == kHeadDimV
+        && (kHeadDim == 128 || kHeadDim == 256);
+    static constexpr auto route = flash::compensated_route(
+        kHeadDim, PagedKVNonTMA, Varlen, Is_causal, Is_local, Has_softcap, PackGQA);
+    // Choose the policy before tiling so only compensated kernels change their Q storage.
+    auto launch = [&](auto rescale) {
+    static constexpr bool ForceRescale = decltype(rescale)::value;
+#endif
     // Using PackGQA=true routine (using cp.aync) has impact on tiling (concerning vreg amount).
     static constexpr auto kBlockMN_kNWarps_Stages_RS = [] {
 #ifdef FLASHATTENTION_D256_FWD_IMPL
@@ -272,6 +286,22 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             return tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV);
 #endif
         } else {
+#if defined(FLASHATTENTION_DISABLE_SM90)
+            // Use one reduction width for every Q length. Leave Q in shared memory to make
+            // room for the low probability fragment in the register file.
+            if constexpr (ForceRescale && kHeadDim == 128 && kHeadDimV == 128
+                          && !Is_QSA && !Split && !kBlockM16 && !kBlockM128) {
+                return std::tuple<int, int, int, int, bool>{64, 64, 4, 1, false};
+            }
+            // SM89 can fit 64 keys in the space already reserved for the output.
+            // Reuse each KV tile across more rows on SM89, still 16 rows per warp.
+            if constexpr (ForceRescale && kHeadDim == 256) {
+                if constexpr (Arch == 89) {
+                    return std::tuple<int, int, int, int, bool>{128, 64, 8, 1, false};
+                }
+                return std::tuple<int, int, int, int, bool>{64, 32, 4, 1, false};
+            }
+#endif
             return tile_size_fwd_ppu(Arch, kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element),
                 PagedKVNonTMA, Varlen, Split, Has_softcap, AppendKV, PackGQA,
                 kBlockM128, kBlockM16, kBlockN16, PagedKVAiu, Is_QSA);
@@ -321,8 +351,15 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #if defined(USE_PPU) && USE_AIU
-    static constexpr int kBlockNPagedPerAiuLoad = kBlockN % kBlockNPagedPerAiuLoad_ == 0 ? kBlockNPagedPerAiuLoad_ : 16;   // kBlockNPagedPerAiuLoad_ = 64 or 16
-    using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
+    // An aligned 64-token page also admits 16-token loads without changing the KV tile.
+    static constexpr int kBlockNPagedPerAiuLoad = (ForceRescale && PagedKVAiu)
+        || kBlockN % kBlockNPagedPerAiuLoad_ != 0 ? 16 : kBlockNPagedPerAiuLoad_;
+    static constexpr bool MainloopCausal = ForceRescale ? route.causal : Is_causal;
+    static constexpr bool MainloopLocal = ForceRescale ? route.local : Is_local;
+    // Sharing softcap for non-AIU HD256 paged KV causes spills on M890.
+    static constexpr bool ShareSoftcap = !PagedKVNonTMA;
+    static constexpr bool MainloopSoftcap = ForceRescale && ShareSoftcap ? route.softcap : Has_softcap;
+    using CollectiveMainloop = flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, ArchTag, MainloopCausal, MainloopLocal, MainloopSoftcap, Varlen, PagedKVNonTMA, PagedKVAiu, kBlockNPagedPerAiuLoad, AppendKV, PackGQA, Split, ElementS, Is_QSA
             , QsaConfig, UseDecoupled
             >;
 #else
@@ -377,7 +414,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #ifdef USE_PPU
-    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || Is_causal);
+    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || CollectiveMainloop::Is_causal);
     using Scheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
         flash::QsaPrefixTileScheduler,
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
@@ -407,9 +444,9 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using D256Kernel = std::conditional_t<PackGQA,
         flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, PackedScheduler>,
         flash::FlashAttnFwdD256Team<CollectiveMainloop, CollectiveEpilogue, TeamScheduler, D256SingleKV>>;
-    using AttnKernel = std::conditional_t<D256Training, flash::enable_sm89<D256Kernel>, RegularAttnKernel>;
+    using DefaultKernel = std::conditional_t<D256Training, flash::enable_sm89<D256Kernel>, RegularAttnKernel>;
 #else
-    using AttnKernel = RegularAttnKernel;
+    using DefaultKernel = RegularAttnKernel;
 #endif
 
     bool const is_varlen_q = params.cu_seqlens_q;
@@ -547,6 +584,14 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #else
     CHECK_CUDA(hggcGetDevice(&device));
 #endif
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    static_assert(!ForceRescale || CollectiveMainloop::CanCompensatePV);
+    using RescaleKernel = std::conditional_t<Arch >= 89, flash::enable_sm89<typename DefaultKernel::WithRescale>,
+                                                        flash::enable_sm80<typename DefaultKernel::WithRescale>>;
+    using AttnKernel = std::conditional_t<ForceRescale, RescaleKernel, DefaultKernel>;
+#else
+    using AttnKernel = DefaultKernel;
+#endif
     typename AttnKernel::Params kernel_params = [&] {
 #ifdef USE_PPU
         if constexpr (Arch < 90) {
@@ -642,6 +687,19 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                                            Arch >= 90 && Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation /*launch_with_pdl*/);
     }
     CHECK_CUDA_KERNEL_LAUNCH();
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    };
+    if constexpr (HasDeterministicKernel) {
+        if (flash::use_compensated_pv(params)) {
+#ifdef FLASHATTENTION_D256_FWD_IMPL
+            // Let the caller fall back to the same mainloop used by paged KV.
+            if constexpr (D256Training) { return false; } else
+#endif
+            if constexpr (PackGQA == route.pack) { return launch(std::true_type{}); }
+        }
+    }
+    return launch(std::false_type{});
+#endif
 }
 
 template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool Is_QSA>
@@ -656,11 +714,23 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
 #endif
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
+    bool const has_varlen = params.cu_seqlens_q || params.cu_seqlens_k
+        || params.seqused_q || params.seqused_k || params.leftpad_k;
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    // Use one tile per architecture and head dimension for every query length.
+    // Keep the same KV reduction width across prefill and decode.
+    bool const compensated = kHeadDim == kHeadDimV
+        && !Split && !Is_QSA && cute::is_same_v<T, cutlass::bfloat16_t>
+        && flash::can_compensate_layout(params, kHeadDim, PagedKVNonTMA)
+        && flash::use_compensated_pv(params);
+#else
+    constexpr bool compensated = false;
+#endif
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
     if constexpr (Arch == 89 && cute::is_same_v<T, cutlass::bfloat16_t>
                   && !Is_QSA && !Split && !Has_softcap
                   && std::get<0>(tile_size_fwd_ppu_decoupled(kHeadDim, kHeadDimV)) != 0) {
-        if (flash::should_use_decoupled_pipeline(params)) {
+        if (!compensated && flash::should_use_decoupled_pipeline(params)) {
             if constexpr (PagedKVNonTMA) {
                 auto run_paged = [&](auto load_tokens) {
                     run_flash_fwd<Arch, kHeadDim, kHeadDimV, 1, T, T_out,
@@ -702,7 +772,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
         if constexpr (PagedKVNonTMA) {
 #if !defined(FLASHATTENTION_DISABLE_PAGEDKV) && !defined(FLASHATTENTION_DISABLE_VARLEN) \
     && !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
-            if (should_use_hd128_paged_team(params)) {
+            if (!compensated && should_use_hd128_paged_team(params)) {
                 run_flash_fwd<89, 128, 128, 1, T, T, true /*Is_causal*/, false /*Is_local*/, false, true /*Varlen*/,
                     true /*PagedKV*/, true /*PagedKVAiu*/, 16 /*kBlockNPagedPerAiuLoad*/,
                     false, false, false /*PackGQA*/, false /*Split*/, false, true /*kBlockM128*/,
@@ -711,7 +781,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
             }
 #endif
         } else {
-            if (should_use_hd128_team(params)) {
+            if (!compensated && should_use_hd128_team(params)) {
                 CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
                     run_flash_fwd<89, 128, 128, 1, T, T, Is_causal, Is_local, false, true /*Varlen*/,
                         false, false, 1, false, false, false, false, false, true /*kBlockM128*/,
@@ -746,7 +816,14 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
         VCOLMAJOR_SWITCH(params.v_dim_stride != 1, V_colmajor_, [&] {
             static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1;
-            VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k, Varlen, [&] {
+            // A dense causal request already has a scheduler semaphore. For an
+            // oversized grid, keep using it when moving softcap to the local mask.
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+            bool const use_varlen = compensated ? flash::compensated_varlen(params) : has_varlen;
+#else
+            bool const use_varlen = has_varlen;
+#endif
+            VARLEN_SWITCH(use_varlen, Varlen, [&] {
                 // Only needed here to decide if we should use cluster
                 static constexpr int kBlockM = Arch >= 90 ? std::get<0>(tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(T) /*element_size*/, V_colmajor, PagedKVNonTMA, Has_softcap)) : 128;
 
@@ -758,7 +835,7 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                         CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
 #ifdef USE_PPU
-                            KBLOCKMN_SWITCH(params.use_kblockm_16, params.use_kblockm_128, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
+                            KBLOCKMN_SWITCH(params.use_kblockm_16 && !compensated, params.use_kblockm_128 && !compensated, params.use_kblockn_16, kBlockM16, kBlockM128, kBlockN16, [&] {
 #if USE_AIU
                                 if constexpr (PagedKVNonTMA) {
                                     // The AIU bulk load reads one table entry per 16-column group and

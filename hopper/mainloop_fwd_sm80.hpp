@@ -603,6 +603,13 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 
 #ifdef USE_PPU
+    static constexpr bool CanCompensatePV = cute::is_same_v<Element, cutlass::bfloat16_t>
+        && ((kHeadDim == 128 && kHeadDimV == 128)
+            || (kHeadDim == 256 && kHeadDimV == 256 && !Split && !UseDecoupled
+                && (kBlockM == 64 || (kBlockM == 128 && kBlockN == 64 && kNWarps == 8 && !Q_in_regs))))
+        && !Is_QSA;
+    static constexpr bool CompensatePV = false;
+
 #if USE_AIU
     static constexpr bool Sm80Hd128Unpacked = ArchTag::kMinComputeCapability == 80
         && kHeadDim == 128 && kHeadDimV == 128 && kBlockM == 128
@@ -1142,6 +1149,9 @@ struct CollectiveMainloopFwdSm80 {
         Element const* const ptr_rotary_sin;
         StrideRotary const stride_rotary_sin;
         bool const is_rotary_interleaved;
+#ifdef USE_PPU
+        bool const apply_softcap;
+#endif
 #if !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
         int const* const ptr_pagetable;
 #else
@@ -1197,18 +1207,22 @@ struct CollectiveMainloopFwdSm80 {
         // To reduce the number of instructions, we instead pre-multiply softmax_scale / softcap_val
         // (assigning it to params.softcap_val) and pre-multiply softcap_val * log2(e)
         // (assigning it to params.softmax_scale_log2).
+        bool const apply_softcap = Has_softcap && args.softcap_val > 0.f;
         return {args.ptr_Q, args.shape_Q, args.stride_Q, shape_Q_packed, stride_Q_packed,
                 args.ptr_K, args.shape_K, args.stride_K, args.ptr_V, args.headdim_v, args.stride_V,
                 args.ptr_K_new, args.shape_K_new, args.stride_K_new, args.ptr_V_new, args.stride_V_new,
                 args.ptr_rotary_cos, args.shape_rotary, args.stride_rotary_cos,
                 args.ptr_rotary_sin, args.stride_rotary_sin, args.is_rotary_interleaved,
+#ifdef USE_PPU
+                apply_softcap,
+#endif
                 args.ptr_pagetable, args.shape_pagetable, args.stride_pagetable,
                 cutlass::FastDivmod(int(get<0>(args.shape_K))),
                 cutlass::FastDivmod(cute::ceil_div(get<2>(args.shape_Q), get<2>(args.shape_K))),
-                !Has_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
+                !apply_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
                 args.ptr_q_descale, args.ptr_k_descale, args.ptr_v_descale,
                 args.stride_q_descale, args.stride_k_descale, args.stride_v_descale,
-                !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
+                !apply_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Split ? 1 : args.num_splits,
                 args.kv_batch_idx,
@@ -2730,6 +2744,11 @@ struct CollectiveMainloopFwdSm80 {
                             tSrS_aux(mi) = static_cast<float>(gS_aux(bidh_mi));
                         }
                     }
+#ifdef USE_PPU
+                    if constexpr (SharedStorage::CompensatePV) {
+                        return softmax.finalize_aux(tSrS_aux, v_descale, true);
+                    }
+#endif
                     return softmax.finalize_aux(tSrS_aux, v_descale);
                 }
             }
@@ -2923,7 +2942,15 @@ struct CollectiveMainloopFwdSm80 {
         // Softcapping needs to happen before masking since if we apply after masking, softcapping can turn
         // -inf to e.g. -50.0, which can affect the attention softmax.
         auto scoremod_premask_fn = [&](auto& tSrS) {
-            if constexpr (Has_softcap) { flash::apply_softcap(tSrS, softcap_val); }
+            if constexpr (Has_softcap) {
+#ifdef USE_PPU
+                // Only the compensated windowed path shares capped and uncapped calls.
+                if constexpr (SharedStorage::CompensatePV && Is_local && !PagedKV) {
+                    if (!params.apply_softcap) { return; }
+                }
+#endif
+                flash::apply_softcap(tSrS, softcap_val);
+            }
         };
 
         int smem_pipe_read = 0, smem_pipe_write = kStages - 1;
@@ -3450,7 +3477,9 @@ struct CollectiveMainloopFwdSm80 {
 #else
                         load_K_next();
 #endif
-                    } else if constexpr (kHeadDim <= 192) {
+                    } else if constexpr (kHeadDim <= 192 ||
+                                         (SharedStorage::CompensatePV && ArchTag::kMinComputeCapability == 89
+                                          && kHeadDim == 256 && !PagedKV && PackGQA && Is_causal)) {
                         __ppu_sched_bound();   // prevent compiler moving the loadV wait instruction to the middle of QK gemm, to slightly delay the wait point.
                         sync();
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
@@ -3522,7 +3551,7 @@ struct CollectiveMainloopFwdSm80 {
             auto scores_scale = [&]() {
                 if constexpr (Is_QSA_FP8 || Fp8UnionQsa) {
                     return softmax.template max_get_scale<Is_first_iter, Check_inf, true, TrimHighRows>(tSrS);
-                } else if constexpr (FA4SkipRescaleO) {
+                } else if constexpr (SharedStorage::FA4SkipRescaleO) {
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
                     if constexpr (MaskedD256 && !Is_first_iter) {
                         if (!need_scale) {
@@ -3605,7 +3634,7 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 #if defined(USE_PPU) && USE_AIU
             // Consume row scales before exponentiation on the prefetched HD128 path.
-            if constexpr (PrefetchQK && FA4SkipRescaleO && !Fp8PvNsplit) {
+            if constexpr (PrefetchQK && SharedStorage::FA4SkipRescaleO && !Fp8PvNsplit) {
                 if (softmax.need_rescale) { softmax.rescale_o(tOrO, scores_scale); }
             }
             // broadcast the per-row scales into the dead read-stage K
@@ -3676,7 +3705,7 @@ struct CollectiveMainloopFwdSm80 {
                 }
             }
 #ifdef USE_PPU
-            if constexpr (!PrefetchQK && FA4SkipRescaleO && !Fp8PvNsplit && !Group4PairedQK) {
+            if constexpr (!PrefetchQK && SharedStorage::FA4SkipRescaleO && !Fp8PvNsplit && !Group4PairedQK) {
                 if (softmax.need_rescale) {
                     softmax.rescale_o(tOrO, scores_scale);   // move rescale here to make mma in PV gemm interleave with exp2/add/fma
                 }
@@ -3771,7 +3800,7 @@ struct CollectiveMainloopFwdSm80 {
 #endif
 #ifdef USE_PPU
             if constexpr (!Fp8PvNsplit) {
-                if constexpr ((!Is_first_iter) && (!FA4SkipRescaleO)) {
+                if constexpr ((!Is_first_iter) && (!SharedStorage::FA4SkipRescaleO)) {
                     if constexpr (Is_QSA_FP8) { softmax.template rescale_o<true, TrimHighRows>(tOrO, scores_scale); }
                     else { softmax.rescale_o(tOrO, scores_scale); }
                 }
@@ -3970,7 +3999,83 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (Fp8MaskedM64 && Is_first_iter) { issue_v_refill(); }
             } else
 #endif
-            if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
+            if constexpr (SharedStorage::CompensatePV) {
+                // The high and low parts must have identical register layouts.
+                // SM80 permutes lanes during conversion, so subtract before packing.
+                auto low = make_fragment_like(tOrP);
+                constexpr int count = decltype(size(tSrS))::value;
+                CUTE_STATIC_ASSERT_V(size(tSrS) == size(tOrP));
+                // On SM89, tOrP_acc aliases the FP32 scores. Their row sum is
+                // complete, so reuse them for the residual and convert in pairs.
+                constexpr bool PackResidual = ArchTag::kMinComputeCapability == 89 && kHeadDim == 256;
+                cutlass::Array<float, count> diff;
+                #pragma unroll
+                for (int i = 0; i < count; ++i) {
+                    float const x = tSrS.data()[i];
+                    if constexpr (ArchTag::kMinComputeCapability >= 89) {
+                        if constexpr (PackResidual) { tSrS.data()[i] = x - float(tOrP.data()[i]); }
+                        else { low.data()[i] = Element(x - float(tOrP.data()[i])); }
+                    } else {
+                        diff[i] = x - float(Element(x));
+                    }
+                }
+                if constexpr (PackResidual) { convert_type_out(tOrP_acc, low); }
+                else if constexpr (ArchTag::kMinComputeCapability < 89) {
+                    auto packed = NumericArrayConverterPPU<Element, float, count>{}(diff);
+                    #pragma unroll
+                    for (int i = 0; i < count; ++i) { low.data()[i] = packed[i]; }
+                }
+                auto smem_v = tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0);
+                auto view = smem_thr_copy_V.retile_D(tOrV);
+                // Limit live V fragments on HD256. Columns are independent,
+                // but each output must accumulate high then low for every K slice.
+                constexpr int columns = decltype(size<1>(tOrV))::value;
+                // Packed AIU on SM89 benefits from consuming one V fragment
+                // immediately. Keep the original SM80 packed schedule.
+                constexpr int group = kHeadDim != 256 ? columns
+                    : ArchTag::kMinComputeCapability == 89 ? (PagedKVAiu && PackGQA ? 1 : 4)
+                    : PackGQA ? columns : 2;
+                static_assert(columns % group == 0);
+                #pragma unroll
+                for (int start = 0; start < columns; start += group) {
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tOrP); ++k) {
+                        if constexpr (group == columns && !(PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad)) {
+                            cute::copy(smem_tiled_copy_V, smem_v(_, _, k), view(_, _, k));
+                        } else {
+                            #pragma unroll
+                            for (int j = 0; j < group; ++j) {
+                                int const n = start + j;
+                                if constexpr (PagedKVAiu && kBlockN != kBlockNPagedPerAiuLoad) {
+                                    constexpr int cols = columns / (kHeadDimV / kBlockKGmem);
+                                    constexpr int rows = kBlockNPagedPerAiuLoad / 16;
+                                    auto page = make_tensor(smem_v.data() + (n / cols) * kBlockN * kBlockKGmem
+                                        + (k / rows) * kBlockNPagedPerAiuLoad * kBlockKGmem, smem_v.layout());
+                                    cute::copy(smem_tiled_copy_V, page(_, n % cols, k % rows), view(_, n, k));
+                                } else {
+                                    cute::copy(smem_tiled_copy_V, smem_v(_, n, k), view(_, n, k));
+                                }
+                            }
+                        }
+                        if constexpr (group == columns) {
+                            cute::gemm(tiled_mma, tOrP(_, _, k), tOrV(_, _, k), tOrO);
+                            cute::gemm(tiled_mma, low(_, _, k), tOrV(_, _, k), tOrO);
+                        } else {
+                            static_assert(decltype(size<1>(tOrO))::value == 1);
+                            #pragma unroll
+                            for (int j = 0; j < group; ++j) {
+                                int const n = start + j;
+                                cute::gemm(tiled_mma, tOrP(_, _0{}, k), tOrV(_, n, k), tOrO(_, _0{}, n));
+                            }
+                            #pragma unroll
+                            for (int j = 0; j < group; ++j) {
+                                int const n = start + j;
+                                cute::gemm(tiled_mma, low(_, _0{}, k), tOrV(_, n, k), tOrO(_, _0{}, n));
+                            }
+                        }
+                    }
+                }
+            } else if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
                 // FIXME: Prefetching four V fragments reduced BF16 D192/V128 page16 latency by about 1%.
                 flash::gemm_rs_sm80_kv_paged_aiu<kBlockN, kBlockNPagedPerAiuLoad, kHeadDimV, kBlockKGmem>(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
             } else if constexpr (Fp8VDirect && !Fp8PvNsplit) {
@@ -4834,7 +4939,8 @@ struct CollectiveMainloopFwdSm80 {
             }
         };
         apply_mask(n);
-        softmax.template max_get_scale_skip<true, true>(scores);
+        if constexpr (!SharedStorage::FA4SkipRescaleO) { softmax.template max_get_scale<true, true>(scores); }
+        else { softmax.template max_get_scale_skip<true, true>(scores); }
         softmax.template online_softmax<true, true>(scores);
         convert_p();
         int const masked_right = !(Is_causal || Is_local) ? n_max : BlockMN_t::get_n_block_min_causal_local_mask(
@@ -4861,15 +4967,14 @@ struct CollectiveMainloopFwdSm80 {
             if (n > n_min) { load_k(n - 1); }
             cute::cp_async_fence();
             end(phase);
-            if constexpr (Is_causal || Is_local) {
-                if (n >= masked_right || (Is_local && n < masked_left)) {
-                    apply_mask(n);
-                    auto scales = softmax.template max_get_scale<false, true>(scores);
-                    softmax.template online_softmax<false, true>(scores);
-                    softmax.rescale_o(output, scales);
-                    convert_p();
-                    continue;
-                }
+            bool const masked = (Is_causal || Is_local) && (n >= masked_right || (Is_local && n < masked_left));
+            if (!SharedStorage::FA4SkipRescaleO || masked) {
+                if (masked) { apply_mask(n); }
+                auto scales = softmax.template max_get_scale<false, true>(scores);
+                softmax.template online_softmax<false, true>(scores);
+                softmax.rescale_o(output, scales);
+                convert_p();
+                continue;
             }
 #ifdef FLASHATTENTION_ENABLE_HD128_SOFTMAX_SKIP
             exact_skip_softmax();
