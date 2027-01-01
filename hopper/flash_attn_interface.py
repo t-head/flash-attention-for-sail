@@ -1212,7 +1212,8 @@ def flash_attn_with_kvcache(
         num_splits: int. If > 1, split the key/value into this many chunks along the sequence.
            If num_splits == 1, we don't split the key/value. If num_splits == 0, we use a heuristic
            to automatically determine the number of splits.
-           Don't change this unless you know what you are doing.
+           For M890P D512 SWA, 0 and 1 keep a single partition. Explicit counts of 2, 4 or 8
+           require a paged cache and at most four query positions per request.
         prepare_only: Return zero-initialized read-only scheduling metadata for a later
             call with the same Q/K lengths, device, head configuration and dispatch options.
             Prepared decode metadata must retain 16-byte data-pointer alignment.
