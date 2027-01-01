@@ -77,6 +77,12 @@ int main() {
     assert(ppu_effective_decode_occ(16, 256, false) == 16);
     assert(ppu_effective_decode_occ(8, 128, true) == 8);
 
+    // FP8 decode: bound merge work, skip empty tails, and preserve long scans.
+    assert(limit_ppu_fp8_decode_splits(116, 256, 72, 256) < 72);
+    assert(limit_ppu_fp8_decode_splits(32, 256, 18, 256) == 18);
+    assert(limit_ppu_fp8_decode_splits(29, 32, 24, 256) == 29);
+    assert(limit_ppu_fp8_decode_splits(44, 3072, 24, 256) == 44);
+
     // Edge cases
     assert(num_splits_heuristic_ppu_decode(0, 39, 8, 64, 128) == 1);
     assert(num_splits_heuristic_ppu_decode(16, 0, 8, 64, 128) == 1);
