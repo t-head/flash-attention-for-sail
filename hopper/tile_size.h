@@ -94,6 +94,13 @@ constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu_decoupled(
 #endif
 
 #ifdef USE_PPU
+// One warp per 16 packed rows. Keep N aligned to 16-token paged loads.
+constexpr std::tuple<int, int, int, int, bool> tile_size_fwd_ppu_mtp(int block_m, bool fp8) {
+    if (block_m == 64) { return {64, 64, 4, 2, true}; }
+    if (block_m == 80) { return {80, fp8 ? 128 : 48, 5, 1, true}; }
+    return {96, 48, 6, 1, true};
+}
+
 constexpr int block_n_m16_ppu(int headdim, int headdim_v, bool fp8) {
     if (fp8) { return headdim <= 64 ? 64 : 32; }
     if (headdim <= 64) { return headdim_v <= 64 ? 128 : (headdim_v <= 256 ? 64 : 16); }

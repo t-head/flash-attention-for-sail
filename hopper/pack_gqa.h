@@ -16,6 +16,17 @@ namespace flash {
 
 using namespace cute;
 
+struct Mtp5TinyConfig;
+struct Bf16Mtp5StaticConfig;
+struct Bf16Mtp5LongConfig;
+
+// The five-warp MTP tile has 160 threads. Eight threads per row
+// partition it into 20-row groups, incompatible with the 8-row swizzle.
+// Four threads give 40 rows per group for both Q loads and O stores.
+constexpr int packed_threads_per_row(int m, int d, int threads, int default_threads) {
+    return m == 80 && (d == 128 || d == 256) && threads == 160 ? 4 : default_threads;
+}
+
 template <int kBlockM, int kHeadDim, int NumThreads, typename Element, bool Is_QSA=false
           , class QsaConfig = flash::QsaConfig
           >
@@ -29,7 +40,8 @@ struct PackGQAManager {
     // In the case of PackGQA, this reduces the number of times we need to call divmod.
     static constexpr int kBytePerRow = kHeadDim * sizeof(Element);
     static constexpr int kBlockKGmem = (kBytePerRow % 128 == 0 ? 128 : (kBytePerRow % 64 == 0 ? 64 : 32)) / sizeof(Element);
-    static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerLoad;
+    static constexpr int kGmemThreadsPerRow = packed_threads_per_row(
+        kBlockM, kHeadDim, NumThreads, kBlockKGmem / kGmemElemsPerLoad);
     static_assert(NumThreads % kGmemThreadsPerRow == 0, "NumThreads must be a multiple of kGmemThreadsPerRow");
     // We assume threads loading the same row are in the same warp. This is for an optimization in PagedKV where
     // these threads share the same page table entry and share the work of computing pointers to paged K and paged V.

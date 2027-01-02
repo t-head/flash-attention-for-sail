@@ -545,6 +545,8 @@ struct CollectiveMainloopFwdSm80 {
 #ifdef FLASHATTENTION_ENABLE_FUSED_SOFTMAX
     static constexpr bool Is_fused_softmax =
         Fp8VDirect && ArchTag::kMinComputeCapability == 89 && !Is_QSA && !Fp8UnionQsa
+        // The M80 paged decode kernel accumulates the softmax sum separately from PV.
+        && !(PagedKVAiu && get<0>(TileShape_MNK{}) == 80 && get<1>(TileShape_MNK{}) == 128)
         && cute::is_same_v<Element, cutlass::float_e4m3_t>;
 #else
     static constexpr bool Is_fused_softmax = false;
@@ -997,6 +999,10 @@ struct CollectiveMainloopFwdSm80 {
     using StrideDescale = cute::Stride<int64_t, int64_t>;
 
     static constexpr bool Share_QV_Smem = Q_in_regs;
+    static constexpr bool TinyMtp5 = std::is_base_of_v<flash::Mtp5TinyConfig, QsaConfig>;
+    static constexpr bool StaticBf16Mtp5 = cute::is_same_v<QsaConfig, flash::Bf16Mtp5StaticConfig>;
+    static constexpr bool LongBf16Mtp5 = std::is_base_of_v<flash::Bf16Mtp5LongConfig, QsaConfig>;
+    static constexpr bool WarpLocalBf16Q = StaticBf16Mtp5 || LongBf16Mtp5;
 
     struct CUTE_ALIGNAS(128) TensorStorageSharedQV {
         union {
@@ -1906,10 +1912,23 @@ struct CollectiveMainloopFwdSm80 {
         int const bidb = get<2>(block_coord);
         int const split_idx = get<3>(block_coord);
         int const bidh_kv = !PackGQA ? params.qhead_per_khead_divmod.divide(bidh) : bidh;
-        auto n_block_min_max = BlockMN_t::get_n_block_min_max(
-            seqlen_info, m_block, bidb, split_idx, params.num_splits,
-            params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod, Is_QSA ? int(get<1>(params.shape_pagetable)) : 0);
+        auto n_block_min_max = [&] {
+            if constexpr (StaticBf16Mtp5) {
+                // Distribute the remainder over the first partitions. All
+                // CTAs of a request then differ by at most one KV tile.
+                static_assert(Split && kBlockN == 48 && !Is_causal && !Is_local);
+                int const blocks = (unsigned(seqlen_info.seqlen_k) + kBlockN - 1) / kBlockN;
+                int const parts = split_idx >> 16, part = split_idx & 0xffff;
+                int const span = blocks / parts, extra = blocks % parts;
+                int const begin = part * span + min(extra, part);
+                return cute::make_tuple(begin, begin + span + int(part < extra));
+            } else {
+                return BlockMN_t::get_n_block_min_max(
+                    seqlen_info, m_block, bidb, split_idx, params.num_splits,
+                    params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
+                    params.qhead_per_khead_divmod, Is_QSA ? int(get<1>(params.shape_pagetable)) : 0);
+            }
+        }();
         int n_block_min = get<0>(n_block_min_max);
         int n_block_max = get<1>(n_block_min_max);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
@@ -1924,11 +1943,11 @@ struct CollectiveMainloopFwdSm80 {
         // FP8 V-direct assembles B from raw smem_v directly.
         Tensor sVt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutVt{});
 
-        bool const is_varlen_q = Varlen && params.cu_seqlens_q;
-        bool const is_varlen_k = Varlen && params.cu_seqlens_k;
+        bool const is_varlen_q = TinyMtp5 || (Varlen && params.cu_seqlens_q);
+        bool const is_varlen_k = !TinyMtp5 && Varlen && params.cu_seqlens_k;
 
         auto shape_V = make_shape(get<0>(params.shape_K), params.headdim_v, get<2>(params.shape_K), get<3>(params.shape_K));
-        int const bidb_kv_raw = params.kv_batch_idx == nullptr ? bidb : params.kv_batch_idx[bidb];
+        int const bidb_kv_raw = TinyMtp5 || params.kv_batch_idx == nullptr ? bidb : params.kv_batch_idx[bidb];
         int const bidb_kv = GroupPrefix && bidb_kv_raw < 0 && params.ptr_V_new != nullptr ? 0 : bidb_kv_raw;
         auto const union_mask_base = [&]() {
             if constexpr (GroupPrefix && !Is_FP8) {
@@ -2280,7 +2299,7 @@ struct CollectiveMainloopFwdSm80 {
         // So any thread gets there, all threads must have finished the previous MMA and at least started
         // writing to smem_o.
         // If persistent, need to sync to make sure all threads have finished with smem_o before writing to smem_v
-        if constexpr (Share_QV_Smem) { __syncthreads(); }
+        if constexpr (Share_QV_Smem && !TinyMtp5 && !StaticBf16Mtp5) { __syncthreads(); }
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
         if constexpr (DecoupledD256Tuning) {
             auto* smem_q = cute::raw_pointer_cast(sQ.data());
@@ -2368,6 +2387,39 @@ struct CollectiveMainloopFwdSm80 {
                     }
                 } else {
                     PackGQAt::load_Q(mQ, sQ, params.qhead_per_khead_divmod, thread_idx, seqlen_q, m_block);
+                }
+            } else
+#endif
+#if defined(USE_PPU) && USE_AIU && defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+            if constexpr (WarpLocalBf16Q) {
+                // Each warp consumes just its own token. Load all 16 heads
+                // in four swizzled bands while the first K tile is issued.
+                static_assert(kNWarps == 5 && kHeadDim == 256 && kBlockKGmem == 64);
+                using AiuQ = cute::PPU0015_AIU_LOAD<cute::Int<16 * 64 * 16>, Element, false, 16, 64>;
+                cute::AiuDesc desc;
+                desc.init(nullptr, 16, kHeadDim, get<0, 0>(params.stride_Q_packed));
+                auto const* src = &mQ(make_coord(0, warp_idx), _0{});
+                auto* dst = cute::raw_pointer_cast(sQ.data()) + warp_idx * 16 * 64;
+                #pragma unroll
+                for (int band = 0; band < kHeadDim / 64; ++band) {
+                    AiuQ::copy(dst + band * kBlockM * 64, src, desc, band * 64, 0);
+                }
+            } else
+#endif
+#if defined(USE_PPU) && USE_AIU
+            if constexpr (TinyMtp5) {
+                // Five GQA16 tokens fill M80 exactly. Each warp copies a
+                // single token, with eight lanes per 128-byte head.
+                static_assert(kNWarps == 5 && kHeadDim == 128 && sizeof(Element) == 1);
+                int const token = thread_idx / 32;
+                int const col = (thread_idx % 8) * 16;
+                using Vec = cute::uint128_t;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int const head = (thread_idx % 32) / 8 + i * 4;
+                    PPU_CP_ASYNC_CACHEALWAYS<Vec>::copy(
+                        *reinterpret_cast<Vec const*>(&mQ(make_coord(head, token), col)),
+                        *reinterpret_cast<Vec*>(&sQ(token * 16 + head, col)));
                 }
             } else
 #endif
@@ -2475,6 +2527,28 @@ struct CollectiveMainloopFwdSm80 {
         // With AIU16, all KV copies, including the masked V tail, are partitioned among the producer warps.
         static constexpr int PagedKVThreads = DecoupledAiu16 ? 128 : NumMmaThreads;
         int const paged_kv_thread_idx = DecoupledAiu16 ? thread_idx % PagedKVThreads : thread_idx;
+#if defined(USE_PPU) && USE_AIU && !defined(FA3_HLLM_BUILD)
+        // The FP8 M80 dispatch guarantees 16-token pages and no left padding.
+        static constexpr bool Mtp5 = Fp8VDirect && kBlockM == 80 && kBlockN == 128
+            && kStages == 1 && PagedKVAiu && kBlockNPagedPerAiuLoad == 16 && !Is_QSA;
+        static constexpr bool LongFp8Mtp5 = cute::is_same_v<QsaConfig, Fp8Mtp5PrefetchConfig>;
+        static constexpr bool Bf16Mtp5 = kBlockM == 80 && kBlockN == 48 && kHeadDim == 256
+            && kHeadDimV == 256 && PagedKVAiu && kBlockNPagedPerAiuLoad == 16 && !Is_QSA;
+#else
+        static constexpr bool Mtp5 = false;
+        static constexpr bool Bf16Mtp5 = false;
+        static constexpr bool LongFp8Mtp5 = false;
+#endif
+        // Resolve the next page only after V has consumed the current
+        // offset. The long BF16 tile can overlap both loads with QK.
+        static constexpr bool DeferMtp5Sum = TinyMtp5 || LongFp8Mtp5;
+        static constexpr bool EarlyPage = Mtp5 || StaticBf16Mtp5 || LongBf16Mtp5;
+#ifdef USE_PPU
+        static constexpr bool DeferVWait = kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV)
+            || Bf16Mtp5 || Sm80PrefetchV;
+#endif
+        static_assert(!TinyMtp5 || (Mtp5 && Share_QV_Smem && !UseDecoupled));
+        static_assert(!StaticBf16Mtp5 || (Bf16Mtp5 && Share_QV_Smem && kStages == 1 && !UseDecoupled));
 #if defined(USE_PPU) && USE_AIU
         using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), PagedKVThreads, Element, true /*KV_Same_Iter*/, 1 /*LoadsPerRow_LB*/, PagedKVAiu, kBlockNPagedPerAiuLoad, Is_QSA
             , QsaConfig
@@ -2482,7 +2556,7 @@ struct CollectiveMainloopFwdSm80 {
             , ReuseTokens
 #endif
 #ifndef FA3_HLLM_BUILD
-            , /*UniformAiuPageIds=*/DecoupledAiu16 && kHeadDim == 192 && kHeadDimV == 128
+            , /*UniformAiuPageIds=*/Mtp5 || (DecoupledAiu16 && kHeadDim == 192 && kHeadDimV == 128)
 #else
             , false /*UniformAiuPageIds*/
 #endif
@@ -2587,6 +2661,15 @@ struct CollectiveMainloopFwdSm80 {
         };
 #endif
 #endif
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(USE_PPU) && USE_AIU && !defined(FA3_HLLM_BUILD)
+        if constexpr (cute::is_same_v<QsaConfig, flash::Bf16Mtp5PageEdgeConfig>) {
+            paged_kv_manager.edge_min = n_block_min;
+            paged_kv_manager.edge_max = n_block_max - 2;
+        }
+#endif
+        // The single-stage FP8 MTP tile consumes K and V from the same
+        // page entries. Only the first (potentially partial) tile needs
+        // its page lookup here. Subsequent lookups overlap the current QK.
         auto load_K = [&] (int const n_block, int const smem_pipe_write, auto need_seqlenk_masking_type) {
             static constexpr bool Seqlenk_mask = decltype(need_seqlenk_masking_type)::value;
 #if defined(USE_PPU) && USE_AIU
@@ -2634,7 +2717,9 @@ struct CollectiveMainloopFwdSm80 {
                     gmem_tiled_copy_K, tKgK(_, _, _, n_block), tKsK_cur, t0KcK, tKpK, seqlenk_row_limit);
 #endif
             } else {
-                paged_kv_manager.template load_page_table<Seqlenk_mask>(n_block);
+                if constexpr (!EarlyPage || Seqlenk_mask) {
+                    paged_kv_manager.template load_page_table<Seqlenk_mask>(n_block);
+                }
                 paged_kv_manager.template load_K<Seqlenk_mask>(n_block, sK(_, _, smem_pipe_write));
 #if defined(USE_PPU) && USE_AIU
                 if constexpr (PagedKVAiu && kBlockM == 16) {   // only memory-bound cases care about memory loading costs.
@@ -2789,6 +2874,11 @@ struct CollectiveMainloopFwdSm80 {
             }
 
             if constexpr (Q_in_regs) {
+                // Only the warp-local AIU load above permits this narrower
+                // barrier. The first K wait still protects Q/V buffer reuse.
+#if defined(USE_PPU) && USE_AIU && defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150
+                if constexpr (WarpLocalBf16Q) { __syncwarp(); } else
+#endif
                 if constexpr (Is_QSA_FP8) { sync_threads(); } else { __syncthreads(); }
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
                 if constexpr (DecoupledD256Tuning) {
@@ -2821,8 +2911,21 @@ struct CollectiveMainloopFwdSm80 {
                 load_K(n_block, 0, cute::true_type{} /*Seqlenk_mask*/);
                 cute::cp_async_fence();
             }
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(USE_PPU) && USE_AIU && !defined(FA3_HLLM_BUILD)
+            if constexpr (StaticBf16Mtp5) {
+                // Issue the first K before looking up the next tile. Only
+                // hint V here so the hint does not compete with K loads.
+                if (n_block > n_block_min) {
+                    paged_kv_manager.template prefetch_bf16_mtp5<false>(n_block - 1);
+                }
+            }
+#endif
             preprocess_Q();
-            if constexpr (Is_QSA_FP8) { sync_threads(); } else { __syncthreads(); }  // Make sure all threads have read smem_q before loading V
+            // The first K wait includes a CTA barrier before V overwrites Q.
+            // This also protects the 16-row warp-local Q loads on each
+            // iteration of the persistent long-KV kernel.
+            if constexpr (Is_QSA_FP8) { sync_threads(); }
+            else if constexpr (!TinyMtp5 && !WarpLocalBf16Q) { __syncthreads(); }
         }
 
         // For persistent, make sure all threads have finished reading smem_o
@@ -3163,6 +3266,13 @@ struct CollectiveMainloopFwdSm80 {
                     }
                 }
                 cute::cp_async_fence();
+                // Once V has consumed the current page, resolve the next K
+                // page during QK. Stay within this partition on its last tile.
+                if constexpr (EarlyPage && !LongFp8Mtp5 && !LongBf16Mtp5) {
+                    if ((!StaticBf16Mtp5 || !Is_first_iter) && n_block > n_block_min) {
+                        paged_kv_manager.template load_page_table<false>(n_block - 1);
+                    }
+                }
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                 if constexpr (QsaTileIndexPipeline && !Group4PairedQK) {
                     if (n_block - kStages >= n_block_min) {
@@ -3178,10 +3288,14 @@ struct CollectiveMainloopFwdSm80 {
                 }
 #endif
             };
-            if constexpr (Is_QSA_FP8 && !Share_KV_Smem && !Fp8PvNsplit) { load_V_next(); }
+            // M80 has a separate K buffer. Start V
+            // before the first K fragment load on every iteration.
+            constexpr bool early_v = EarlyPage
+                || (Is_QSA_FP8 && !Share_KV_Smem && !Fp8PvNsplit);
+            if constexpr (early_v) { load_V_next(); }
             if constexpr (Is_QSA_FP8) { clear(tSrS); }
             auto qk_prefetch = [&] {
-                if constexpr (!Is_QSA_FP8 && (!Fp8MaskedM64 || Is_first_iter)) { load_V_next(); }
+                if constexpr (!early_v && !Is_QSA_FP8 && (!Fp8MaskedM64 || Is_first_iter)) { load_V_next(); }
             };
             if constexpr (QsaConfig::Bitmask) {
                 auto const* masks = reinterpret_cast<uint16_t const*>(params.ptr_K_new);
@@ -3287,6 +3401,52 @@ struct CollectiveMainloopFwdSm80 {
                 }
             } else
 #endif
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && USE_AIU
+            if constexpr (LongBf16Mtp5 || cute::is_same_v<QsaConfig, Bf16Mtp5PrefetchConfig>) {
+                // Each warp owns one 16-row Q fragment. Stream the three N
+                // fragments in order, staying four loads ahead of the QK MMA.
+                static_assert(Bf16Mtp5 && Q_in_regs && kStages == 1 && kNWarps == 5);
+                constexpr int kGroups = kBlockN / kBlockNPagedPerAiuLoad;
+                constexpr int kKPerTile = kBlockKGmem / 16;
+                constexpr int kFragments = kGroups * (kHeadDim / 16);
+                constexpr int kLookahead = 4;
+                auto k_stage = tSsK(_, _, _, _0{});
+                auto k_copy = smem_thr_copy_K.retile_D(tSrK);
+                auto load_k = [&](auto idx) {
+                    constexpr int k = decltype(idx)::value / kGroups;
+                    constexpr int n = decltype(idx)::value % kGroups;
+                    constexpr int row = (k / kKPerTile) * kBlockN + n * kBlockNPagedPerAiuLoad;
+                    auto src = make_tensor(k_stage.data() + row * kBlockKGmem, k_stage.layout());
+                    cute::copy(smem_tiled_copy_K, src(_, _0{}, Int<k % kKPerTile>{}), k_copy(_, Int<n>{}, Int<k>{}));
+                };
+                #pragma hggc mmatiestrictly
+                {
+                    for_each(make_int_sequence<kLookahead>{}, load_k);
+                    qk_prefetch();
+                    __ppu_sched_bound();
+                    for_each(make_int_sequence<kFragments>{}, [&](auto idx) {
+                        constexpr int j = decltype(idx)::value;
+                        constexpr int k = j / kGroups, n = j % kGroups;
+                        cute::gemm(tiled_mma_qk, tSrQ_cur(_, _0{}, Int<k>{}),
+                                   tSrK(_, Int<n>{}, Int<k>{}), tSrS(_, _0{}, Int<n>{}));
+                        if constexpr (LongBf16Mtp5) {
+                            // Issue the next three K fragments together after
+                            // the first MMA in each group of three.
+                            if constexpr (j % kGroups == 0) {
+                                for_each(make_int_sequence<kGroups>{}, [&](auto offset) {
+                                    constexpr int next = j + kLookahead + decltype(offset)::value;
+                                    if constexpr (next < kFragments) { load_k(Int<next>{}); }
+                                });
+                                __ppu_sched_bound();
+                            }
+                        } else if constexpr (j + kLookahead < kFragments) {
+                            load_k(Int<j + kLookahead>{});
+                            __ppu_sched_bound();
+                        }
+                    });
+                }
+            } else
+#endif
             if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad)) {
                 flash::gemm_sm80_kv_paged_aiu<kBlockN, kBlockNPagedPerAiuLoad, kHeadDim, kBlockKGmem, Q_in_regs>(
                     tSrS, tSrQ_cur, tSrK, tSsQ, tSsK(_, _, _, kStages > 1 ? smem_pipe_read : 0),
@@ -3383,6 +3543,14 @@ struct CollectiveMainloopFwdSm80 {
                 tiled_mma_qk, smem_tiled_copy_Q, smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K, qk_prefetch
             );
 #endif
+            // Keep page lookups off the QK issue path. Long BF16 scans
+            // reuse the previous prefetch's page ID. Single-wave BF16
+            // defers the lookup only for the first tile.
+            if constexpr (StaticBf16Mtp5 || LongFp8Mtp5 || LongBf16Mtp5) {
+                if ((LongFp8Mtp5 || LongBf16Mtp5 || Is_first_iter) && n_block > n_block_min) {
+                    paged_kv_manager.template load_page_table<false>(n_block - 1);
+                }
+            }
             if constexpr (Is_QSA_FP8 && !Fp8PvNsplit) {
                 sync_threads();
                 if constexpr (Share_KV_Smem) { load_V_next(); }
@@ -3437,12 +3605,9 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 if constexpr (kStages == 1) {
-                    // Adjust the loadV wait point according to the headdim.
-                    // Smaller headdim coresponds to shorter QK gemm, and  PagedKV costs longer loading time,
-                    // thus we need to move the wait point farther.
-                    if constexpr (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV) || Sm80PrefetchV) {
-                        // Move the waiting of load_V_next to the point before PV gemm for better performance, and need __syncthreads here to guarantee K in tsm has all been used.
-                        // According to the test, it only benefits for headdim <= 128.
+                    if constexpr (DeferVWait) {
+                        // Finish all reads of K before reusing its buffer. Overlap the V
+                        // transfer with the next K load and softmax until PV needs V.
                         __syncthreads();
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                         if constexpr (QsaTileIndexPipeline) { load_K_next_prefetched(); }
@@ -3671,8 +3836,13 @@ struct CollectiveMainloopFwdSm80 {
                 } else
 #endif
                 {
-                    softmax.template online_softmax</*Is_first=*/Is_first_iter, Check_inf,
-                                                    /*SeparateExp2=*/Fp8PvNsplit || (GroupPrefix && Group4PairedQK)>(tSrS);
+                    constexpr bool SeparateExp2 = TinyMtp5 || Fp8PvNsplit || (GroupPrefix && Group4PairedQK);
+                    if constexpr (DeferMtp5Sum) {
+                        softmax.template online_softmax<Is_first_iter, Check_inf, SeparateExp2,
+                                                        /*QsaFp8=*/false, /*ComputeSum=*/false, LongFp8Mtp5>(tSrS);
+                    } else {
+                        softmax.template online_softmax<Is_first_iter, Check_inf, SeparateExp2>(tSrS);
+                    }
                 }
             }
 #ifdef USE_PPU
@@ -3773,7 +3943,16 @@ struct CollectiveMainloopFwdSm80 {
             if constexpr (!Fp8PvNsplit) {
                 if constexpr ((!Is_first_iter) && (!FA4SkipRescaleO)) {
                     if constexpr (Is_QSA_FP8) { softmax.template rescale_o<true, TrimHighRows>(tOrO, scores_scale); }
-                    else { softmax.rescale_o(tOrO, scores_scale); }
+                    else if constexpr (Mtp5 && QsaConfig::FixedGroup) {
+                        // Fused with the FP32 tile update after PV.
+                    } else if constexpr (Mtp5) {
+                        // M80 has two rows per thread. Skip the 64 multiplies only
+                        // when both rescale factors are exactly one across the warp.
+                        static_assert(decltype(size(scores_scale))::value == 2);
+                        if (__any_sync(0xffffffffu, scores_scale(0) != 1.f || scores_scale(1) != 1.f)) {
+                            softmax.rescale_o(tOrO, scores_scale);
+                        }
+                    } else { softmax.rescale_o(tOrO, scores_scale); }
                 }
             }
 #else
@@ -3804,6 +3983,13 @@ struct CollectiveMainloopFwdSm80 {
                 __syncthreads();
             }
 #endif
+            if constexpr (DeferMtp5Sum) {
+                // Pack P for PV first, then use the V load latency for the FP32
+                // sum. Undo the register swap to preserve the reduction order.
+                flash::permute_Cregs_fp8(tSrS);
+                Tensor scores = make_tensor(tSrS.data(), flash::convert_layout_acc_rowcol(tSrS.layout()));
+                flash::reduce_sum<Is_first_iter, /*warp_reduce=*/false>(scores, softmax.row_sum);
+            }
             auto tOrV = [&]() {
                 if constexpr (Is_QSA_FP8) { return cute::tuple<>{}; }
                 else { return thr_mma.partition_fragment_B(sVt(_, _, _0{})); }
@@ -3815,7 +4001,7 @@ struct CollectiveMainloopFwdSm80 {
                 if (defer_v_wait) { flash::cp_async_wait<1>(); sync_group(); }
             }
 #endif
-            if constexpr (kStages == 1 && (kHeadDim <= 96 || (kHeadDim <= 128 && PagedKV) || Sm80PrefetchV)) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
+            if constexpr (kStages == 1 && DeferVWait) { flash::cp_async_wait<kStages * 2 - 1>(); __syncthreads(); }
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
             if constexpr (UseDecoupled) {
                 constexpr int VSourceN = UseInterleavedKVLayout ? kBlockN
@@ -3970,6 +4156,53 @@ struct CollectiveMainloopFwdSm80 {
                 if constexpr (Fp8MaskedM64 && Is_first_iter) { issue_v_refill(); }
             } else
 #endif
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && USE_AIU && !defined(FA3_HLLM_BUILD)
+            if constexpr ((cute::is_same_v<QsaConfig, flash::Bf16Mtp5DenseConfig> ||
+                           cute::is_same_v<QsaConfig, flash::Bf16Mtp5ReducedPrefetchConfig> ||
+                           cute::is_same_v<QsaConfig, flash::Bf16Mtp5PageEdgeConfig>) && !Is_first_iter) {
+                static_assert(!LongBf16Mtp5 || (PagedKVAiu && !Is_FP8 && kStages == 1 && DeferVWait && kNWarps == 5));
+                static_assert(!LongBf16Mtp5 || (kBlockN == 48 && kBlockNPagedPerAiuLoad == 16
+                              && kBlockKGmem == 64 && kHeadDimV == 256));
+                auto v_stage = tOsVt(_, _, _, _0{});
+                auto v_copy = smem_thr_copy_V.retile_D(tOrV);
+                static_assert(!LongBf16Mtp5 || (decltype(size<1>(tOrV))::value == 16 && decltype(size<2>(tOrP))::value == 3));
+                // The existing V barrier publishes all three 16-row stripes. Preserve
+                // their FP32 accumulation order and prefetch across stripe boundaries.
+                auto load_v = [&](auto id) {
+                    constexpr int j = decltype(id)::value, col = j % 16, stripe = j / 16;
+                    constexpr int row = (col / 4) * kBlockN + stripe * kBlockNPagedPerAiuLoad;
+                    auto tile = make_tensor(v_stage.data() + row * kBlockKGmem, v_stage.layout());
+                    cute::copy(smem_tiled_copy_V, tile(_, Int<col % 4>{}, _0{}), v_copy(_, Int<col>{}, Int<stripe>{}));
+                };
+                auto mma_pv = [&](auto id) {
+                    constexpr int j = decltype(id)::value, col = j % 16, stripe = j / 16;
+                    cute::gemm(tiled_mma, tOrP(_, _0{}, Int<stripe>{}), tOrV(_, Int<col>{}, Int<stripe>{}),
+                               tOrO(_, _0{}, Int<col>{}));
+                };
+                #pragma hggc mmatiestrictly
+                {
+                    // Schedule four transposed loads before the last two MMAs.
+                    // Compiler scheduling boundaries do not synchronize the CTA.
+                    constexpr int kTail = 2, kNextLoads = 4;
+                    for_each(make_int_sequence<3>{}, [&](auto s) {
+                        constexpr int stripe = decltype(s)::value, base = stripe * 16;
+                        constexpr int first = stripe == 0 ? 0 : kNextLoads;
+                        for_each(make_int_sequence<16 - first>{}, [&](auto i) {
+                            load_v(Int<base + first + decltype(i)::value>{});
+                        });
+                        for_each(make_int_sequence<16 - kTail>{}, [&](auto i) { mma_pv(Int<base + decltype(i)::value>{}); });
+                        if constexpr (stripe < 2) {
+                            __ppu_sched_bound();
+                            for_each(make_int_sequence<kNextLoads>{}, [&](auto i) {
+                                load_v(Int<base + 16 + decltype(i)::value>{});
+                            });
+                            __ppu_sched_bound();
+                        }
+                        for_each(make_int_sequence<kTail>{}, [&](auto i) { mma_pv(Int<base + 16 - kTail + decltype(i)::value>{}); });
+                    });
+                }
+            } else
+#endif
             if constexpr (PagedKVAiu && (kBlockN != kBlockNPagedPerAiuLoad) && (!Is_FP8)) {
                 // FIXME: Prefetching four V fragments reduced BF16 D192/V128 page16 latency by about 1%.
                 flash::gemm_rs_sm80_kv_paged_aiu<kBlockN, kBlockNPagedPerAiuLoad, kHeadDimV, kBlockKGmem>(tOrO, tOrP, tOrV, tOsVt(_, _, _, kStages > 1 ? smem_pipe_read : 0), tiled_mma, smem_tiled_copy_V, smem_thr_copy_V);
@@ -3979,17 +4212,41 @@ struct CollectiveMainloopFwdSm80 {
                 // row layout (for paged non-AIU FP8, SmemLayoutV is that raw
                 // row layout); SmemLayoutV is passed because it is declared
                 // in all build configurations.
-                constexpr bool kGemmSum = flash::uses_gemm_row_sum<Softmax>::value;
-                static_assert(!kGemmSum || Fp8VDirect,
-                              "fused row sum needs the FP8 V-direct path");
-                constexpr int kLaccM = decltype(size<1>(tOrO))::value;
-                float lacc[kLaccM][4];
-                flash::gemm_rs_sm80_pv_fp8_vdirect<kBlockN, kHeadDimV, kBlockKGmem,
-                                                   (!PagedKV || PagedKVAiu), kGemmSum,
-                                                   SmemLayoutV>(
-                    tOrO, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
-                    kStages > 1 ? smem_pipe_read : 0, tiled_mma, lacc);
-                if constexpr (kGemmSum) { softmax.gemm_sum_accumulate(lacc); }
+                auto pv = [&](auto& acc) {
+                    if constexpr (LongFp8Mtp5) {
+                        static_assert(kStages == 1 && PagedKVAiu && kBlockN == 128 && kHeadDimV == 128);
+                        flash::gemm_rs_sm80_pv_fp8_large<kBlockKGmem>(
+                            acc, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(), 0, tiled_mma);
+                    } else {
+                        constexpr bool kGemmSum = flash::uses_gemm_row_sum<Softmax>::value;
+                        constexpr int kLaccM = decltype(size<1>(acc))::value;
+                        float lacc[kLaccM][4];
+                        flash::gemm_rs_sm80_pv_fp8_vdirect<kBlockN, kHeadDimV, kBlockKGmem,
+                                                           (!PagedKV || PagedKVAiu), kGemmSum, SmemLayoutV>(
+                            acc, tOrP, tOrV, shared_storage.tensors.mainloop.smem_v.data(),
+                            kStages > 1 ? smem_pipe_read : 0, tiled_mma, lacc);
+                        if constexpr (kGemmSum) { softmax.gemm_sum_accumulate(lacc); }
+                    }
+                };
+                if constexpr (Mtp5 && QsaConfig::FixedGroup && !Is_first_iter) {
+                    // Long partitions can lose small contributions when the
+                    // FP8 MMA keeps a running sum. Promote each tile to FP32.
+                    Tensor tile = make_tensor_like(tOrO);
+                    clear(tile);
+                    pv(tile);
+                    auto const layout = flash::convert_layout_acc_rowcol(tOrO.layout());
+                    Tensor prev = make_tensor(tOrO.data(), layout);
+                    Tensor curr = make_tensor(tile.data(), layout);
+                    #pragma unroll
+                    for (int r = 0; r < size<0>(prev); ++r) {
+                        #pragma unroll
+                        for (int c = 0; c < size<1>(prev); ++c) {
+                            prev(r, c) = fmaf(prev(r, c), scores_scale(r), curr(r, c));
+                        }
+                    }
+                } else {
+                    pv(tOrO);
+                }
             } else {
 #if USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED && defined(FLASHATTENTION_ENABLE_QSA)
                 if constexpr (Group4PairedV) {

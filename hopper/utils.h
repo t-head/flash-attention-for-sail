@@ -1287,6 +1287,48 @@ CUTLASS_DEVICE void pv_rowsum_mma(A const &a, float (&c)[4], uint32_t one8, floa
 }
 
 #ifdef USE_PPU
+// Long M80 tiles use a separate scheduling region. Allow FP32
+// promotion to overlap the last V loads and MMAs on this path only.
+template<int kBlockKGmem, typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
+CUTLASS_DEVICE void gemm_rs_sm80_pv_fp8_large(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB,
+                                              void *smem_v, int stage, TiledMma tiled_mma) {
+    constexpr int MMA_K = 4, MMA_NP = 4;
+    static_assert(decltype(size<2>(tCrA))::value == MMA_K);
+    static_assert(decltype(size<1>(tCrB))::value == MMA_NP * 2);
+    static_assert(decltype(size<2>(tCrB))::value == MMA_K);
+    using TsmOp = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, 128, kBlockKGmem / 2,
+                                            true, true, 128 / kBlockKGmem>;
+    Tensor tCrB32 = cute::recast<uint32_t>(tCrB);
+    CUTE_STATIC_ASSERT_V(size<0>(tCrB32) == Int<4>{});
+    #pragma unroll
+    for (int mk = 0; mk < MMA_K; ++mk) {
+        #pragma unroll
+        for (int np = 0; np < MMA_NP; ++np) {
+            const int j0 = 32 * np;
+            uint32_t rA[4], rB[4];
+            {
+                const int cube = j0 / kBlockKGmem;
+                const int wcoord = (j0 % kBlockKGmem) / 2;  // b16 units
+                TsmOp::copy(rA, smem_v, /*coord_h=*/32 * mk,      /*coord_w=*/wcoord, cube, stage);
+                TsmOp::copy(rB, smem_v, /*coord_h=*/32 * mk + 16, /*coord_w=*/wcoord, cube, stage);
+            }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int mn = 2 * np + h;
+                // Zero-shfl pi_k/pi_n B-fragment assembly (see header comment).
+                tCrB32(0, mn, mk) = __byte_perm(rA[2 * h + 0], rA[2 * h + 1], 0x6420u);
+                tCrB32(1, mn, mk) = __byte_perm(rB[2 * h + 0], rB[2 * h + 1], 0x6420u);
+                tCrB32(2, mn, mk) = __byte_perm(rA[2 * h + 0], rA[2 * h + 1], 0x7531u);
+                tCrB32(3, mn, mk) = __byte_perm(rB[2 * h + 0], rB[2 * h + 1], 0x7531u);
+                #pragma unroll
+                for (int m = 0; m < size<1>(acc); ++m) {
+                    cute::gemm(tiled_mma, tCrA(_, m, mk), tCrB(_, mn, mk), acc(_, m, mn));
+                }
+            }
+        }
+    }
+}
+
 template<int kBlockN, int kHeadDimV, int kBlockKGmem,
          bool UseTsmLd, bool WithRowSum, typename SmemLayoutVRaw,
          bool QsaFp32Promo = false, bool SixHead = false, bool IsFirst = false,

@@ -21,6 +21,7 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "flash_fwd_dispatch.h"
+#include "heuristics.h"
 #endif
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
@@ -38,6 +39,268 @@
 #include "epilogue_fwd.hpp"
 
 using namespace cute;
+
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+namespace flash {
+struct Mtp5SmallConfig : QsaConfig {
+    static constexpr bool FixedGroup = true;
+    static constexpr int Group = 16;
+};
+// Use the GQA16 FP32 tile update for long PV reductions. A running
+// FP8 MMA accumulator loses small contributions on long partitions.
+struct Fp8Mtp5PrefetchConfig : Mtp5SmallConfig {};
+struct Mtp5SingleWaveConfig : Mtp5SmallConfig {};
+struct Mtp5TinyConfig : Mtp5SingleWaveConfig {};
+struct Mtp5TinySingleConfig : Mtp5TinyConfig {};
+struct Bf16Mtp5StaticConfig : Mtp5SmallConfig {};
+struct Bf16Mtp5PrefetchConfig : Mtp5SmallConfig {};
+struct Bf16Mtp5LongConfig : Mtp5SmallConfig {};
+struct Bf16Mtp5TailFirstConfig : Bf16Mtp5LongConfig {};
+struct Bf16Mtp5DenseConfig : Bf16Mtp5LongConfig {};
+struct Bf16Mtp5PageEdgeConfig : Bf16Mtp5DenseConfig {};
+struct Bf16Mtp5ReducedPrefetchConfig : Bf16Mtp5DenseConfig {};
+struct Bf16Mtp5DenseTailFirstConfig : Bf16Mtp5DenseConfig {};
+
+// The long BF16 dispatch guarantees one M80 tile per KV head and two
+// adjacent heads per request. Keep the persistent allocator, but decode
+// its ticket once instead of reloading Q lengths and split counts.
+struct Bf16Mtp5LongScheduler : DynamicPersistentTileSchedulerSM80<true, true, true, 80> {
+    using Base = DynamicPersistentTileSchedulerSM80<true, true, true, 80>;
+    using Base::Base;
+    struct WorkTileInfo : Base::WorkTileInfo {
+        template<bool>
+        CUTLASS_DEVICE bool is_valid(Params const& p) {
+            int const* counts = p.num_splits_dynamic_ptr;
+            int const stride = counts ? __ld_smem(counts + p.num_batch) : p.num_splits;
+            int const pair = tile_idx_next >> 1;
+            if (pair >= stride * p.num_batch) { return false; }
+            bidb = pair / stride;
+            bidh = tile_idx_next & 1;
+            int const count = counts ? __ld_smem(counts + bidb) : stride;
+            int const slot = pair - bidb * stride;
+            // Run the tail first without changing the FP32 combine order.
+            // A padding ticket skips this iteration but keeps the CTA alive.
+            split_idx = slot < count ? ((count << 16) | (count - 1 - slot)) : -1;
+            return true;
+        }
+        template<bool>
+        CUTLASS_DEVICE bool is_empty(Params const&) const { return split_idx < 0; }
+
+        CUTLASS_DEVICE cute::tuple<int, int, int, int> get_block_coord(Params const&) const {
+            return {0, bidh, bidb, split_idx};
+        }
+    };
+
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {Base::template get_initial_work<Producer>(p)};
+    }
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& current) const {
+        return {Base::template get_next_work<Producer>(p, current)};
+    }
+};
+
+template<>
+struct is_instantiation_of_DynamicPersistentTileSchedulerSM80<Bf16Mtp5LongScheduler> : std::true_type {};
+
+// Uniform MTP5 has one packed M80 tile and two KV heads per request.
+// Reuse the persistent allocator, decoding the regular head-first order
+// once per ticket. Keep the tail-first implementation independent.
+struct Bf16Mtp5WideScheduler : DynamicPersistentTileSchedulerSM80<true, true, true, 80> {
+    using Base = DynamicPersistentTileSchedulerSM80<true, true, true, 80>;
+    using Base::Base;
+    struct WorkTileInfo : Base::WorkTileInfo {
+        template<bool>
+        CUTLASS_DEVICE bool is_valid(Params const& p) {
+            int const* counts = p.num_splits_dynamic_ptr;
+            int const stride = counts ? __ld_smem(counts + p.num_batch) : p.num_splits;
+            int const pair = tile_idx_next >> 1;
+            if (pair >= stride * p.num_batch) { return false; }
+            bidb = pair / stride;
+            bidh = tile_idx_next & 1;
+            int const count = counts ? __ld_smem(counts + bidb) : stride;
+            int const slot = pair - bidb * stride;
+            // Use ascending split order without changing the FP32 combine order.
+            // A padding ticket skips this iteration but keeps the CTA alive.
+            split_idx = slot < count ? ((count << 16) | slot) : -1;
+            return true;
+        }
+        template<bool CheckQ>
+        CUTLASS_DEVICE bool is_empty(Params const& p) const {
+            if (split_idx < 0) { return true; }
+            if constexpr (CheckQ) {
+                return p.seqused ? __ld_smem(p.seqused + bidb) == 0 :
+                    (p.cu_seqlens ? __ld_smem(p.cu_seqlens + bidb + 1) == __ld_smem(p.cu_seqlens + bidb)
+                                  : p.seqlen == 0);
+            }
+            return false;
+        }
+
+        CUTLASS_DEVICE cute::tuple<int, int, int, int> get_block_coord(Params const&) const {
+            return {0, bidh, bidb, split_idx};
+        }
+    };
+
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        return {Base::template get_initial_work<Producer>(p)};
+    }
+    template<bool Producer = false>
+    CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& p, WorkTileInfo const& current) const {
+        return {Base::template get_next_work<Producer>(p, current)};
+    }
+};
+
+template<>
+struct is_instantiation_of_DynamicPersistentTileSchedulerSM80<Bf16Mtp5WideScheduler> : std::true_type {};
+
+struct Bf16Mtp5StaticScheduler : SingleTileScheduler<false, true, true, 80> {
+    using SingleTileScheduler::SingleTileScheduler;
+    int seqlen_k;
+    struct Params : SingleTileScheduler::Params {
+        int const* used_k = nullptr;
+        int* splits = nullptr;
+    };
+
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        return {SingleTileScheduler::to_underlying_arguments(args)};
+    }
+
+    static dim3 get_grid_shape(Params const& p, int) {
+        // Keep the two KV heads of each partition adjacent.
+        return {uint32_t(p.num_head * small_mtp5_budget(1)), 1, 1};
+    }
+
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) {
+        constexpr int budget = small_mtp5_budget(1);
+        int const head = int(blockIdx.x) % 2;
+        int const part = int(blockIdx.x) / 2;
+        int const a = __ld_smem(p.used_k);
+        if (p.num_batch == 1) {
+            seqlen_k = a;
+            return {0, head, 0, part | (budget << 16)};
+        }
+        int const b = __ld_smem(p.used_k + 1);
+        bool const three = p.num_batch == 3;
+        int const c = three ? __ld_smem(p.used_k + 2) : 0;
+
+        // Weight requests by the number of M80x48 tiles. The direct FP32
+        // store needs at least two partitions, including for empty KV.
+        // Raising at most two small weights to ceil(sum / 27) bounds the
+        // new sum by 29 times that floor. Round both prefix boundaries
+        // the same way so every interval receives at least 58/29 slots.
+        auto tiles = [](int k) { return (unsigned(k) + 47) / 48; };
+        unsigned const na = tiles(a), nb = tiles(b), nc = tiles(c);
+        constexpr unsigned divisor = budget / 2 - 2;
+        unsigned const floor = max(1u, (na + nb + nc + divisor - 1) / divisor);
+        unsigned const wa = max(na, floor), wb = max(nb, floor), wc = three ? max(nc, floor) : 0;
+        unsigned const total = wa + wb + wc;
+        int const x = (budget * wa + total / 2) / total;
+        int const z = (budget * wc + (total - 1) / 2) / total;
+        int const y = budget - x - z;
+        // No CTA reads another CTA's result. Publish the plan once for
+        // the following combine kernel, including its maximum split count.
+        if (!blockIdx.x && !threadIdx.x) {
+            p.splits[0] = x;
+            p.splits[1] = y;
+            if (three) { p.splits[2] = z; }
+            p.splits[p.num_batch] = max(x, max(y, z));
+        }
+        int const idx = int(part >= x) + int(part >= x + y);
+        seqlen_k = idx == 0 ? a : idx == 1 ? b : c;
+        int const count = idx == 0 ? x : idx == 1 ? y : z;
+        int const local = part - (idx == 0 ? 0 : idx == 1 ? x : x + y);
+        return {0, head, idx, local | (count << 16)};
+    }
+};
+
+// Each KV head gets one CTA per partition. Map the first grid entries
+// to live partitions so that unused capacity cannot delay real work.
+struct Mtp5SingleWaveScheduler : SingleTileScheduler<false, true, true, 80> {
+    using SingleTileScheduler::SingleTileScheduler;
+
+    static dim3 get_grid_shape(Params const& p, int) {
+        return {uint32_t(p.num_head), uint32_t(small_mtp5_budget(1)), 1};
+    }
+
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) const {
+        int part = blockIdx.y;
+        // Only a single request uses static splits.
+        if (!p.num_splits_dynamic_ptr) {
+            return {0, int(blockIdx.x), 0, part | (p.num_splits << 16)};
+        }
+        for (int b = 0; b < p.num_batch; ++b) {
+            int const count = __ld_smem(&p.num_splits_dynamic_ptr[b]);
+            if (part < count) { return {0, int(blockIdx.x), b, part | (count << 16)}; }
+            part -= count;
+        }
+        return {0, 0, -1, 0};
+    }
+};
+
+// For two or three requests, computing the same split plan in each CTA
+// costs less than launching prepare_small_mtp5 and reading it back.
+template<bool SingleRequest>
+struct Mtp5TinyScheduler : Mtp5SingleWaveScheduler {
+    using Mtp5SingleWaveScheduler::Mtp5SingleWaveScheduler;
+    // This single-tile scheduler already needs the lengths to choose a
+    // partition. Keep the selected length for the first K tile.
+    int seqlen_k;
+    struct Params : Mtp5SingleWaveScheduler::Params {
+        int const* used_k = nullptr;
+        int* splits = nullptr;
+    };
+
+    static Params to_underlying_arguments(TileSchedulerArguments const& args) {
+        return {Mtp5SingleWaveScheduler::to_underlying_arguments(args)};
+    }
+
+    template<bool IsProducerWarp = false>
+    CUTLASS_DEVICE WorkTileInfo get_initial_work(Params const& p) {
+        int const part = blockIdx.y;
+        constexpr int budget = small_mtp5_budget(1);
+        int const ka = __ld_smem(p.used_k);
+        if constexpr (SingleRequest) {
+            seqlen_k = ka;
+            return {0, int(blockIdx.x), 0, part | (budget << 16)};
+        }
+        int const kb = __ld_smem(p.used_k + 1);
+        int const kc = p.num_batch == 3 ? __ld_smem(p.used_k + 2) : 0;
+        int const a = (unsigned(ka) + 127) >> 7;
+        int const b = (unsigned(kb) + 127) >> 7;
+        int const c = (unsigned(kc) + 127) >> 7;
+        // Same minimum feasible span as prepare_small_mtp5. With <= 3072
+        // tiles, ceil(total / 56) is at most two above ceil(total / 58).
+        // Empty requests still need one CTA to write zero and -inf.
+        int span = max(8, (a + b + c + budget - 1) / budget);
+        int x, y, z;
+        do {
+            x = max(1, (a + span - 1) / span);
+            y = max(1, (b + span - 1) / span);
+            z = p.num_batch == 3 ? max(1, (c + span - 1) / span) : 0;
+            ++span;
+        } while (x + y + z > budget);
+
+        // Only the subsequent combine kernel reads this array. Each main
+        // CTA takes its count from split_idx, with no inter-CTA dependency.
+        if (!blockIdx.x && !blockIdx.y && !threadIdx.x) {
+            p.splits[0] = x;
+            p.splits[1] = y;
+            if (p.num_batch == 3) { p.splits[2] = z; }
+            p.splits[p.num_batch] = max(x, max(y, z));
+        }
+        int const idx = int(part >= x) + int(part >= x + y);
+        seqlen_k = idx == 0 ? ka : idx == 1 ? kb : kc;
+        int const count = idx == 0 ? x : idx == 1 ? y : z;
+        int const local = part - (idx == 0 ? 0 : idx == 1 ? x : x + y);
+        return {0, int(blockIdx.x), local < count ? idx : -1, local | (count << 16)};
+    }
+};
+}  // namespace flash
+#endif
 
 #if defined(USE_PPU) && USE_AIU && FLASHATTENTION_ENABLE_DECOUPLED
 namespace flash {
@@ -176,11 +439,11 @@ template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element,
 #endif
 #ifdef USE_PPU
           bool PackGQA, bool Split, bool V_colmajor, bool kBlockM128, bool kBlockM16, bool kBlockN16, bool Is_QSA=false
-          , class QsaConfig = flash::QsaConfig
+          , class LaunchConfig = flash::QsaConfig
           , bool UseDecoupled = false
           , bool TeamPingPong = false
           , bool PreparedDecode = false
-          , bool WideQ = false
+          , int OverrideM = 0
 #ifdef FLASHATTENTION_D256_FWD_IMPL
           , bool D256Training = false
           , bool D256SingleKV = false
@@ -198,9 +461,18 @@ void
 #endif
 run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
 #ifdef USE_PPU
+#ifdef FLASHATTENTION_DISABLE_SM90
+    // Reuse the original mainloop and epilogue for both scheduling orders.
+    static constexpr bool DenseTail = cute::is_same_v<LaunchConfig, flash::Bf16Mtp5DenseTailFirstConfig>;
+    static constexpr bool TailFirst = DenseTail || cute::is_same_v<LaunchConfig, flash::Bf16Mtp5TailFirstConfig>;
+    using QsaConfig = std::conditional_t<DenseTail, flash::Bf16Mtp5DenseConfig,
+                      std::conditional_t<TailFirst, flash::Bf16Mtp5LongConfig, LaunchConfig>>;
+#else
+    using QsaConfig = LaunchConfig;
+#endif
     // Only the opted-in BF16 hd256 decode call carries a compact worklist.
     // Other phases instantiate their existing scheduler.
-    if constexpr (!PreparedDecode && Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
+    if constexpr (!PreparedDecode && OverrideM != 80 && Arch == 89 && kHeadDim == 256 && kHeadDimV == 256
                   && cute::is_same_v<Element, cutlass::bfloat16_t> && Varlen && PackGQA
                   && PagedKVNonTMA && !Is_QSA && !AppendKV && !Has_softcap && !Is_local && !UseDecoupled) {
         if (params.prepared_decode_tiles) {
@@ -255,8 +527,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             return std::tuple<int, int, int, int, bool>{64, kHeadDim == 192 ? 112 : 48, 4, 1, true};
         } else
 #endif
-        if constexpr (WideQ) {
+        if constexpr (OverrideM == 128) {
             return std::tuple<int, int, int, int, bool>{128, 96, 4, 1, false};
+        } else if constexpr (OverrideM != 0) {
+            static_assert(OverrideM == 80 || (Is_FP8 ? OverrideM == 64 : OverrideM == 96));
+            return tile_size_fwd_ppu_mtp(OverrideM, Is_FP8);
         } else if constexpr (QsaConfig::M) {
             return std::tuple<int, int, int, int, bool>{QsaConfig::M, QsaConfig::N,
                 QsaConfig::Warps, QsaConfig::Stages, QsaConfig::QRegs};
@@ -305,7 +580,7 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
                 PagedKVAiu, kBlockNPagedPerAiuLoad_,
 #endif
                 AppendKV, HasQv, PackGQA, Split, V_colmajor, kBlockM128, kBlockM16, kBlockN16,
-                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, PreparedDecode, true>(params, stream);
+                Is_QSA, QsaConfig, UseDecoupled, TeamPingPong, PreparedDecode, 128>(params, stream);
         }
     }
 #endif
@@ -377,8 +652,11 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     >;
 #else
 #ifdef USE_PPU
-    static constexpr bool UsePersistentScheduler = !TeamPingPong && !QsaConfig::SingleTile && (Is_QSA || Varlen || Is_causal);
-    using Scheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
+    // Unsplit BF16 MTP5 has exactly one tile per KV head. Dispatch it directly.
+    static constexpr bool DirectMtp5 = OverrideM == 80 && !Is_FP8 && !Split;
+    static constexpr bool UsePersistentScheduler = !DirectMtp5 && !TeamPingPong && !QsaConfig::SingleTile
+        && (Is_QSA || Varlen || Is_causal);
+    using DefaultScheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
         flash::QsaPrefixTileScheduler,
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
             flash::QsaSingleTileScheduler<Varlen, Split,
@@ -386,6 +664,16 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             std::conditional_t<(UseDecoupled || QsaCausalM64 || Fp8UnionM64) && QsaConfig::SingleTile && Varlen,
                 flash::QsaRunTileScheduler<kBlockM, Is_causal, true>,
                 std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>;
+    using DenseScheduler = std::conditional_t<cute::is_same_v<QsaConfig, flash::Bf16Mtp5PageEdgeConfig>,
+        flash::Bf16Mtp5WideScheduler, DefaultScheduler>;
+    using Scheduler = std::conditional_t<TailFirst,
+        flash::Bf16Mtp5LongScheduler,
+        std::conditional_t<cute::is_same_v<QsaConfig, flash::Bf16Mtp5StaticConfig>,
+        flash::Bf16Mtp5StaticScheduler,
+        std::conditional_t<std::is_base_of_v<flash::Mtp5TinyConfig, QsaConfig>,
+        flash::Mtp5TinyScheduler<cute::is_same_v<QsaConfig, flash::Mtp5TinySingleConfig>>,
+        std::conditional_t<cute::is_same_v<QsaConfig, flash::Mtp5SingleWaveConfig>,
+        flash::Mtp5SingleWaveScheduler, DenseScheduler>>>>;
     using RegularAttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,
@@ -533,7 +821,13 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         params.num_splits_dynamic_ptr,
     };
 
-    if (Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation) {
+#ifdef USE_PPU
+    constexpr bool inline_split_plan = std::is_base_of_v<flash::Mtp5TinyConfig, QsaConfig>
+        || cute::is_same_v<QsaConfig, flash::Bf16Mtp5StaticConfig>;
+#else
+    constexpr bool inline_split_plan = false;
+#endif
+    if (!inline_split_plan && Varlen && params.num_splits_dynamic_ptr && !params.skip_scheduler_metadata_computation) {
         prepare_varlen_num_blocks(params, stream, PackGQA, kBlockM, kBlockN, Arch >= 90 /*enable_pdl*/);
         CHECK_CUDA_KERNEL_LAUNCH();
     }
@@ -562,6 +856,13 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         }
     }();
 
+#if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
+    if constexpr (inline_split_plan) {
+        static_assert(kBlockM == 80 && kBlockN == (Is_FP8 ? 128 : 48) && Split && PackGQA);
+        kernel_params.scheduler.used_k = params.seqused_k;
+        kernel_params.scheduler.splits = params.num_splits_dynamic_ptr;
+    }
+#endif
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
 #ifdef FLASHATTENTION_D256_FWD_IMPL
     if constexpr (D256Training) {
@@ -620,7 +921,8 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
             // The scheduler applies its own four-CTA cap to the raw SM count.
             static_assert(AttnKernel::MaxThreadsPerBlock == 128 && AttnKernel::SharedStorageSize == 64 * 1024);
             grid_dims = Scheduler::get_grid_shape(kernel_params.scheduler, kernel_params.hw_info.cu_count);
-        } else {
+        } else if constexpr (!inline_split_plan) {
+            // Tiny MTP5 already has the fixed two-head grid from get_grid_shape.
             int blocks_per_sm;
             if constexpr (QsaConfig::DirectIndex && (QsaConfig::KVStride == 512
                           || (Arch == 89 && QsaConfig::KVStride == 0))) {
@@ -696,6 +998,112 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
     }
 #endif
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+#if !defined(FA3_HLLM_BUILD) && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+    if constexpr (Arch == 89 && PagedKVNonTMA && PackGQA && !Has_softcap && !Is_QSA
+                  && kHeadDim == kHeadDimV
+                  && ((kHeadDim == 256 && cute::is_same_v<T, cutlass::bfloat16_t>)
+                      || (kHeadDim == 128 && cute::is_same_v<T, cutlass::float_e4m3_t>))) {
+        auto launch_mtp = [&](auto m, auto config) {
+            return run_flash_fwd<Arch, kHeadDim, kHeadDimV, 1, T, T_out,
+                false /*causal*/, false /*local*/, false, true /*Varlen*/,
+                true /*PagedKV*/, true /*PagedKVAiu*/, 16, false, false,
+                true /*PackGQA*/, Split, false, false, false, false, false,
+                decltype(config), false, false, false, decltype(m)::value>(params, stream);
+        };
+        if (params.mtp_block_m) {
+            if constexpr (Is_FP8) {
+                if constexpr (Split) {
+                    // Long FP8 scans with many independent requests benefit
+                    // from prefetching the next tile's randomly paged KV.
+                    if (params.mtp_block_m == 80 && params.num_sm == 39 && params.h_k == 2
+                        && params.b >= 256 && params.seqlen_k >= 65536
+                        && int64_t(params.b) * params.seqlen_k >= 32 * 1024 * 1024) {
+                        return launch_mtp(Int<80>{}, flash::Fp8Mtp5PrefetchConfig{});
+                    }
+                    if (int const waves = small_mtp5_waves(params)) {
+                        if (params.b <= 3 && params.seqlen_k <= 131072 && params.num_splits == small_mtp5_budget(1)
+                            && !params.skip_scheduler_metadata_computation
+                            && (params.b == 1 || params.num_splits_dynamic_ptr)) {
+                            if (params.b == 1) { return launch_mtp(Int<80>{}, flash::Mtp5TinySingleConfig{}); }
+                            return launch_mtp(Int<80>{}, flash::Mtp5TinyConfig{});
+                        }
+                        if (waves == 1) { return launch_mtp(Int<80>{}, flash::Mtp5SingleWaveConfig{}); }
+                        return launch_mtp(Int<80>{}, flash::Mtp5SmallConfig{});
+                    }
+                }
+                if (params.mtp_block_m == 80) { return launch_mtp(Int<80>{}, flash::QsaConfig{}); }
+                return launch_mtp(Int<64>{}, flash::QsaConfig{});
+            } else {
+                if constexpr (Split) {
+                    if (bf16_mtp5_single_wave(params)) {
+                        return launch_mtp(Int<80>{}, flash::Bf16Mtp5StaticConfig{});
+                    }
+                    if (params.mtp_block_m == 80 && params.b >= 4 && params.b <= 128
+                        && params.seqlen_k >= 65536) {
+                        // The 39-CU two-wave plan benefits from tail-first dispatch
+                        // at 7-10 requests. Preserve the baseline for one-wave plans
+                        // and wider batches where skew can delay the last CTA.
+                        bool const tail_first = params.b >= 7 && params.b <= 10;
+                        // A dense [page, 272, 2, 256] cache admits constant-stride addressing.
+                        // Padded, interleaved and mixed-stride caches keep their original path.
+                        // At 4-5 requests the last CTA dominates and the benefit
+                        // varies with page assignment. Keep those batches unchanged.
+                        if (params.num_sm == 39 && params.b >= 6
+                            && params.page_size == 272 && params.h_k == 2
+                            && params.k_row_stride == 512 && params.v_row_stride == 512
+                            && params.k_batch_stride == 272 * 512 && params.v_batch_stride == 272 * 512
+                            && params.k_head_stride == 256 && params.v_head_stride == 256) {
+                            if (tail_first) { return launch_mtp(Int<80>{}, flash::Bf16Mtp5DenseTailFirstConfig{}); }
+                            int64_t const capacity = int64_t(params.b) * params.seqlen_k;
+                            if (params.b > params.num_sm && !params.skip_scheduler_metadata_computation &&
+                                capacity >= 4 * 1024 * 1024) {
+                                // A nearly empty final wave is sensitive to extra work at a
+                                // page edge. Estimate it from the planner's uniform M80 case.
+                                // The live split counts and their order remain unchanged.
+                                int const heads = params.b * params.h_k;
+                                int const tiles = cute::ceil_div(params.seqlen_k, 48);
+                                int const splits = num_splits_heuristic(heads, params.num_sm, 16, tiles,
+                                    1, int(std::min<int64_t>(int64_t(params.seqlen_k) * 1024, INT_MAX)), false, 128);
+                                // At 8-12 GiB of K/V, require enough waves to amortize
+                                // the extra address calculation on uniform inputs.
+                                int const tasks = heads * splits;
+                                int const wave = 3 * params.num_sm;
+                                int const tail = tasks % wave;
+                                if ((capacity >= 6 * 1024 * 1024 || tasks >= 8 * wave) &&
+                                    (tail == 0 || tail >= params.num_sm)) {
+                                    return launch_mtp(Int<80>{}, flash::Bf16Mtp5PageEdgeConfig{});
+                                }
+                            }
+                            // With roughly one KV head per resident CTA, fewer LLC hints
+                            // improve throughput. Keep the page-edge and tail-first paths above.
+                            int const heads = params.b * params.h_k;
+                            int const wave = 3 * params.num_sm;
+                            if (!params.skip_scheduler_metadata_computation && heads > wave - 8 && heads < wave + 8) {
+                                return launch_mtp(Int<80>{}, flash::Bf16Mtp5ReducedPrefetchConfig{});
+                            }
+                            return launch_mtp(Int<80>{}, flash::Bf16Mtp5DenseConfig{});
+                        }
+                        if (tail_first) {
+                            return launch_mtp(Int<80>{}, flash::Bf16Mtp5TailFirstConfig{});
+                        }
+                        return launch_mtp(Int<80>{}, flash::Bf16Mtp5LongConfig{});
+                    }
+                }
+                if (params.mtp_block_m == 80) {
+                    // Small unsplit grids cannot hide the extra page lookup. SplitKV
+                    // has more CTAs and benefits at a smaller KV working set.
+                    int64_t const tokens = int64_t(params.b) * params.seqlen_k;
+                    if (Split ? (params.b > 3 && tokens >= 256 * 1024)
+                              : (params.b >= 96 && tokens >= 768 * 1024)) {
+                        return launch_mtp(Int<80>{}, flash::Bf16Mtp5PrefetchConfig{});
+                    }
+                    return launch_mtp(Int<80>{}, flash::Mtp5SmallConfig{});
+                }
+                return launch_mtp(Int<96>{}, flash::QsaConfig{});
+            }
+        }
+    }
+#endif
     if constexpr (Arch == 89 && kHeadDim == 128 && kHeadDimV == 128
                   && !Is_QSA && !Split && !Has_softcap && !PackGQA
                   && (cute::is_same_v<T, cutlass::bfloat16_t> || cute::is_same_v<T, cutlass::half_t>)) {

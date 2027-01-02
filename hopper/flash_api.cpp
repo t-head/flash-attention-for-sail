@@ -655,6 +655,7 @@ inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
 
 inline bool get_pack_gqa(Flash_fwd_params const& params) {
 #if defined(USE_PPU) && USE_AIU && defined(FLASHATTENTION_DISABLE_SM90)
+    if (params.mtp_block_m) { return true; }
     if (should_use_hd128_team(params) || should_use_hd128_paged_team(params)) { return false; }
 #endif
 #if defined(USE_PPU) && USE_AIU
@@ -801,6 +802,26 @@ inline int get_num_splits(Flash_fwd_params const& params, bool is_bf16_hd256_dyn
     return 1;
     #else
 #ifdef USE_PPU
+    if (params.mtp_block_m == 80 && params.is_bf16) {
+        if (params.b * params.h_k < params.num_sm) {
+            // Allow one or two live requests to occupy most of a wave.
+            // At B <= 19 this bounds O and LSE scratch to 96 MiB.
+            if (params.b >= 4 && params.seqlen_k >= 65536) { return 32; }
+            return ppu_bf16_mtp5_split_capacity(params.b, params.seqlen_k, params.num_sm);
+        }
+        if (int const splits = ppu_bf16_mtp5_long_splits(params.b, params.seqlen_k, params.num_sm)) {
+            return splits;
+        }
+    }
+    if (params.mtp_block_m == 80 && params.is_e4m3) {
+        if (int const waves = small_mtp5_waves(params)) {
+            // A single long request can dominate the batch. Allow a full
+            // wave for it, capping the larger batches at 32 splits per
+            // request to keep the FP32 workspace below 61 MiB.
+            return waves == 1 ? small_mtp5_budget(1) : 32;
+        }
+        return ppu_mtp5_split_capacity(int64_t(params.b) * params.h_k, params.seqlen_k, params.num_sm);
+    }
     if (!params.is_qsa && !params.use_kblockm_16) {
         int const block_m = std::max(params.seqlen_q * params.h / params.h_k, 64) / 64;
         float const waves = 1.0 * params.b * params.h_k * block_m / params.num_sm;
@@ -815,7 +836,8 @@ inline int get_num_splits(Flash_fwd_params const& params, bool is_bf16_hd256_dyn
     // Strictly speaking we need to pass in (varlen && params.num_splits > 1) but num_splits
     // has not been set here. It's OK though because we might just underestimate kBlockN a bit
 #ifdef USE_PPU
-    auto kBlockMN_kernel_args_sm8x = tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/,
+    auto kBlockMN_kernel_args_sm8x = params.mtp_block_m ? tile_size_fwd_ppu_mtp(params.mtp_block_m, params.is_e4m3) :
+        tile_size_fwd_ppu(params.arch, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/,
         params.page_table, varlen, true /*split*/, params.softcap > 0.f, params.knew_ptr, true /*pack_gqa*/, false /*kBlockM128*/, params.use_kblockm_16, params.use_kblockn_16, false /*PagedKVAiu*/, params.is_qsa);
 #else
     auto kBlockMN_kernel_args_sm8x = tile_size_fwd_sm8x(params.arch == 86 || params.arch == 89, params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_fp8() ? 1 : 2 /*element_size*/, params.page_table, varlen, params.softcap > 0.f, params.knew_ptr);
@@ -1642,6 +1664,34 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // One m_block per query token means a tile row past qhead_per_khead is masked off and
     // discarded, so take the narrowest tile that still covers qhead_per_khead.
     if (params.is_qsa) { params.use_kblockm_16 = params.h / params.h_k <= 16; }
+#if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FA3_HLLM_BUILD) \
+    && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FLASHATTENTION_DISABLE_VARLEN)
+    // Uniform non-causal verification. Five GQA16 queries fill M80 exactly.
+    if (params.arch == 89 && paged_KV && page_size % 16 == 0 && !params.is_qsa
+        && params.cu_seqlens_q && params.seqused_k && !params.seqused_q && !params.leftpad_k
+        && !params.knew_ptr && !params.is_causal && !params.is_local && !params.softcap
+        && params.v_dim_stride == 1 && params.total_q == int64_t(params.b) * seqlen_q
+        && !q_v_ && !s_aux_ && !rotary_cos_ && !rotary_sin_ && !kv_batch_idx_
+        && !decode && num_splits <= 0 && pack_gqa_.value_or(true)
+        && params.h == 16 * params.h_k && params.d == params.dv && params.d == params.d_rounded
+        && ((params.is_bf16 && params.d == 256) || (params.is_e4m3 && params.d == 128))) {
+        int64_t const kv_heads = int64_t(params.b) * params.h_k;
+        if (is_fp8 && ttl_m == 80 && page_size == 16
+            && use_ppu_fp8_mtp5_tile(kv_heads, params.seqlen_k, params.num_sm)) {
+            params.use_kblockm_16 = false;
+            params.mtp_block_m = 80;
+        } else if (params.is_bf16 && ttl_m == 80 && page_size == 272 && params.h_k == 2
+                   && params.num_sm == 39 && params.seqlen_k >= 6 * page_size
+                   && params.b > 0 && params.b <= 65535) {  // Unsplit grid.z is batch.
+            params.use_kblockm_16 = false;
+            params.mtp_block_m = 80;
+        } else if (use_ppu_mtp_wide_q(ttl_m, kv_heads, params.seqlen_k, params.num_sm, is_fp8)) {
+            params.use_kblockm_16 = false;
+            if (is_fp8 && ttl_m <= 64) { params.mtp_block_m = 64; }
+            if (!is_fp8 && ttl_m > 64) { params.mtp_block_m = 96; }
+        }
+    }
+#endif
     // Match the FP8 M16 tile for paged decode. Keep the original width for
     // the small-page split heuristic and layouts using the per-column loader.
     bool const fp8_paged_decode = is_fp8 && paged_KV && !is_qsa && seqlen_q == 1
@@ -1665,6 +1715,37 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     bool const dynamic_decode = supports_plan && decode && num_splits <= 0 && params.h > params.h_k
         && pack_gqa_.value_or(true) && !params.seqused_q && params.b > 0;
     params.num_splits = num_splits <= 0 ? get_num_splits(params, dynamic_decode) : num_splits;
+    // Fewer M blocks can raise the dynamic split capacity. Bound partials
+    // using all query tokens, including the speculative ones.
+    if (params.mtp_block_m) {
+        // Both combine paths use vector stores. An output view can have
+        // unit last stride but a misaligned base or an odd head stride.
+        // Uniform MTP5 overwrites every row. The existing copy-back below
+        // preserves the caller's view, including its padding.
+        if (out_.has_value() && small_bf16_mtp5(params)
+            && (reinterpret_cast<uintptr_t>(params.o_ptr) % 16
+                || params.o_head_stride % 8 || params.o_row_stride % 8)) {
+            out = at::empty(out.sizes(), out.options());
+            params.o_ptr = out.data_ptr();
+            params.o_row_stride = out.stride(-3);
+            params.o_head_stride = out.stride(-2);
+        }
+        // Ordinary BF16 calls divide one wave by the live KV lengths in
+        // the main kernel. Keep explicit plans on their existing layout.
+        if (small_bf16_mtp5(params) && params.num_splits > 1
+            && !prepare_only && !scheduler_metadata_.has_value()) {
+            params.num_splits = small_mtp5_budget(1);
+        }
+        params.num_splits = flash::bound_decode_scratch_splits(
+            params.num_splits, params.total_q, params.h, params.dv);
+        // Fixed counts need no per-request planner. Preserve the public
+        // BF16 plan layout when preparing or consuming explicit metadata.
+        if (params.mtp_block_m == 80 && params.num_splits == 1
+            && (params.is_e4m3 || (!prepare_only && !scheduler_metadata_.has_value()))) {
+            use_dynamic_split = false;
+            params.num_splits_dynamic_ptr = nullptr;
+        }
+    }
 #else
     bool const dynamic_decode = false;
     params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
@@ -1832,7 +1913,10 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     at::Tensor tile_count_semaphore;  // Contains the semaphore and optionally num_splits_dynamic
 #ifdef USE_PPU
     // only dynamic persistent scheduler needs tile_count_semaphore
-    bool const scheduler_needs_semaphore = is_varlen || (!is_varlen && params.is_causal);
+    int const mtp5_waves = params.num_splits > 1 ? small_mtp5_waves(params) : 0;
+    bool const direct_bf16_mtp5 = (params.is_bf16 && params.mtp_block_m == 80 && params.num_splits == 1)
+        || bf16_mtp5_single_wave(params);
+    bool const scheduler_needs_semaphore = !direct_bf16_mtp5 && mtp5_waves != 1 && (is_varlen || params.is_causal);
 #else
     // We don't use the persistent scheduler if Split and not Varlen
     bool const scheduler_needs_semaphore = params.arch >= 90
@@ -1955,7 +2039,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         } else if (use_dynamic_split) {
             // Use the same tile table and split capacity as the forward dispatch.
             // At capacity one every request has one split, including decoupled prefill.
-            auto tile = tile_size_fwd_ppu(params.arch, params.d, params.dv,
+            auto tile = params.mtp_block_m ? tile_size_fwd_ppu_mtp(params.mtp_block_m, params.is_e4m3) : tile_size_fwd_ppu(params.arch, params.d, params.dv,
                 params.is_causal, false, 2, true, true, params.num_splits > 1,
                 false, false, params.pack_gqa, params.use_kblockm_128, params.use_kblockm_16,
                 params.use_kblockn_16 && params.use_kblockm_16,
@@ -2004,7 +2088,12 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
         int metadata_size = int(scheduler_needs_semaphore) * 32 + int(use_dynamic_split) * (params.b + 1);
         params.skip_scheduler_metadata_computation = false;
         tile_count_semaphore = torch::empty({metadata_size}, opts.dtype(torch::kInt32));
-        if (!defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
+        // The MTP5 wave planners initialize all 32 persistent scheduler
+        // counters while computing the live split counts.
+        bool const bf16_wave_plan = use_dynamic_split && bf16_mtp5_wave_budget(params);
+        if (!defer_d256_batch_scheduler_zero && !mtp5_waves && !direct_bf16_mtp5 && !bf16_wave_plan) {
+            tile_count_semaphore.zero_();
+        }
 #else
         int metadata_size = int(scheduler_needs_semaphore) + int(use_dynamic_split) * params.b;
         params.skip_scheduler_metadata_computation = scheduler_metadata_.has_value();
@@ -2024,7 +2113,8 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
         params.tile_count_semaphore = scheduler_needs_semaphore ? tile_count_semaphore.data_ptr<int>() : nullptr;
 #ifdef USE_PPU
-        params.num_splits_dynamic_ptr = use_dynamic_split ? tile_count_semaphore.data_ptr<int>() + 32 : nullptr;
+        params.num_splits_dynamic_ptr = use_dynamic_split
+            ? tile_count_semaphore.data_ptr<int>() + (scheduler_needs_semaphore ? 32 : 0) : nullptr;
 #else
         params.num_splits_dynamic_ptr = use_dynamic_split ? tile_count_semaphore.data_ptr<int>() + 1 : nullptr;
 #endif
@@ -2274,6 +2364,19 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
         if (!launched) {
             if (defer_d256_batch_scheduler_zero) { tile_count_semaphore.zero_(); }
+#ifdef USE_PPU
+            // Both BF16 M80 paths read a 16-head Q slab per warp. The
+            // AIU descriptor needs an aligned, representable byte pitch.
+            if ((bf16_mtp5_single_wave(params) || bf16_mtp5_wave_budget(params))
+                && (reinterpret_cast<uintptr_t>(params.q_ptr) % 16 || params.q_row_stride % 8
+                    || params.q_head_stride % 8 || params.q_head_stride < 256
+                    || params.q_head_stride > std::numeric_limits<int>::max() / 2)) {
+                q = q.clone(at::MemoryFormat::Contiguous);
+                params.q_ptr = q.data_ptr();
+                params.q_row_stride = q.stride(-3);
+                params.q_head_stride = q.stride(-2);
+            }
+#endif
             run_mha_fwd(params, stream);
         }
         if (params.num_splits > 1) {

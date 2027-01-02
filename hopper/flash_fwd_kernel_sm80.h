@@ -189,9 +189,35 @@ public:
     }
 
     CUTLASS_DEVICE
+    static SeqlenInfo_t get_seqlen_info(int bidb, Params const& params, TileScheduler const& scheduler) {
+        if constexpr (CollectiveMainloop::TinyMtp5 || CollectiveMainloop::StaticBf16Mtp5) {
+            // The dispatch requires five packed queries per request.
+            return SeqlenInfo_t{bidb * 5, 5, scheduler.seqlen_k};
+        } else {
+            return SeqlenInfo_t{
+                bidb,
+                get<0>(params.mainloop.shape_Q),
+                !PagedKV ? size<0>(params.mainloop.shape_K)
+                         : (Is_QSA ? size<1>(params.mainloop.shape_pagetable)
+                                   : size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable)),
+                get<0>(params.mainloop.shape_K_new),
+                params.mainloop.cu_seqlens_q, params.mainloop.cu_seqlens_k, params.mainloop.cu_seqlens_k_new,
+                params.mainloop.seqused_q, params.mainloop.seqused_k, params.mainloop.leftpad_k,
+                params.mainloop.seqlens_rotary
+#ifdef FA3_HLLM_BUILD
+                , params.mainloop.is_generation_phase
+                , params.mainloop.mrope_position_deltas_ptr
+#endif // FA3_HLLM_BUILD
+            };
+        }
+    }
+
+    CUTLASS_DEVICE
     void
     operator()(Params const& params, char* smem_buf) {
-        if (params.qsa_any_fallback_ptr && __ldg(params.qsa_any_fallback_ptr) == 0) { return; }
+        if constexpr (!CollectiveMainloop::TinyMtp5) {
+            if (params.qsa_any_fallback_ptr && __ldg(params.qsa_any_fallback_ptr) == 0) { return; }
+        }
 
         static constexpr int kBlockM = get<0>(TileShape_MNK{});
 
@@ -362,21 +388,7 @@ public:
                                flash::Softmax<kNRows_softmax, /*Max_offset=*/!Is_FP8 ? 0 : 8>>;
             SoftmaxT_ softmax(softmax_scale_log2);
 
-            SeqlenInfo_t seqlen_info{
-                bidb,
-                get<0>(params.mainloop.shape_Q),
-                !PagedKV ? size<0>(params.mainloop.shape_K)
-                         : (Is_QSA ? size<1>(params.mainloop.shape_pagetable)
-                                   : size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable)),
-                get<0>(params.mainloop.shape_K_new),
-                params.mainloop.cu_seqlens_q, params.mainloop.cu_seqlens_k, params.mainloop.cu_seqlens_k_new,
-                params.mainloop.seqused_q, params.mainloop.seqused_k, params.mainloop.leftpad_k,
-                params.mainloop.seqlens_rotary
-#ifdef FA3_HLLM_BUILD
-                , params.mainloop.is_generation_phase
-                , params.mainloop.mrope_position_deltas_ptr
-#endif // FA3_HLLM_BUILD
-            };
+            SeqlenInfo_t seqlen_info = get_seqlen_info(bidb, params, scheduler);
             if constexpr (AppendKV) {
                 bool tile_new_valid = mainloop.store_kv_new(
                     params.mainloop, threadIdx.x, shared_storage, seqlen_info, block_coord);

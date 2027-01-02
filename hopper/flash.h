@@ -182,6 +182,7 @@ struct Flash_fwd_params : public Qkv_params {
     bool qsa_allow_aiu;
     // Decode prepare publishes explicit (M tile, KV head, request, split) tasks.
     bool prepared_decode_tiles;
+    uint8_t mtp_block_m = 0;  // Zero selects the regular tile table.
     int32_t const* qsa_any_fallback_ptr = nullptr;
     void const* qsa_combine_priv_ptr = nullptr;
     float const* qsa_combine_priv_lse_ptr = nullptr;

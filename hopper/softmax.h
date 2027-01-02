@@ -307,12 +307,42 @@ struct Softmax {
         return scores_scale;
     };
 
-    template<bool Is_first, bool Check_inf=false, bool SeparateExp2=false, bool QsaFp8=false, bool ComputeSum=true, typename Tensor0>
+    template<bool Is_first, bool Check_inf=false, bool SeparateExp2=false, bool QsaFp8=false, bool ComputeSum=true, bool PairRows=false, typename Tensor0>
     __forceinline__ __device__ void online_softmax(Tensor0 &acc_s) {
         // Reshape acc_s from ((2, 2, V), MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, V, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
         static_assert(CUTE_STATIC_V(size<0>(scores)) == kNRows);
-        flash::template scale_apply_exp2</*Scale_max=*/true, Check_inf, Max_offset, SeparateExp2>(scores, row_max, softmax_scale_log2);
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(USE_PPU)
+        if constexpr (PairRows) {
+            // Two FP32 rows share the scale. Pair the fused multiply-adds,
+            // then evaluate exp2 in the same precision and original layout.
+            static_assert(kNRows == 2 && !ComputeSum && !QsaFp8);
+            float const off0 = Check_inf && row_max(0) == -INFINITY ? 0.f : Max_offset - row_max(0) * softmax_scale_log2;
+            float const off1 = Check_inf && row_max(1) == -INFINITY ? 0.f : Max_offset - row_max(1) * softmax_scale_log2;
+            #pragma unroll
+            for (int col = 0; col < size<1>(scores); ++col) {
+                float x = scores(0, col), y = scores(1, col);
+                asm(
+                    "{\n\t"
+                    ".reg .b64 val, mul, add;\n\t"
+                    "ppu.mov.b64 val, {%0, %1};\n\t"
+                    "ppu.mov.b64 mul, {%2, %3};\n\t"
+                    "ppu.mov.b64 add, {%4, %5};\n\t"
+                    "ppu.fma.rtte.f32x2 val, val, mul, add;\n\t"
+                    "ppu.mov.b64 {%0, %1}, val;\n\t"
+                    "}"
+                    : "+f"(x), "+f"(y)
+                    : "f"(softmax_scale_log2), "f"(softmax_scale_log2), "f"(off0), "f"(off1));
+                scores(0, col) = x;
+                scores(1, col) = y;
+            }
+            #pragma unroll
+            for (int i = 0; i < size(scores); ++i) { scores(i) = exp2f(scores(i)); }
+        } else
+#endif
+        {
+            flash::template scale_apply_exp2</*Scale_max=*/true, Check_inf, Max_offset, SeparateExp2>(scores, row_max, softmax_scale_log2);
+        }
         // We don't do the reduce across threads here since we don't need to use the row_sum.
         // We do that reduce at the end when we need to normalize the softmax.
         if constexpr (!ComputeSum) { return; }
