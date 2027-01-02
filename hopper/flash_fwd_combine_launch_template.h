@@ -30,21 +30,30 @@ __device__ __forceinline__ unsigned mtp5_pack_bf16(float x, float y) {
     return bits;
 }
 
+// The grid reserves five slots per request, but the Q buffer may include
+// trailing padding. Map live slots to the same packed rows as the main kernel.
+__device__ __forceinline__ int mtp5_combine_row(int const* cu_q, int batch, int token) {
+    int const begin = __ldg(cu_q + batch);
+    int const end = __ldg(cu_q + batch + 1);
+    return token < end - begin ? begin + token : -1;
+}
+
 // The large FP8 M80 path uses at most four partitions. One warp
 // combines one contiguous row directly from the FP32 partials.
 template<int Warps>
 __global__ void combine_large_fp8_mtp5(float4 const* partial, float const* lse, uint2* output,
                                        float* final_lse, int rows, int splits,
-                                       int const* counts, int* semaphore) {
+                                       int const* counts, int* semaphore, int const* cu_q) {
     if (semaphore && !blockIdx.x && !threadIdx.x) { *semaphore = 0; }
     int const lane = threadIdx.x % 32;
     int const ticket = blockIdx.x * Warps + threadIdx.x / 32;
-    int const row = (ticket / 160) * 5 + ticket % 5;
+    int const batch = ticket / 160;
+    int const row = mtp5_combine_row(cu_q, batch, ticket % 5);
+    int const count = counts ? __ld_smem(counts + batch) : splits;
+    if (row < 0 || count <= 1) { return; }
     int const head = (ticket % 160) / 5;
     int const idx = head * rows + row;
     int const stride = rows * 32;
-    int const count = counts ? __ld_smem(counts + row / 5) : splits;
-    if (count <= 1) { return; }  // Already written by the attention kernel.
     float weights[4];
     float4 values[4];
     #pragma unroll
@@ -83,7 +92,7 @@ __global__ void combine_large_fp8_mtp5(float4 const* partial, float const* lse, 
 // leave O uninitialized, so never load them, even in the prefetched group.
 static __global__ void combine_bf16_mtp5_fullrow(
         float4 const* partial, float const* lse, uint2* output, float* final_lse,
-        int rows, int const* counts, int* semaphore) {
+        int rows, int const* counts, int* semaphore, int const* cu_q) {
     // Two adjacent heads share a CTA. Both warps belong to one request.
     // Match the six-way padding in combine_small_mtp5 for at most 64
     // splits. The final zero-weight FMAs also preserve signed zero.
@@ -91,10 +100,10 @@ static __global__ void combine_bf16_mtp5_fullrow(
     int const lane = threadIdx.x & 31;
     int const task = blockIdx.x * 2 + threadIdx.x / 32;
     if (semaphore && !task && !lane) { *semaphore = 0; }
-    int const row = task / 32, head = task % 32;
-    int const batch = row / 5;
+    int const batch = task / 160, head = task % 32;
+    int const row = mtp5_combine_row(cu_q, batch, (task / 32) % 5);
     int const count = __ld_smem(counts + batch);
-    if (count <= 1) { return; }
+    if (row < 0 || count <= 1) { return; }
     int const idx = head * rows + row, stride = 32 * rows;
     float const x = lane < count ? __ldg(lse + idx + lane * stride) : -INFINITY;
     unsigned const live = __ballot_sync(0xffffffffu, x != -INFINITY);
@@ -185,7 +194,7 @@ static __global__ void combine_bf16_mtp5_fullrow(
 template<int WarpsPerRow, int Prefetch, int HeadDim = 128, int MaxSplits = 64>
 __global__ void combine_small_mtp5(float4 const* partial, float const* lse, uint2* output,
                                    float* final_lse, int rows, int heads, int splits,
-                                   int const* counts, int* semaphore) {
+                                   int const* counts, int* semaphore, int const* cu_q) {
     // The four-warp path is reserved for a single five-token request.
     // Its static partition count lets the compiler unroll the loads.
     if constexpr (WarpsPerRow == 4) {
@@ -204,25 +213,30 @@ __global__ void combine_small_mtp5(float4 const* partial, float const* lse, uint
     int const warp = threadIdx.x / 32;
     int const group = warp % WarpsPerRow;
     constexpr int BlockWarps = HeadDim == 256 ? WarpsPerRow : 4;
-    int idx = (blockIdx.x * BlockWarps + warp) / WarpsPerRow;
-    int row, head, batch;
+    int const task = (blockIdx.x * BlockWarps + warp) / WarpsPerRow;
+    int token, head, batch;
     if constexpr (HeadDim == 256) {
         // One CTA per (request, head, token, 128 columns). Reuse its
         // request and head for the split count and final output address.
         heads = 32;
-        batch = idx / (5 * 32);
-        int const local = idx % (5 * 32);
+        batch = task / (5 * 32);
+        int const local = task % (5 * 32);
         head = local / 5;
-        row = batch * 5 + local % 5;
-        idx = head * rows + row;
+        token = local % 5;
     } else {
-        row = idx % rows;
+        int const slot = task % rows;
+        head = task / rows;
+        batch = slot / 5;
+        token = slot % 5;
     }
-    int const stride = rows * heads;
+    int const row = mtp5_combine_row(cu_q, batch, token);
     int const count = HeadDim == 256 && WarpsPerRow == 1 ? __ld_smem(counts + batch)
-                                                        : (counts ? counts[row / 5] : splits);
+                                                        : (counts ? counts[batch] : splits);
     // Single-partition requests already wrote their final O and LSE.
-    if (count <= 1) { return; }
+    // With four warps per row this branch is uniform across the whole CTA.
+    if (row < 0 || count <= 1) { return; }
+    int const idx = head * rows + row;
+    int const stride = rows * heads;
     float const l0 = lane < count ? __ldg(lse + idx + lane * stride) : -INFINITY;
     float const l1 = lane + 32 < count ? __ldg(lse + idx + (lane + 32) * stride) : -INFINITY;
     static_assert(MaxSplits == 64 || (MaxSplits == 128 && HeadDim == 256 && WarpsPerRow == 1));
@@ -322,7 +336,7 @@ __global__ void combine_small_mtp5(float4 const* partial, float const* lse, uint
             acc.w += v.w;
         }
     }
-    output[(row * heads + (HeadDim == 256 ? head : idx / rows)) * (HeadDim / 4) + col] =
+    output[(row * heads + head) * (HeadDim / 4) + col] =
         make_uint2(mtp5_pack_bf16(acc.x, acc.y), mtp5_pack_bf16(acc.z, acc.w));
 }
 } // namespace flash
@@ -380,7 +394,7 @@ void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool en
                 flash::combine_bf16_mtp5_fullrow<<<params.total_q * 16, 64, 0, stream>>>(
                     static_cast<float4 const*>(params.oaccum_ptr), static_cast<float const*>(params.softmax_lseaccum_ptr),
                     static_cast<uint2*>(params.o_ptr), static_cast<float*>(params.softmax_lse_ptr),
-                    params.total_q, params.num_splits_dynamic_ptr, params.tile_count_semaphore);
+                    params.total_q, params.num_splits_dynamic_ptr, params.tile_count_semaphore, params.cu_seqlens_q);
                 CHECK_CUDA_KERNEL_LAUNCH();
                 return;
             }
@@ -393,7 +407,8 @@ void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool en
                     <<<dim3(params.total_q * params.h, 2), W * 32, 0, stream>>>(
                         static_cast<float4 const*>(params.oaccum_ptr), static_cast<float const*>(params.softmax_lseaccum_ptr),
                         static_cast<uint2*>(params.o_ptr), static_cast<float*>(params.softmax_lse_ptr),
-                        params.total_q, params.h, params.num_splits, params.num_splits_dynamic_ptr, params.tile_count_semaphore);
+                        params.total_q, params.h, params.num_splits, params.num_splits_dynamic_ptr,
+                        params.tile_count_semaphore, params.cu_seqlens_q);
             };
             if (params.b == 1) { launch(Int<4>{}, Int<64>{}); }
             else if (params.num_splits <= 64) { launch(Int<1>{}, Int<64>{}); }
@@ -410,7 +425,8 @@ void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool en
             flash::combine_large_fp8_mtp5<warps><<<params.total_q * 32 / warps, warps * 32, 0, stream>>>(
                 static_cast<float4 const*>(params.oaccum_ptr), static_cast<float const*>(params.softmax_lseaccum_ptr),
                 static_cast<uint2*>(params.o_ptr), static_cast<float*>(params.softmax_lse_ptr),
-                params.total_q, params.num_splits, params.num_splits_dynamic_ptr, params.tile_count_semaphore);
+                params.total_q, params.num_splits, params.num_splits_dynamic_ptr,
+                params.tile_count_semaphore, params.cu_seqlens_q);
             CHECK_CUDA_KERNEL_LAUNCH();
             return;
         }
@@ -423,7 +439,8 @@ void run_mha_fwd_combine_(Flash_fwd_params &params, hggcStream_t stream, bool en
                 flash::combine_small_mtp5<W, W == 4 ? 16 : 8><<<params.total_q * params.h * W / 4, 128, 0, stream>>>(
                     static_cast<float4 const*>(params.oaccum_ptr), static_cast<float const*>(params.softmax_lseaccum_ptr),
                     static_cast<uint2*>(params.o_ptr), static_cast<float*>(params.softmax_lse_ptr),
-                    params.total_q, params.h, params.num_splits, params.num_splits_dynamic_ptr, params.tile_count_semaphore);
+                    params.total_q, params.h, params.num_splits, params.num_splits_dynamic_ptr,
+                    params.tile_count_semaphore, params.cu_seqlens_q);
                 CHECK_CUDA_KERNEL_LAUNCH();
             };
             if (params.b == 1) { launch(Int<4>{}); } else { launch(Int<1>{}); }

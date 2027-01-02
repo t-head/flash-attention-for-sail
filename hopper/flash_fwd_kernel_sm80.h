@@ -191,8 +191,10 @@ public:
     CUTLASS_DEVICE
     static SeqlenInfo_t get_seqlen_info(int bidb, Params const& params, TileScheduler const& scheduler) {
         if constexpr (CollectiveMainloop::TinyMtp5 || CollectiveMainloop::StaticBf16Mtp5) {
-            // The dispatch requires five packed queries per request.
-            return SeqlenInfo_t{bidb * 5, 5, scheduler.seqlen_k};
+            // The Q buffer can include unused capacity after the last live row.
+            int const begin = __ldg(params.mainloop.cu_seqlens_q + bidb);
+            int const end = __ldg(params.mainloop.cu_seqlens_q + bidb + 1);
+            return SeqlenInfo_t{begin, end - begin, scheduler.seqlen_k};
         } else {
             return SeqlenInfo_t{
                 bidb,

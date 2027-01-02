@@ -312,7 +312,9 @@ struct CollectiveEpilogueFwd {
                 static_assert(NumEpilogueThreads == 160 && QsaConfig::Group == 16);
                 int const rows = get<0>(params.shape_O);
                 int const lane = thread_idx % 32;
-                int const base = (split_idx * 32 + bidh * 16 + lane / 4) * rows + bidb * 5 + thread_idx / 32;
+                int const token = __ldg(params.cu_seqlens + bidb) + thread_idx / 32;
+                if (token >= __ldg(params.cu_seqlens + bidb + 1)) { return; }
+                int const base = (split_idx * 32 + bidh * 16 + lane / 4) * rows + token;
                 auto rc = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
                 auto* dst = reinterpret_cast<float2*>(params.ptr_O_partial);
                 if (lane % 4 == 0) {
@@ -464,8 +466,8 @@ struct CollectiveEpilogueFwd {
 
         flash::SeqlenInfo<Varlen, kBlockM> seqlen_info{bidb, size<0>(params.shape_O), params.cu_seqlens, params.seqused};
         bool is_varlen = Varlen && params.cu_seqlens;
-        int offset_o = SingleTileMtp5 ? bidb * 5 : seqlen_info.offset;
-        int seqlen_o = SingleTileMtp5 ? 5 : seqlen_info.seqlen;
+        int offset_o = seqlen_info.offset;
+        int seqlen_o = seqlen_info.seqlen;
         int warp_group_idx = __shfl_sync(0xFFFFFFFF, thread_idx / cutlass::NumThreadsPerWarpGroup, 0);
 
         // Step 2: Write LSE from rmem -> gmem
@@ -532,7 +534,7 @@ struct CollectiveEpilogueFwd {
                 } else if constexpr (SingleTileMtp5) {
                     // Same (head, token) ownership as the direct FP32 store.
                     static_assert(Mtp5Direct && NumEpilogueThreads == 160 && QsaConfig::Group == 16);
-                    if (thread_idx % 4 == 0) {
+                    if (thread_idx % 4 == 0 && thread_idx / 32 < seqlen_o) {
                         #pragma unroll
                         for (int m = 0; m < 2; ++m) {
                             int const head = (thread_idx % 32) / 4 + m * 8;
@@ -660,6 +662,7 @@ struct CollectiveEpilogueFwd {
                         // One warp owns the 16 heads of one token. FP32
                         // partials are contiguous and aligned for float4.
                         static_assert(kHeadDimV == 128 && NumEpilogueThreads == 160 && QsaConfig::Group == 16);
+                        if (thread_idx / 32 >= seqlen_o) { return; }
                         auto rc = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
                         #pragma unroll
                         for (int m = 0; m < 2; ++m) {

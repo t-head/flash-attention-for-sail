@@ -1013,13 +1013,6 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
         if (params.mtp_block_m) {
             if constexpr (Is_FP8) {
                 if constexpr (Split) {
-                    // Long FP8 scans with many independent requests benefit
-                    // from prefetching the next tile's randomly paged KV.
-                    if (params.mtp_block_m == 80 && params.num_sm == 39 && params.h_k == 2
-                        && params.b >= 256 && params.seqlen_k >= 65536
-                        && int64_t(params.b) * params.seqlen_k >= 32 * 1024 * 1024) {
-                        return launch_mtp(Int<80>{}, flash::Fp8Mtp5PrefetchConfig{});
-                    }
                     if (int const waves = small_mtp5_waves(params)) {
                         if (params.b <= 3 && params.seqlen_k <= 131072 && params.num_splits == small_mtp5_budget(1)
                             && !params.skip_scheduler_metadata_computation
@@ -1031,7 +1024,9 @@ void run_mha_fwd_(Flash_fwd_params &params, hggcStream_t stream) {
                         return launch_mtp(Int<80>{}, flash::Mtp5SmallConfig{});
                     }
                 }
-                if (params.mtp_block_m == 80) { return launch_mtp(Int<80>{}, flash::QsaConfig{}); }
+                // Even short M80 scans can lose small contributions between
+                // opposing PV tiles. Accumulate every tile in FP32.
+                if (params.mtp_block_m == 80) { return launch_mtp(Int<80>{}, flash::Fp8Mtp5PrefetchConfig{}); }
                 return launch_mtp(Int<64>{}, flash::QsaConfig{});
             } else {
                 if constexpr (Split) {

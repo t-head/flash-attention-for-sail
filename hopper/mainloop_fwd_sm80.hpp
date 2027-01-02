@@ -2398,7 +2398,8 @@ struct CollectiveMainloopFwdSm80 {
                 using AiuQ = cute::PPU0015_AIU_LOAD<cute::Int<16 * 64 * 16>, Element, false, 16, 64>;
                 cute::AiuDesc desc;
                 desc.init(nullptr, 16, kHeadDim, get<0, 0>(params.stride_Q_packed));
-                auto const* src = &mQ(make_coord(0, warp_idx), _0{});
+                // Masked warps may reuse row zero. Only live warps store results.
+                auto const* src = &mQ(make_coord(0, warp_idx < seqlen_q ? warp_idx : 0), _0{});
                 auto* dst = cute::raw_pointer_cast(sQ.data()) + warp_idx * 16 * 64;
                 #pragma unroll
                 for (int band = 0; band < kHeadDim / 64; ++band) {
@@ -2412,13 +2413,14 @@ struct CollectiveMainloopFwdSm80 {
                 // single token, with eight lanes per 128-byte head.
                 static_assert(kNWarps == 5 && kHeadDim == 128 && sizeof(Element) == 1);
                 int const token = thread_idx / 32;
+                int const src_token = token < seqlen_q ? token : 0;
                 int const col = (thread_idx % 8) * 16;
                 using Vec = cute::uint128_t;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     int const head = (thread_idx % 32) / 8 + i * 4;
                     PPU_CP_ASYNC_CACHEALWAYS<Vec>::copy(
-                        *reinterpret_cast<Vec const*>(&mQ(make_coord(head, token), col)),
+                        *reinterpret_cast<Vec const*>(&mQ(make_coord(head, src_token), col)),
                         *reinterpret_cast<Vec*>(&sQ(token * 16 + head, col)));
                 }
             } else

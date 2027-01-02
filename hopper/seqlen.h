@@ -97,7 +97,7 @@ struct SeqlenInfoQKNewK {
 #endif // FA3_HLLM_BUILD
 
 #if defined(USE_PPU) && !defined(FA3_HLLM_BUILD)
-    // Packed fixed-length queries with paged KV, no left padding or append.
+    // Packed queries with paged KV, no left padding or append.
     CUTLASS_DEVICE
     SeqlenInfoQKNewK(int q_offset, int q_len, int k_len)
         : leftpad_k(0), offset_q(q_offset), offset_k(0), offset_k_new(0),

@@ -1666,7 +1666,7 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     if (params.is_qsa) { params.use_kblockm_16 = params.h / params.h_k <= 16; }
 #if USE_AIU && defined(FLASHATTENTION_DISABLE_SM90) && !defined(FA3_HLLM_BUILD) \
     && !defined(FLASHATTENTION_DISABLE_PACKGQA) && !defined(FLASHATTENTION_DISABLE_VARLEN)
-    // Uniform non-causal verification. Five GQA16 queries fill M80 exactly.
+    // Non-causal verification. Up to five GQA16 queries fit in one M80 tile.
     if (params.arch == 89 && paged_KV && page_size % 16 == 0 && !params.is_qsa
         && params.cu_seqlens_q && params.seqused_k && !params.seqused_q && !params.leftpad_k
         && !params.knew_ptr && !params.is_causal && !params.is_local && !params.softcap
@@ -2367,10 +2367,15 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #ifdef USE_PPU
             // Both BF16 M80 paths read a 16-head Q slab per warp. The
             // AIU descriptor needs an aligned, representable byte pitch.
-            if ((bf16_mtp5_single_wave(params) || bf16_mtp5_wave_budget(params))
+            bool const misaligned_bf16_q = (bf16_mtp5_single_wave(params) || bf16_mtp5_wave_budget(params))
                 && (reinterpret_cast<uintptr_t>(params.q_ptr) % 16 || params.q_row_stride % 8
                     || params.q_head_stride % 8 || params.q_head_stride < 256
-                    || params.q_head_stride > std::numeric_limits<int>::max() / 2)) {
+                    || params.q_head_stride > std::numeric_limits<int>::max() / 2);
+            // FP8 M80 copies 16 bytes at a time, including from strided Q views.
+            bool const misaligned_fp8_q = params.mtp_block_m == 80 && params.is_e4m3
+                && (reinterpret_cast<uintptr_t>(params.q_ptr) % 16 || params.q_row_stride % 16
+                    || params.q_head_stride % 16);
+            if (misaligned_bf16_q || misaligned_fp8_q) {
                 q = q.clone(at::MemoryFormat::Contiguous);
                 params.q_ptr = q.data_ptr();
                 params.q_row_stride = q.stride(-3);

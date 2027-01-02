@@ -248,10 +248,57 @@ class TestPpuDecodeNumSplitsDevice(unittest.TestCase):
                                                lens.float().log()[:, None, None].expand(b, 5, 32),
                                                rtol=0, atol=0.001)
 
-    def test_fp8_mtp5_partial_rows(self):
+    def test_mtp5_padded_query_offsets_and_alignment(self):
         if (torch.cuda.get_device_capability() != (8, 9)
                 or torch.cuda.get_device_properties(0).multi_processor_count != 39):
-            self.skipTest("Requires the 39-CU SM89 split plan")
+            self.skipTest("Requires 39-CU SM89")
+        # The first request has three queries, the rest have five. Two
+        # padding rows at the end keep Q's capacity at exactly 5 * batch.
+        # Cover the tiny kernels and both larger-batch combine paths.
+        for b, d, offset, head_pad, row_pad in [
+            (2, 256, 0, 0, 0), (96, 256, 0, 0, 0), (256, 128, 0, 0, 0),
+            (2, 128, 0, 0, 0), (2, 128, 1, 0, 0), (2, 128, 0, 1, 0), (2, 128, 0, 0, 1),
+        ]:
+            with self.subTest(batch=b, dim=d, offset=offset, head_pad=head_pad, row_pad=row_pad):
+                dtype, page = (torch.float8_e4m3fn, 16) if d == 128 else (torch.bfloat16, 272)
+                rows, live = b * 5, b * 5 - 2
+                opts = dict(device="cuda", dtype=torch.bfloat16)
+                # V tags the request. Every key selects Q's first element,
+                # so LSE also checks query addressing for each row and head.
+                k = torch.zeros(2, page, 2, d, **opts)
+                k[..., 0] = 1
+                v = torch.ones_like(k)
+                v[1].neg_()
+                scores = (torch.arange(rows * 32, device="cuda").view(rows, 32) % 15 + 1).float()
+                strides = (32 * (d + head_pad) + row_pad, d + head_pad, 1)
+                buf = torch.zeros(rows * strides[0] + offset, **opts)
+                buf.as_strided((rows, 32, d), strides, offset)[..., 0] = scores
+                q = buf.to(dtype).as_strided((rows, 32, d), strides, offset)
+                cu_q = torch.arange(0, rows + 1, 5, device="cuda", dtype=torch.int32)
+                cu_q[1:] -= 2
+                lens = torch.full((b,), 129, device="cuda", dtype=torch.int32)
+                lens[1] = 65536
+                capacity = 131072 if b == 256 else 65536
+                pages = (capacity + page - 1) // page
+                pt = (torch.arange(b, device="cuda", dtype=torch.int32) % 2)[:, None].expand(b, pages).contiguous()
+                scale = torch.ones(b, 2, device="cuda")
+                descale = dict(q_descale=scale, k_descale=scale, v_descale=scale) if d == 128 else {}
+                out, lse, *_ = fai.flash_attn_with_kvcache(
+                    q=q, k_cache=k.to(dtype), v_cache=v.to(dtype), page_table=pt, cache_seqlens=lens,
+                    cu_seqlens_q=cu_q, max_seqlen_q=5, causal=False, softmax_scale=1., return_softmax_lse=True,
+                    **descale,
+                )
+                req = (torch.arange(live, device="cuda") + 2) // 5
+                expected = (1 - 2 * (req % 2)).float()[:, None, None]
+                torch.testing.assert_close(out[:live].float(), expected.expand_as(out[:live]), rtol=0, atol=0.004)
+                torch.testing.assert_close(lse[:, :live], scores[:live].T + lens[req].float().log(),
+                                           rtol=0, atol=0.001)
+
+    def test_fp8_mtp5_partial_rows(self):
+        if (torch.cuda.get_device_capability() != (8, 9)
+                or torch.cuda.get_device_properties(0).multi_processor_count != 39
+                or os.getenv("FLASH_ATTENTION_DISABLE_SPLIT", "FALSE") == "TRUE"):
+            self.skipTest("Requires SplitKV on 39-CU SM89")
         # All requests have 1024 tiles, with distinct tails and V scales.
         # B=1 launches 58 splits but only 57 contain data.
         dt = torch.float8_e4m3fn
@@ -322,6 +369,34 @@ class TestPpuDecodeNumSplitsDevice(unittest.TestCase):
             torch.testing.assert_close(actual, expected[:, None, None, None].expand_as(actual), atol=0.004, rtol=0)
             torch.testing.assert_close(lse.T.reshape(b, 5, 32), lens.float().log()[:, None, None].expand(b, 5, 32),
                                        atol=0.001, rtol=0)
+
+    def test_fp8_mtp5_unsplit_pv(self):
+        if torch.cuda.get_device_capability() != (8, 9):
+            self.skipTest("Requires SM89")
+        # Many independent KV heads select the unsplit M80 path. Opposite
+        # end tiles cancel, leaving only the small interior values.
+        for b, length in [(32, 2048), (1024, 65536)]:
+            with self.subTest(batch=b, length=length):
+                dt = torch.float8_e4m3fn
+                q = torch.zeros(b * 5, 32, 128, device="cuda", dtype=dt)
+                k = torch.zeros(3, 16, 2, 128, device="cuda", dtype=dt)
+                v = torch.ones_like(k, dtype=torch.bfloat16)
+                v[0].fill_(-128)
+                v[2].fill_(128)
+                pt = torch.ones(b, length // 16, device="cuda", dtype=torch.int32)
+                pt[0, :8] = 0
+                pt[0, -8:] = 2
+                lens = torch.full((b,), 128, device="cuda", dtype=torch.int32)
+                lens[0] = length
+                scale = torch.ones(b, 2, device="cuda")
+                out, lse, *_ = fai.flash_attn_with_kvcache(
+                    q=q, k_cache=k, v_cache=v.to(dt), page_table=pt, cache_seqlens=lens,
+                    cu_seqlens_q=torch.arange(0, b * 5 + 1, 5, device="cuda", dtype=torch.int32),
+                    max_seqlen_q=5, causal=False, return_softmax_lse=True,
+                    q_descale=scale, k_descale=scale, v_descale=scale,
+                )
+                torch.testing.assert_close(out[:5], torch.full_like(out[:5], 1 - 256 / length), rtol=0, atol=0.004)
+                torch.testing.assert_close(lse[:, :5], torch.full_like(lse[:, :5], math.log(length)), rtol=0, atol=0.001)
 
     def test_fp8_mtp5_rescale_and_page_tail(self):
         if torch.cuda.get_device_capability() != (8, 9):
