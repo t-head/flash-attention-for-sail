@@ -65,7 +65,11 @@ struct PagedKVManager {
         && QsaConfig::CacheKVInL1 && (QsaConfig::RowBytes == 64 || QsaConfig::RowBytes == 128) && kBlockN == 32 && (NumThreads == 128 || NumThreads == 256);
     static_assert(!QsaConfig::NativeK || (Is_QSA && QsaConfig::Stages == 1
         && QsaConfig::RowBytes == 128
+#ifdef FLASHATTENTION_QSA_FAST_TU
+        && ((NumThreads == 32 && kBlockN == 16) || ((NumThreads == 64 || NumThreads == 128) && (kBlockN == 16 || kBlockN == 32)))
+#else
         && ((NumThreads == 32 && kBlockN == 16) || (NumThreads == 64 && (kBlockN == 16 || kBlockN == 32)))
+#endif
         && kHeadDim == 256 && kGmemElemsPerLoad == 8
         && std::is_same_v<Element, cutlass::bfloat16_t>));
 #endif
@@ -122,16 +126,33 @@ struct PagedKVManager {
     // Native K and V use the same swizzled tile. Each lane copies 16 bytes.
     CUTLASS_DEVICE uint32_t native_kv_copy_base() const {
         if constexpr (QsaConfig::NativeK) {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+            uint32_t const lane = NumThreads >= 64 ? (uint32_t(thread_idx) & 31u) : uint32_t(thread_idx);
+            uint32_t const b = (lane & 6u) * uint32_t(kBlockN * 8)
+#else
             uint32_t const lane = NumThreads == 64 ? (uint32_t(thread_idx) & 31u) : uint32_t(thread_idx);
             return (lane & 6u) * uint32_t(kBlockN * 8)
+#endif
                 | ((((lane >> 3) + (lane & 2u) + ((lane >> 2) & 1u)) & 3u) << 4)
                 | ((lane & 1u) << 3);
+#ifdef FLASHATTENTION_QSA_FAST_TU
+            if constexpr (NumThreads == 128) {
+                uint32_t const warp = uint32_t(thread_idx) >> 5;
+                return (b ^ ((warp & 1u) << 3)) + (warp << 6);
+            }
+            return b;
+#endif
         } else {
             return 0u;
         }
     }
 
     CUTLASS_DEVICE uint32_t native_kv_copy_offset(uint32_t base, int row, int column) const {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+        if constexpr (NumThreads == 128) {
+            return base + uint32_t(row * (NumThreads * 2) + column * kBlockN * 64);
+        }
+#endif
         uint32_t const packet = NumThreads == 64 ? uint32_t(thread_idx / 32 + row * 2) : uint32_t(row);
         return (base ^ ((packet & 1u) << 3)) + (packet << 6) + uint32_t(column * kBlockN * 64);
     }
@@ -669,15 +690,29 @@ struct PagedKVManager {
         Tensor cK = cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{});
         Tensor tKcK = gmem_thr_copy_kv.partition_S(cK);
         Tensor t0KcK = gmem_thr0_copy_kv.partition_S(cK);
+#if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+        int qsa_base_n_lim = __ppu_read_firstlane(n_block * kBlockN);
+        asm volatile("" : "+s"(qsa_base_n_lim));
+        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
+            ? seqlen_k - qsa_base_n_lim
+            : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#else
         int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
             ? seqlen_k - n_block * kBlockN
             : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#endif
         #pragma unroll
         for (int m = 0; m < size(tokens); ++m) {
             bool const should_load = EvenN
                 ? (!Seqlenk_mask || get<0>(t0KcK(_0{}, m, _0{})) < seqlenk_row_limit)
                 : get<0>(t0KcK(_0{}, m, _0{})) < seqlenk_row_limit;
+#if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+            int qsa_base_n = __ppu_read_firstlane(n_block * kBlockN);
+            asm volatile("" : "+s"(qsa_base_n));
+            int const row_idx = qsa_base_n + get<0>(tKcK(_0{}, m, _0{}));
+#else
             int const row_idx = n_block * kBlockN + get<0>(tKcK(_0{}, m, _0{}));
+#endif
             if constexpr (QsaConfig::RowBytes == 512) {
                 static_assert(kGmemThreadsPerRow == 32);
                 tokens(m) = __ppu_read_firstlane(should_load)
@@ -793,9 +828,17 @@ struct PagedKVManager {
 
         // We want to use the row indices of thread0 to compare, since that is known at compile time.
         // So we subtract the limit by the first row index of this thread (get<0>(tKcK(_0{}, _0{}, _0{})))
+#if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+        int qsa_base_n_lim = __ppu_read_firstlane(n_block * kBlockN);
+        asm volatile("" : "+s"(qsa_base_n_lim));
+        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
+            ? seqlen_k - qsa_base_n_lim
+            : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#else
         int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
             ? seqlen_k - n_block * kBlockN
             : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#endif
         #pragma unroll
         for (int m = 0; m < size<1>(tKsK); ++m) {
             bool const should_load = EvenN
@@ -806,7 +849,13 @@ struct PagedKVManager {
             bool token_valid = true;
 #endif
             if constexpr (QsaConfig::DirectIndex) {
+#if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+                int qsa_base_n = __ppu_read_firstlane(n_block * kBlockN);
+                asm volatile("" : "+s"(qsa_base_n));
+                int const row_idx = qsa_base_n + get<0>(tKcK(_0{}, m, _0{}));
+#else
                 int const row_idx = n_block * kBlockN + get<0>(tKcK(_0{}, m, _0{}));
+#endif
                 int token;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
                 if constexpr (PrefetchedTokens) {
@@ -842,9 +891,17 @@ struct PagedKVManager {
 #else
             bool const qsa_valid = !Is_QSA || k_ptr != nullptr;
 #endif
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if !(defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100)
             if constexpr (Is_QSA && !QsaConfig::RowBytes) {
                 if (!qsa_valid) { continue; }
             }
+#endif
+#else
+            if constexpr (Is_QSA && !QsaConfig::RowBytes) {
+                if (!qsa_valid) { continue; }
+            }
+#endif
             Tensor mK_paged_cur = make_tensor(make_gmem_ptr(k_ptr), Shape<Int<kHeadDim>>{});
             Tensor mK_paged_cur_copy = cute::tiled_divide(mK_paged_cur, Shape<Int<kGmemElemsPerLoad>>{});
             if (QsaConfig::RowBytes || should_load) {
@@ -873,11 +930,28 @@ struct PagedKVManager {
                         // Offset within the native K tile; preserve the tensor's base.
                         uint32_t const offset = native_kv_copy_offset(qsa_native_k_base, m, k);
                         auto dst = make_tensor(make_smem_ptr(&sK(_0{}, _0{})) + offset, Shape<_8>{});
+#ifdef FLASHATTENTION_QSA_FAST_TU
+                        if constexpr (ValidatedUnion && EvenN && QsaConfig::CacheKVInL1) {
+                            using Atom = cute::Copy_Atom<cute::PPU_CP_ASYNC_CACHEALWAYS<cute::uint128_t>, Element>;
+                            cute::copy(Atom{}, mK_paged_cur_copy(_, ki), dst);
+                        } else {
+                            cute::copy(gmem_tiled_copy_kv.with(QsaConfig::RowBytes ? should_load && qsa_valid : tKpK(_0{}, k)), mK_paged_cur_copy(_, ki), dst);
+                        }
+#else
                         cute::copy(gmem_tiled_copy_kv.with(QsaConfig::RowBytes ? should_load && qsa_valid : tKpK(_0{}, k)), mK_paged_cur_copy(_, ki), dst);
+#endif
                     } else
 #endif
                     {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+                    cute::copy(gmem_tiled_copy_kv.with(QsaConfig::RowBytes ? should_load && qsa_valid : (tKpK(_0{}, k) && qsa_valid)), mK_paged_cur_copy(_, ki), tKsK(_, m, k));
+#else
                     cute::copy(gmem_tiled_copy_kv.with(QsaConfig::RowBytes ? should_load && qsa_valid : tKpK(_0{}, k)), mK_paged_cur_copy(_, ki), tKsK(_, m, k));
+#endif
+#else
+                    cute::copy(gmem_tiled_copy_kv.with(QsaConfig::RowBytes ? should_load && qsa_valid : tKpK(_0{}, k)), mK_paged_cur_copy(_, ki), tKsK(_, m, k));
+#endif
                     }
                 }
             }  // Don't need to clear out the rest of the smem since we'll mask out the scores anyway
@@ -979,7 +1053,11 @@ struct PagedKVManager {
 
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
         static constexpr bool NativeV = QsaConfig::NativeK && QsaConfig::TsmKV;
+#ifdef FLASHATTENTION_QSA_FAST_TU
+        static_assert(!NativeV || ((NumThreads == 64 || NumThreads == 128) && kBlockN == 32 && kHeadDimV == 256));
+#else
         static_assert(!NativeV || (NumThreads == 64 && kBlockN == 32 && kHeadDimV == 256));
+#endif
         uint32_t const native_base = NativeV ? native_kv_copy_base() : 0u;
 #endif
         int const seqlenk_row_limit = seqlen_k - n_block * kBlockN - get<0>(tVcV(_0{}, _0{}, _0{}));
@@ -994,7 +1072,13 @@ struct PagedKVManager {
             if constexpr (QsaVIndexWindow) {
                 if (EvenN || m < size<1>(tVsV) - 1 || get<0>(tVcV(_0{}, m, _0{})) < kBlockN) {
                     bool const should_load = !Seqlenk_mask || get<0>(t0VcV(_0{}, m, _0{})) < seqlenk_row_limit;
+#if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+                    int qsa_base_n = __ppu_read_firstlane(n_block * kBlockN);
+                    asm volatile("" : "+s"(qsa_base_n));
+                    int const row_idx = qsa_base_n + get<0>(tVcV(_0{}, m, _0{}));
+#else
                     int const row_idx = n_block * kBlockN + get<0>(tVcV(_0{}, m, _0{}));
+#endif
                     if constexpr (QsaConfig::RowBytes == 512) {
                         static_assert(kGmemThreadsPerRow == 32);
                         return __ppu_read_firstlane(should_load)
@@ -1038,7 +1122,13 @@ struct PagedKVManager {
                     } else
 #endif
                     {
+#if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
+                        int qsa_base_n = __ppu_read_firstlane(n_block * kBlockN);
+                        asm volatile("" : "+s"(qsa_base_n));
+                        int const row_idx = qsa_base_n + get<0>(tVcV(_0{}, m, _0{}));
+#else
                         int const row_idx = n_block * kBlockN + get<0>(tVcV(_0{}, m, _0{}));
+#endif
                         if constexpr (QsaConfig::RowBytes == 512) {
                             static_assert(kGmemThreadsPerRow == 32);
                             token = __ppu_read_firstlane(should_load)
@@ -1091,7 +1181,16 @@ struct PagedKVManager {
                     } else if constexpr (NativeV) {
                         uint32_t const offset = native_kv_copy_offset(native_base, m, k);
                         auto dst = make_tensor(make_smem_ptr(&sV(_0{}, _0{})) + offset, Shape<_8>{});
+#ifdef FLASHATTENTION_QSA_FAST_TU
+                        if constexpr (ValidatedUnion && EvenN && QsaConfig::CacheKVInL1) {
+                            using Atom = cute::Copy_Atom<cute::PPU_CP_ASYNC_CACHEALWAYS<cute::uint128_t>, Element>;
+                            cute::copy(Atom{}, mV_paged_cur_copy(_, ki), dst);
+                        } else {
+                            cute::copy(gmem_tiled_copy_kv.with(should_load && qsa_valid), mV_paged_cur_copy(_, ki), dst);
+                        }
+#else
                         cute::copy(gmem_tiled_copy_kv.with(should_load && qsa_valid), mV_paged_cur_copy(_, ki), dst);
+#endif
                     } else
 #endif
                     {

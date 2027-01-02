@@ -114,14 +114,39 @@ struct Fp8Group4PrefixM64 : flash::QsaConfig {
 };
 #endif
 
-template <typename Config>
+struct Sm80GroupPrefix : flash::QsaConfig {
+    using Element = cutlass::bfloat16_t;
+    static constexpr int PageBlock = 16;
+    static constexpr int M = 64, N = 32, Warps = 4, Stages = 1, RowBytes = 128, PrefetchB = 2;
+    static constexpr bool CacheKVInL1 = true;
+    static constexpr bool DirectIndex = true, SingleTile = true, GroupPrefix = true;
+    static constexpr bool QRegs = true, TsmQ = false, TsmKV = true, NativeK = true;
+    static constexpr bool AdaptiveVWait = false, ReuseTokenIndices = true;
+};
+
+struct Sm80UnionCausal : flash::QsaConfig {
+    static constexpr int M = 64, N = 32, Warps = 4, Stages = 1, PrefetchB = 2;
+    static constexpr bool QRegs = true, SingleTile = true, Bitmask = true;
+};
+
+void launch_sm80_masked(Flash_fwd_params& p, hggcStream_t stream) {
+    run_flash_fwd<80, 256, 256, 1, cutlass::bfloat16_t, cutlass::bfloat16_t,
+        true, false, false, true, false, false, 16, false, false,
+        true, false, false, false, false, false, false, Sm80UnionCausal, false>(p, stream);
+}
+
+template <typename Config, int Arch = 89>
 void launch_micro_impl(Flash_fwd_params& p, hggcStream_t stream) {
-    run_flash_fwd<89, 256, 256, 1, typename Config::Element, cutlass::bfloat16_t,
+    run_flash_fwd<Arch, 256, 256, 1, typename Config::Element, cutlass::bfloat16_t,
         false, false, false, true, true, false, Config::PageBlock, false, false,
         true, false, false, false, false, false, true, Config>(p, stream);
 }
 
 void launch_micro(Flash_fwd_params& p, hggcStream_t stream) {
+    if (p.arch == 80) {
+        launch_micro_impl<Sm80GroupPrefix, 80>(p, stream);
+        return;
+    }
 #ifdef FLASHATTENTION_QSA_FP8
     if (p.is_e4m3) {
         launch_micro_impl<Fp8Group4PrefixM64>(p, stream);

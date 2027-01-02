@@ -445,6 +445,11 @@ template<bool A_in_regs=false, bool B_in_regs=false, bool SwapAB=false,
 #ifdef USE_PPU
          bool PrefetchAB=false, bool Serpentine=PrefetchAB,
 #endif
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+         bool HookBeforePrefetchB=false,
+#endif
+#endif
          typename Tensor0, typename Tensor1,
          typename Tensor2, typename Tensor3, typename Tensor4,
          typename TiledMma, typename TiledCopyA, typename TiledCopyB,
@@ -473,6 +478,14 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
         if constexpr (PrefetchB == 2) {
             cute::copy(smem_tiled_copy_B, tCsB(_, _, _0{}), tCrB_copy_view(_, _, _0{}));
+#ifdef FLASHATTENTION_QSA_FAST_TU
+            if constexpr (HookBeforePrefetchB && !std::is_same_v<Hook, std::nullptr_t>) {
+                if constexpr (!std::is_invocable_v<Hook, int, int>) {
+                    fn();
+                    __ppu_sched_bound();
+                }
+            }
+#endif
         }
 #endif
         if constexpr (PrefetchAB) {
@@ -504,7 +517,17 @@ CUTLASS_DEVICE void gemm_sm80(Tensor0 &acc, Tensor1 &tCrA, Tensor2 &tCrB, Tensor
             }
             if constexpr (!std::is_same_v<Hook, std::nullptr_t>) {
                 if constexpr (std::is_invocable_v<Hook, int, int>) { fn(i, int(size<2>(tCrA))); }
+#ifdef FLASHATTENTION_QSA_FAST_TU
+                else if (i == 0) {
+#if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
+                    if constexpr (!(PrefetchB == 2 && HookBeforePrefetchB)) { fn(); }
+#else
+                    fn();
+#endif
+                }
+#else
                 else if (i == 0) { fn(); }
+#endif
             }
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             if constexpr (PrefetchB == 2) { __ppu_sched_bound(); }
@@ -601,6 +624,47 @@ CUTLASS_DEVICE void gemm_sm80_kv_paged_aiu(Tensor0 &acc, Tensor1 &tCrA, Tensor2 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if defined(USE_PPU) && defined(FLASHATTENTION_QSA_FAST_TU)
+// Batched chunk PV for SM80 GroupPrefix: issues Chunk back-to-back TSM loads
+// then Chunk back-to-back MMAs, avoiding 1-for-1 tsm.ld<->v.mma contention and WAR stalls.
+template<int Chunk, bool BoundAfterMma = false, typename Tensor0, typename Tensor1, typename Tensor2, typename Tensor3,
+         typename TiledMma, typename TiledCopy, typename ThrCopy>
+CUTLASS_DEVICE void gemm_rs_sm80_chunk(Tensor0 &acc, Tensor1 &tCrA, Tensor2 const& tCrB_proto, Tensor3 const& tCsB,
+                                       TiledMma tiled_mma, TiledCopy smem_tiled_copy_B,
+                                       ThrCopy smem_thr_copy_B) {
+    CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(acc));
+    CUTE_STATIC_ASSERT_V(size<1>(tCrB_proto) == size<2>(acc));
+    CUTE_STATIC_ASSERT_V(size<2>(tCrA) == size<2>(tCrB_proto));
+    constexpr int kMmaM = decltype(size<1>(acc))::value;
+    constexpr int kMmaN = decltype(size<2>(acc))::value;
+    constexpr int kMmaK = decltype(size<2>(tCrA))::value;
+    static_assert(kMmaM == 1 && (kMmaN % Chunk == 0));
+    constexpr int kChunksPerK = kMmaN / Chunk;
+    using Element = typename Tensor2::value_type;
+    Tensor buf = make_tensor<Element>(make_shape(shape<0>(tCrB_proto), Int<Chunk>{}, _1{}));
+    Tensor buf_copy = smem_thr_copy_B.retile_D(buf);
+    #pragma hggc mmatiestrictly
+    {
+    cute::for_each(cute::make_int_sequence<kMmaK>{}, [&](auto kc) {
+        constexpr int k = decltype(kc)::value;
+        cute::for_each(cute::make_int_sequence<kChunksPerK>{}, [&](auto cc) {
+            constexpr int n0 = decltype(cc)::value * Chunk;
+            cute::for_each(cute::make_int_sequence<Chunk>{}, [&](auto ic) {
+                constexpr int i = decltype(ic)::value;
+                cute::copy(smem_tiled_copy_B, tCsB(_, Int<n0 + i>{}, Int<k>{}), buf_copy(_, Int<i>{}, _0{}));
+            });
+            __ppu_sched_bound();
+            cute::for_each(cute::make_int_sequence<Chunk>{}, [&](auto ic) {
+                constexpr int i = decltype(ic)::value;
+                cute::gemm(tiled_mma, tCrA(_, _0{}, Int<k>{}), buf(_, Int<i>{}, _0{}), acc(_, _0{}, Int<n0 + i>{}));
+            });
+            if constexpr (BoundAfterMma) { __ppu_sched_bound(); }
+        });
+    });
+    }
+}
+
+#endif
 template<
 #ifdef USE_PPU
          bool ColumnStripe=false, bool PrefetchB=false,

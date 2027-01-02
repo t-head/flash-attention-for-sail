@@ -47,7 +47,7 @@ struct QsaUnionWorkspaceLayout {
         , max_set_chunks(std::min(num_chunks, int((32LL << 20) / ((kv_width + set_splits * (kv_width / 32 + 2) + 2 * hash_size) * 4LL))))
         , max_kv_slots(std::max(1, std::min({num_chunks, 256,
               int((256LL << 20) / (2LL * kv_width * p.h_k * (p.is_e4m3 ? 256LL : 512LL)))})))
-        , max_priv_rows(!p.is_e4m3 && p.total_q <= (128LL << 20) / (p.h * 516LL)
+        , max_priv_rows(!p.is_e4m3 && p.arch != 80 && p.total_q <= (128LL << 20) / (p.h * 516LL)
               && int64_t(p.total_q) * (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) * 4 <= (64LL << 20) ? p.total_q : 0)
         , private_width(max_priv_rows > 0 ? (((p.seqlen_k * 3 + 9) / 10 + 63) / 64 * 64) : 0)
         , valid_offset(0)
