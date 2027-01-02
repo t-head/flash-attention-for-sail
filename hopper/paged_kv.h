@@ -690,13 +690,17 @@ struct PagedKVManager {
         Tensor cK = cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{});
         Tensor tKcK = gmem_thr_copy_kv.partition_S(cK);
         Tensor t0KcK = gmem_thr0_copy_kv.partition_S(cK);
-        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
 #if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
-            ? ([&]{ int bn = __ppu_read_firstlane(n_block * kBlockN); asm volatile("" : "+s"(bn)); return seqlen_k - bn; }())
-#else
-            ? seqlen_k - n_block * kBlockN
-#endif
+        int qsa_base_n_lim = __ppu_read_firstlane(n_block * kBlockN);
+        asm volatile("" : "+s"(qsa_base_n_lim));
+        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
+            ? seqlen_k - qsa_base_n_lim
             : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#else
+        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
+            ? seqlen_k - n_block * kBlockN
+            : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#endif
         #pragma unroll
         for (int m = 0; m < size(tokens); ++m) {
             bool const should_load = EvenN
@@ -824,13 +828,17 @@ struct PagedKVManager {
 
         // We want to use the row indices of thread0 to compare, since that is known at compile time.
         // So we subtract the limit by the first row index of this thread (get<0>(tKcK(_0{}, _0{}, _0{})))
-        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
 #if defined(FLASHATTENTION_QSA_FAST_TU) && defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
-            ? ([&]{ int bn = __ppu_read_firstlane(n_block * kBlockN); asm volatile("" : "+s"(bn)); return seqlen_k - bn; }())
-#else
-            ? seqlen_k - n_block * kBlockN
-#endif
+        int qsa_base_n_lim = __ppu_read_firstlane(n_block * kBlockN);
+        asm volatile("" : "+s"(qsa_base_n_lim));
+        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
+            ? seqlen_k - qsa_base_n_lim
             : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#else
+        int const seqlenk_row_limit = -int(get<0>(tKcK(_0{}, _0{}, _0{}))) + (EvenN
+            ? seqlen_k - n_block * kBlockN
+            : (!Seqlenk_mask ? kBlockN : std::min(seqlen_k - n_block * kBlockN, kBlockN)));
+#endif
         #pragma unroll
         for (int m = 0; m < size<1>(tKsK); ++m) {
             bool const should_load = EvenN
