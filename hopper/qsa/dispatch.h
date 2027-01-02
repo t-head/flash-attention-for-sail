@@ -163,7 +163,11 @@ inline bool qsa_sm89_uses_single_tile(Flash_fwd_params const& p) {
 inline bool qsa_sm80_uses_single_tile(Flash_fwd_params const& p) {
 #if defined(USE_PPU) && defined(FLASHATTENTION_DISABLE_SM90)
     return p.arch == 80 && p.b > 0 && qsa_small_decode_2048(p)
+#ifdef FLASHATTENTION_QSA_FAST_TU
+        && p.num_splits > 0 && p.num_splits <= 128 && (!p.seqused_q || p.qsa_any_fallback_ptr)
+#else
         && p.num_splits > 0 && p.num_splits <= 128 && !p.seqused_q
+#endif
         && p.k_row_stride == p.v_row_stride
         && ((p.h == 64 && p.h_k == 4 && p.k_row_stride == 1024)
             || (p.h == 32 && p.h_k == 2 && p.k_row_stride == 512)

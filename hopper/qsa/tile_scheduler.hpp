@@ -3,7 +3,11 @@
 #include "../tile_scheduler.hpp"
 
 namespace flash {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+template<bool Varlen, bool Split, bool QueryFirst=false, bool FlattenBatch=false, int VParts=1, bool CapFallback=false>
+#else
 template<bool Varlen, bool Split, bool QueryFirst=false, bool FlattenBatch=false, int VParts=1>
+#endif
 class QsaSingleTileScheduler : public SingleTileScheduler<Varlen, Split> {
     using Base = SingleTileScheduler<Varlen, Split>;
 
@@ -25,6 +29,16 @@ public:
     static dim3
     get_grid_shape(Params const& params, int num_sm) {
         if constexpr (FlattenBatch) {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+            if constexpr (Varlen && !Split && CapFallback) {
+                if (params.seqused) {
+                    int const per_head = std::max(1, num_sm / std::max(1, params.num_head));
+                    int const batches = std::min(params.num_batch, per_head * 4);
+                    return {uint32_t(params.num_blocks * VParts) * uint32_t(batches),
+                            uint32_t(params.num_head), 1u};
+                }
+            }
+#endif
             // SM80 uses this scheduler for all QSA, including more than 65535
             // single-query batches. Keep batch out of the limited y/z axes.
             return {uint32_t(params.num_blocks * VParts) * uint32_t(params.num_batch),
@@ -49,6 +63,19 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+        if constexpr (Varlen && !Split && FlattenBatch && CapFallback) {
+            if (params.seqused) {
+                int const blk = int(blockIdx.x / VParts) % params.num_blocks;
+                int batch = int(blockIdx.x / VParts) / params.num_blocks;
+                int const stride = int(gridDim.x) / (params.num_blocks * VParts);
+                while (batch < params.num_batch && blk >= __ldg(params.seqused + batch)) {
+                    batch += stride;
+                }
+                return {blk, int(blockIdx.y), batch < params.num_batch ? batch : -1, 0};
+            }
+        }
+#endif
         if constexpr (Varlen && !Split && QueryFirst && !FlattenBatch) {
             if (params.seqused) {
                 int batch = int(blockIdx.y);
@@ -108,6 +135,18 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_next_work(Params const& params, WorkTileInfo const& previous) const {
+#ifdef FLASHATTENTION_QSA_FAST_TU
+        if constexpr (Varlen && !Split && FlattenBatch && CapFallback) {
+            if (params.seqused) {
+                int const stride = int(gridDim.x) / (params.num_blocks * VParts);
+                int batch = previous.bidb + stride;
+                while (batch < params.num_batch && previous.block_idx >= __ldg(params.seqused + batch)) {
+                    batch += stride;
+                }
+                return {previous.block_idx, previous.bidh, batch < params.num_batch ? batch : -1, 0};
+            }
+        }
+#endif
         if constexpr (Varlen && !Split && QueryFirst && !FlattenBatch) {
             if (params.seqused) {
                 int batch = previous.bidb + int(gridDim.y);
@@ -236,4 +275,23 @@ public:
         return decode_linear(p, linear);
     }
 };
+#ifdef FLASHATTENTION_QSA_FAST_TU
+template<int BlockM, bool Reverse=false, bool NextTileSyncs=false>
+class Sm80RunTileScheduler : public QsaRunTileScheduler<BlockM, Reverse, NextTileSyncs> {
+    using Base = QsaRunTileScheduler<BlockM, Reverse, NextTileSyncs>;
+public:
+    using Base::Base;
+    using typename Base::Params;
+    using typename Base::WorkTileInfo;
+    using typename Base::SharedStorage;
+    static dim3 get_grid_shape(Params const& p, int num_sm) {
+        if (p.tile_count_semaphore) {
+            int64_t const total = int64_t(p.num_blocks + p.num_batch) * p.num_head;
+            int64_t const cap = int64_t(num_sm);
+            return {uint32_t(total < cap ? total : cap), 1, 1};
+        }
+        return {uint32_t(p.num_blocks + p.num_batch), uint32_t(p.num_head), 1};
+    }
+};
+#endif
 }  // namespace flash

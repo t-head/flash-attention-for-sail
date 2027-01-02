@@ -56,6 +56,39 @@ struct PackGQAManager {
                         GmemLayoutAtom{},
                         Layout<Shape<_1, Int<kGmemElemsPerStore>>>{}));  // Val layout, 8 or 16 vals per store
 
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100 && defined(USE_PPU)
+    static constexpr bool kUseComputeOffset = QsaConfig::Bitmask || QsaConfig::GroupPrefix;
+
+    template <int NumThreadsPerRow=kGmemThreadsPerRow, typename Engine, typename Layout, typename TensorC>
+    CUTLASS_DEVICE
+    static auto
+    compute_offset(Tensor<Engine, Layout> const &tensor, TensorC const &tRows,
+                   cutlass::FastDivmod const &qhead_per_khead_divmod, int const thread_idx, int const m_block) {
+        // tensor of shape ((qhead_per_khead, seqlen_q))
+        // Shuffle element offsets rather than raw pointers so the compiler preserves
+        // global address-space provenance and emits vectorized vmem.st.b32x4 / vmem.ld.
+        static constexpr int NumPtrPerThread = cute::ceil_div(CUTE_STATIC_V(cute::size(tRows)), NumThreadsPerRow);
+        Tensor tPrOff = make_tensor<int64_t>(Shape<Int<NumPtrPerThread>>{});
+        #pragma unroll
+        for (int i = 0; i < NumPtrPerThread; ++i) {
+            int const row = i * NumThreads + get<0>(tRows(thread_idx % NumThreadsPerRow));
+            int m_idx, h_idx;
+            if constexpr (Is_QSA && QsaConfig::DirectGroupIndex) {
+                // One QSA CTA handles one query; only rows below group are valid.
+                m_idx = m_block;
+                h_idx = row < qhead_per_khead_divmod.divisor ? row : 0;
+            } else {
+                int const idx = m_block * (Is_QSA ? (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor) : kBlockM) + row;
+                if constexpr (QsaConfig::FixedGroup) { m_idx = idx / QsaConfig::Group; h_idx = idx % QsaConfig::Group; }
+                else { m_idx = qhead_per_khead_divmod.divmod(h_idx, idx); }
+            }
+            tPrOff[i] = static_cast<int64_t>(tensor.layout()(make_coord(make_coord(h_idx, m_idx))));
+        }
+        return tPrOff;
+    }
+#endif
+#endif
     template <int NumThreadsPerRow=kGmemThreadsPerRow, typename Engine, typename Layout, typename TensorC>
     CUTLASS_DEVICE
     static auto
@@ -111,6 +144,42 @@ struct PackGQAManager {
         // We split the work among threads loading the same row of Q, then __shfl_sync the pointers.
         Tensor mQ_0 = mQ(_, _0{});
         Tensor tQcQ_row = tQcQ(_0{}, _, _0{});
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100 && defined(USE_PPU)
+        if constexpr (kUseComputeOffset) {
+            Element const* const q_base = cute::raw_pointer_cast(mQ_0.data());
+            Tensor tPrQOff = compute_offset(mQ_0, tQcQ_row, qhead_per_khead_divmod, thread_idx, m_block);
+            int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
+            #pragma unroll
+            for (int m = 0; m < size<1>(tQsQ); ++m) {
+                int idx = m_block * (Is_QSA ? qhead_per_khead : kBlockM) + get<0>(tQcQ(_0{}, m, _0{}));
+                Element const* q_ptr = q_base + __shfl_sync(0xffffffff, tPrQOff(m / kGmemThreadsPerRow), m % kGmemThreadsPerRow, kGmemThreadsPerRow);
+                if constexpr (Is_QSA && QsaConfig::DirectGroupIndex && QsaConfig::Warps == 1 && QsaConfig::PredicatedQ) {
+                    Tensor mQ_cur = make_tensor(make_gmem_ptr(q_ptr), Shape<Int<kHeadDim>>{});
+                    Tensor mQ_cur_copy = cute::tiled_divide(mQ_cur, Shape<Int<kGmemElemsPerLoad>>{});
+                    bool const valid_row = get<0>(tQcQ(_0{}, m, _0{})) < qhead_per_khead;
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tQsQ); ++k) {
+                        int ki = get<1>(tQcQ(_0{}, _0{}, k)) / kGmemElemsPerLoad;
+                        cute::copy(gmem_tiled_copy_Q_cp_async.with(valid_row), mQ_cur_copy(_, ki), tQsQ(_, m, k));
+                    }
+                } else if (Is_QSA ? get<0>(tQcQ(_0{}, m, _0{})) < qhead_per_khead : idx < seqlen_q * qhead_per_khead) {
+                    Tensor mQ_cur = make_tensor(make_gmem_ptr(q_ptr), Shape<Int<kHeadDim>>{});
+                    Tensor mQ_cur_copy = cute::tiled_divide(mQ_cur, Shape<Int<kGmemElemsPerLoad>>{});
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tQsQ); ++k) {
+                        int ki = get<1>(tQcQ(_0{}, _0{}, k)) / kGmemElemsPerLoad;
+                        cute::copy(gmem_tiled_copy_Q_cp_async.with(QsaConfig::FixedGroup || QsaConfig::DirectGroupIndex || tQpQ(k)), mQ_cur_copy(_, ki), tQsQ(_, m, k));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tQsQ); ++k) { cute::clear(tQsQ(_, m, k)); }
+                }
+            }
+            return;
+        }
+#endif
+#endif
         Tensor tPrQPtr = compute_ptr(mQ_0, tQcQ_row, qhead_per_khead_divmod, thread_idx, m_block);
         int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
         #pragma unroll
@@ -194,8 +263,30 @@ struct PackGQAManager {
         static_assert(CUTE_STATIC_V(size(tLSErLSE)) <= kMmaThreadsPerRow);
         static_assert(CUTE_STATIC_V(size(taccOcO_row)) <= kMmaThreadsPerRow);
 
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100 && defined(USE_PPU)
+        if constexpr (kUseComputeOffset) {
+            float* const lse_base = cute::raw_pointer_cast(mLSE.data());
+            Tensor tPrLSEOff = compute_offset<kMmaThreadsPerRow>(mLSE, taccOcO_row, qhead_per_khead_divmod, thread_idx, m_block);
+            static_assert(CUTE_STATIC_V(size(tPrLSEOff)) == 1);
+            int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
+            #pragma unroll
+            for (int mi = 0; mi < size(tLSErLSE); ++mi) {
+                int const row = m_block * (Is_QSA ? qhead_per_khead : kBlockM) + get<0>(taccOcO_row(mi));
+                float* ptr_LSE_cur = lse_base + __shfl_sync(0xffffffff, tPrLSEOff[0], mi % kMmaThreadsPerRow, kMmaThreadsPerRow);
+                if (get<1>(taccOcO_row(_0{})) == 0 && (Is_QSA ? get<0>(taccOcO_row(mi)) < qhead_per_khead : row < seqlen_o * qhead_per_khead)) {
+                    *ptr_LSE_cur = tLSErLSE(mi);
+                }
+            }
+            return;
+        }
+#endif
+#endif
         Tensor tPrLSEPtr = compute_ptr<kMmaThreadsPerRow>(mLSE, taccOcO_row, qhead_per_khead_divmod, thread_idx, m_block);
         static_assert(CUTE_STATIC_V(size(tPrLSEPtr)) == 1);
+#ifdef FLASHATTENTION_QSA_FAST_TU
+
+#endif
         int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
         #pragma unroll
         for (int mi = 0; mi < size(tLSErLSE); ++mi) {
@@ -228,6 +319,32 @@ struct PackGQAManager {
         // We split the work among threads loading the same row of O, then __shfl_sync the pointers.
         Tensor mO_0 = mO(_, _0{});
         Tensor tOcO_row = tOcO(_0{}, _, _0{});
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100 && defined(USE_PPU)
+        if constexpr (kUseComputeOffset) {
+            Element* const o_base = cute::raw_pointer_cast(mO_0.data());
+            Tensor tPrOOff = compute_offset(mO_0, tOcO_row, qhead_per_khead_divmod, thread_idx, m_block);
+            int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
+            #pragma unroll
+            for (int m = 0; m < size<1>(tOrO); ++m) {
+                int idx = m_block * (Is_QSA ? qhead_per_khead : kBlockM) + get<0>(tOcO(_0{}, m, _0{}));
+                Element* o_ptr = o_base + __shfl_sync(0xffffffff, tPrOOff(m / kGmemThreadsPerRow), m % kGmemThreadsPerRow, kGmemThreadsPerRow);
+                if (Is_QSA ? get<0>(tOcO(_0{}, m, _0{})) < qhead_per_khead : idx < seqlen_o * qhead_per_khead) {
+                    Tensor mO_cur = make_tensor(make_gmem_ptr(o_ptr), Shape<Int<kHeadDim>>{});
+                    Tensor mO_cur_copy = cute::tiled_divide(mO_cur, Shape<Int<kGmemElemsPerStore>>{});
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tOrO); ++k) {
+                        int ki = get<1>(tOcO(_0{}, _0{}, k)) / kGmemElemsPerStore;
+                        if (QsaConfig::FixedGroup || QsaConfig::DirectGroupIndex || tOpO(k)) {
+                            cute::copy(gmem_tiled_copy_O, tOrO(_, m, k), mO_cur_copy(_, ki));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+#endif
+#endif
         Tensor tPrOPtr = compute_ptr(mO_0, tOcO_row, qhead_per_khead_divmod, thread_idx, m_block);
         int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
         #pragma unroll
@@ -284,10 +401,40 @@ struct PackGQAManager {
         // Similar to loading K and V when PagedKV, it's expensive to compute the pointers for O.
         // We split the work among threads loading the same row of O, then __shfl_sync the pointers.
         Tensor mO_0 = mO(_, _0{});
+#ifdef FLASHATTENTION_QSA_FAST_TU
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100 && defined(USE_PPU)
+        if constexpr (kUseComputeOffset) {
+            Element* const o_base = cute::raw_pointer_cast(mO_0.data());
+            Tensor tPrOOff = compute_offset<kMmaThreadsPerRow>(mO_0, taccOcO_row, qhead_per_khead_divmod, thread_idx, m_block);
+            static_assert(CUTE_STATIC_V(size(tPrOOff)) == 1);
+            int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
+            #pragma unroll
+            for (int m = 0; m < size<1>(tOrO_copy); ++m) {
+                int row = m_block * (Is_QSA ? qhead_per_khead : kBlockM) + get<0>(taccOcO_row(m));
+                Element* o_ptr = o_base + __shfl_sync(0xffffffff, tPrOOff[0], m % kMmaThreadsPerRow, kMmaThreadsPerRow);
+                if (Is_QSA ? get<0>(taccOcO_row(m)) < qhead_per_khead : row < seqlen_o * qhead_per_khead) {
+                    Tensor mO_cur = make_tensor(make_gmem_ptr(o_ptr), Shape<Int<kHeadDim>>{});
+                    Tensor mO_cur_copy = cute::tiled_divide(mO_cur, Shape<Int<kGmemElemsPerStoreDirect>>{});
+                    #pragma unroll
+                    for (int k = 0; k < size<2>(tOrO_copy); ++k) {
+                        int col = get<1>(taccOcO_col(k * kGmemElemsPerStoreDirect));
+                        if ((Is_QSA && QsaConfig::M == 8 && kHeadDim == 256) || col < size<1>(mO)) {
+                            cute::copy(gmem_copy_direct, tOrO_copy(_, m, k), mO_cur_copy(_, col / kGmemElemsPerStoreDirect));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+#endif
+#endif
         Tensor tPrOPtr = compute_ptr<kMmaThreadsPerRow>(mO_0, taccOcO_row, qhead_per_khead_divmod, thread_idx, m_block);
         static_assert(CUTE_STATIC_V(size(tPrOPtr)) == 1);
 
         int const qhead_per_khead = (QsaConfig::FixedGroup ? QsaConfig::Group : qhead_per_khead_divmod.divisor);
+#ifdef FLASHATTENTION_QSA_FAST_TU
+
+#endif
         #pragma unroll
         for (int m = 0; m < size<1>(tOrO_copy); ++m) {
             int row = m_block * (Is_QSA ? qhead_per_khead : kBlockM) + get<0>(taccOcO_row(m));

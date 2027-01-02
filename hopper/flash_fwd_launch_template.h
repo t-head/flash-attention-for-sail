@@ -221,13 +221,24 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
         && (cute::is_same_v<Element, cutlass::float_e4m3_t> || cute::is_same_v<Element, cutlass::float_e5m2_t>)
         && !PagedKVNonTMA && !PagedKVAiu && !Split && QsaConfig::SingleTile
         && QsaConfig::M == 64 && QsaConfig::N == 64 && QsaConfig::Warps == 4 && QsaConfig::Stages == 2;
+#ifdef FLASHATTENTION_QSA_FAST_TU
+    static constexpr bool Sm80Union = !Is_QSA && !UseDecoupled && Arch == 80 && Varlen
+        && !PagedKVNonTMA && !PagedKVAiu && !Split && QsaConfig::SingleTile && QsaConfig::M > 0;
+#endif
     static constexpr bool QsaCausalM64 = DenseCausalM64 || (Fp8UnionM64 && Is_causal);
 #else
     static constexpr bool DenseCausalM64 = false;
     static constexpr bool Fp8UnionM64 = false;
+#ifdef FLASHATTENTION_QSA_FAST_TU
+    static constexpr bool Sm80Union = false;
+#endif
     static constexpr bool QsaCausalM64 = false;
 #endif
+#ifdef FLASHATTENTION_QSA_FAST_TU
+    static_assert(!QsaConfig::M || ((Is_QSA || QsaCausalM64 || Fp8UnionM64 || Sm80Union) && kHeadDim == 256
+#else
     static_assert(!QsaConfig::M || ((Is_QSA || QsaCausalM64 || Fp8UnionM64) && kHeadDim == 256
+#endif
                   && kHeadDimV * QsaConfig::VParts == 256 && PackGQA),
                   "Explicit tiles require packed hdim256 QSA or contiguous causal/union M64");
 #endif
@@ -381,11 +392,25 @@ run_flash_fwd(Flash_fwd_params &params, hggcStream_t stream) {
     using Scheduler = std::conditional_t<Is_QSA && QsaConfig::GroupPrefix,
         flash::QsaPrefixTileScheduler,
         std::conditional_t<Is_QSA && (QsaConfig::SingleTile || Arch == 80),
+#ifdef FLASHATTENTION_QSA_FAST_TU
+            flash::QsaSingleTileScheduler<Varlen, Split,
+                QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts,
+                Arch == 80 && QsaConfig::N == 32 && QsaConfig::Warps == 2>,
+#else
             flash::QsaSingleTileScheduler<Varlen, Split,
                 QsaConfig::QueryFirst, Arch == 80, QsaConfig::VParts>,
+#endif
+#ifdef FLASHATTENTION_QSA_FAST_TU
+            std::conditional_t<Sm80Union && QsaConfig::SingleTile && Varlen,
+                flash::Sm80RunTileScheduler<kBlockM, Is_causal, Q_in_regs>,
+                std::conditional_t<(UseDecoupled || QsaCausalM64 || Fp8UnionM64) && QsaConfig::SingleTile && Varlen,
+                    flash::QsaRunTileScheduler<kBlockM, Is_causal, true>,
+                    std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>>;
+#else
             std::conditional_t<(UseDecoupled || QsaCausalM64 || Fp8UnionM64) && QsaConfig::SingleTile && Varlen,
                 flash::QsaRunTileScheduler<kBlockM, Is_causal, true>,
                 std::conditional_t<UsePersistentScheduler, SchedulerPersistent, SchedulerSingleTile>>>>;
+#endif
     using RegularAttnKernel = std::conditional_t<
         Arch >= 89,
         flash::enable_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler, TeamPingPong>>,

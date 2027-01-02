@@ -428,7 +428,8 @@ bool run_qsa(Flash_fwd_params &p, hggcStream_t stream) {
                 && cache_tokens < max_cache_per_row * rows;
             bool const medium_decode_wide = p.h == 64 && p.h_k == 4 && p.b >= 80 && p.b <= 96
                 && cache_tokens >= 16384 * rows && cache_tokens < 32768 * rows;
-            if (p.h >= 16 && qsa_sm80_uses_single_tile(p) && (regular_wide || medium_decode_wide)) {
+            if (p.h >= 16 && qsa_sm80_uses_single_tile(p)
+                && (regular_wide || medium_decode_wide || (p.qsa_any_fallback_ptr && work >= 512))) {
                 // Small four-KV-head grids benefit from overlapping V latency
                 // in this cache-density range.
                 if (p.h_k == 4 && work <= 1024
@@ -602,11 +603,12 @@ bool run_qsa_union_supported(Flash_fwd_params const& p) {
         ;
     int const elem_bytes = is_fp8 ? 1 : 2;
     int const align_elems = is_fp8 ? 16 : 8;
-    return p.arch == 89 && p.is_qsa && dtype_ok
+    return (p.arch == 89 || (p.arch == 80 && !is_fp8)) && p.is_qsa && dtype_ok
         && p.d == 256 && p.dv == 256 && p.h_k > 0 && p.h > 0
         && p.h % p.h_k == 0 && p.h / p.h_k <= 32 && p.h_k <= 65535 && p.pack_gqa
         && ((p.seqlen_q == 1 && p.b == p.total_q) || (p.seqlen_q > 1 && p.b < p.total_q))
         && p.total_q >= 64 && int64_t(p.total_q) * (p.h / p.h_k) >= (is_fp8 ? 192 : 768)
+        && (p.arch != 80 || p.seqlen_q > 1 || (p.total_q >= 256 && int64_t(p.total_q) * (p.h / p.h_k) >= 4096))
         && p.seqlen_k >= 64 && p.seqlen_k <= 8192 && p.num_splits == 1
         && !(p.seqlen_k <= 512 && p.h == 16 * p.h_k && !qsa_pipeline::short_dense_work(p.total_q, p.h, p.h_k))
         && p.is_causal && !p.is_local && !p.attention_chunk && p.softcap == 0.f && p.scale_softmax > 0.f
