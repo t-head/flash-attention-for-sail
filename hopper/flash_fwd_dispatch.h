@@ -3,6 +3,52 @@
 #ifdef USE_PPU
 #include "flash.h"
 
+// The two KV heads share one wave across all requests.
+inline bool small_bf16_mtp5(Flash_fwd_params const& p) {
+    // The combine dispatch also sets is_bf16 for FP8 inputs with BF16 output.
+    return p.is_bf16 && !p.is_e4m3 && p.mtp_block_m == 80 && p.dv == 256
+        && p.b >= 1 && p.b <= 3 && p.seqlen_k >= 65536;
+}
+
+// The FP8 M80 route already guarantees five queries, GQA16, page size 16
+// and automatic splits. These wave counts are tuned for two KV heads
+// on the 39-CU SM89 device. Larger batches keep the general scheduler.
+inline int small_mtp5_waves(Flash_fwd_params const& p) {
+    if (!p.is_e4m3 || p.mtp_block_m != 80 || p.arch != 89 || p.num_sm != 39 || p.h_k != 2
+        || p.seqlen_k < 65536 || p.b < 1 || p.b > 24) { return 0; }
+    return p.b <= 12 ? 1 : 2;
+}
+
+constexpr int small_mtp5_budget(int waves) {
+    // One partition runs one five-warp CTA per KV head.
+    return 3 * 39 * waves / 2;
+}
+
+// One planner warp covers up to four requests per lane. Keep the original capacity
+// and plan layout, including when the caller supplies its own metadata.
+inline int bf16_mtp5_wave_budget(Flash_fwd_params const& p) {
+    if (!p.is_bf16 || p.is_e4m3 || p.mtp_block_m != 80 || p.dv != 256
+        || p.b < 4 || p.b > 128 || p.seqlen_k < 65536 || p.num_splits <= 1) { return 0; }
+    // Leave two partitions of slack on the two-wave schedule. A slow
+    // first-wave CTA can otherwise hold up the last pair of KV heads.
+    if (p.b <= 6) { return small_mtp5_budget(1); }
+    // For larger batches keep several partitions per request to absorb
+    // length skew. Reserve a few CTA pairs for uneven wave boundaries.
+    if (p.b >= 32) {
+        if (p.b <= p.num_sm) { return small_mtp5_budget(4) - 4; }
+        if (p.b <= 2 * p.num_sm) { return small_mtp5_budget(5) - 2; }
+        return small_mtp5_budget(9) - 6;
+    }
+    // Below one KV head per CU the split capacity is also bounded by
+    // three waves divided by the batch, with no room for uneven tails.
+    return p.b * p.h_k < p.num_sm ? small_mtp5_budget(2) - 2 : small_mtp5_budget(3);
+}
+
+// Explicit plans at B=2/3 retain their original 29/19 split capacities.
+inline bool bf16_mtp5_single_wave(Flash_fwd_params const& p) {
+    return small_bf16_mtp5(p) && p.num_splits == small_mtp5_budget(1);
+}
+
 // For the SM89 HD64 two-warp tile, doubling the query rows per CTA halves
 // the number of K/V scans. Measure the span of the strided rows so that
 // compact per-head storage and padded layouts are treated independently.

@@ -3,6 +3,8 @@
  * Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao.
  ******************************************************************************/
 
+#include <type_traits>
+
 #include "cutlass/fast_math.h"
 #include "cutlass/barrier.h"
 #include "cutlass/arch/barrier.h"
@@ -14,18 +16,164 @@
 #include "flash.h"
 #ifdef USE_PPU
 #include "heuristics.h"
+#include "flash_fwd_dispatch.h"
 #include <limits>
 #include <cmath>
 #endif
 
 namespace flash {
 
+#ifdef USE_PPU
+// Find the smallest KV tile span whose rounded partitions fit a wave
+// budget. All 32 lanes participate. An empty request needs one output.
+template<int Items = 1>
+__device__ __forceinline__ void plan_mtp5_warp(int blocks, int total, int longest, int* splits,
+                                              int batch, int capacity, int budget,
+                                              int const* used = nullptr) {
+    int const lane = threadIdx.x;
+    int tiles[Items];
+    if constexpr (Items == 1) {
+        tiles[0] = blocks;
+    } else {
+        // A single warp handles the minimax search. Re-read the live
+        // lengths belonging to the other warps as well.
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            int const b = lane + 32 * i;
+            tiles[i] = b < batch ? (unsigned(used[b]) + 47) / 48 : 0;
+        }
+    }
+    // Keep at least eight tiles per full partition for short live
+    // caches. Rounding up costs at most batch-1 extra partitions,
+    // counting an empty request as one tile that stores zero.
+    int lo = max(8, max((total + budget - 1) / budget, (longest + capacity - 1) / capacity));
+    int hi = max(lo, (total + budget - batch) / (budget - batch + 1));
+    while (lo < hi) {
+        int const mid = (lo + hi) / 2;
+        int parts = 0;
+        #pragma unroll
+        for (int i = 0; i < Items; ++i) {
+            parts += lane + 32 * i < batch ? max(1, (tiles[i] + mid - 1) / mid) : 0;
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) { parts += __shfl_xor_sync(0xffffffffu, parts, d); }
+        if (parts <= budget) { hi = mid; } else { lo = mid + 1; }
+    }
+    // Keep the first store unconditional on Items so the single-item
+    // FP8 planner keeps its original instruction sequence.
+    if (lane < batch) { splits[lane] = max(1, (tiles[0] + lo - 1) / lo); }
+    #pragma unroll
+    for (int i = 1; i < Items; ++i) {
+        int const b = lane + 32 * i;
+        if (b < batch) { splits[b] = max(1, (tiles[i] + lo - 1) / lo); }
+    }
+    if (!lane) { splits[batch] = max(1, (longest + lo - 1) / lo); }
+}
+
+// Try 32 consecutive spans in parallel. The feasible spans form a
+// suffix. Use the original binary search if none of these spans fit.
+__device__ __forceinline__ bool try_mtp5_spans(int blocks, int total, int longest,
+                                               int* splits, int batch, int budget) {
+    int const lane = threadIdx.x;
+    int const lo = max(8, max((total + budget - 1) / budget, (longest + 31) / 32));
+    unsigned const span = lo + lane;
+    // ceil(n/span), clamped to one, is 1 + floor(max(0,n-1)/span).
+    // With at most 19 requests, 4096 tiles each and a budget >= 58,
+    // span < 2048. Rounding a 24-bit reciprocal up adds less than
+    // 1/span to x/span, and x/span < 32 keeps the product in 32 bits.
+    unsigned const inv = 0xffffffu / span + 1u;
+    unsigned const x = unsigned(max(0, blocks - 1));
+    int parts = batch;
+    #pragma unroll
+    for (int j = 0; j < 10; ++j) {
+        parts += (__shfl_sync(0xffffffffu, x, j) * inv) >> 24;
+    }
+    if (batch > 10) {
+        #pragma unroll
+        for (int j = 10; j < 19; ++j) {
+            parts += (__shfl_sync(0xffffffffu, x, j) * inv) >> 24;
+        }
+    }
+    unsigned const over = __ballot_sync(0xffffffffu, parts > budget);
+    if (over == ~0u) { return false; }
+    unsigned const pick = __shfl_sync(0xffffffffu, inv, __popc(over));
+    if (lane < batch) { splits[lane] = 1 + ((x * pick) >> 24); }
+    if (!lane) { splits[batch] = 1 + ((unsigned(longest - 1) * pick) >> 24); }
+    return true;
+}
+
+// A small BF16 batch needs only one warp. Keep the exact normal-scan
+// heuristic and use the same minimax fallback for long or skewed scans.
+__global__ void prepare_bf16_mtp5(int const* used, int* splits, int* counters,
+                                  int batch, int budget, int slots, int average) {
+    int const lane = threadIdx.x;
+    if (counters) { counters[lane] = 0; }
+    int const blocks = lane < batch ? (unsigned(used[lane]) + 47) / 48 : 0;
+    int total = blocks, longest = blocks;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, d);
+        longest = max(longest, __shfl_xor_sync(0xffffffffu, longest, d));
+    }
+    if (longest >= (65536 + 47) / 48 && 16LL * total <= 15LL * batch * longest) {
+        if (2LL * total < int64_t(batch) * longest) {
+            budget = small_mtp5_budget(1);
+            // If all shorter requests fit one span, only the tied longest
+            // requests compete for the remaining partition slots.
+            int const tied = __popc(__ballot_sync(0xffffffffu, blocks == longest));
+            int const cap = min(32, 1 + (budget - batch) / tied);
+            int const span = (longest + cap - 1) / cap;
+            if (__all_sync(0xffffffffu, blocks == longest || blocks <= span)) {
+                // longest >= 1366 > cap * (cap-1), hence ceil(longest/span) == cap.
+                if (lane < batch) { splits[lane] = blocks == longest ? cap : 1; }
+                if (!lane) { splits[batch] = cap; }
+                return;
+            }
+        }
+        if (longest > 4096 || !try_mtp5_spans(blocks, total, longest, splits, batch, budget)) {
+            plan_mtp5_warp(blocks, total, longest, splits, batch, 32, budget);
+        }
+        return;
+    }
+    int const limit = min(32, small_mtp5_budget(batch < 8 ? 2 : 3) / batch);
+    int const step = max(1, int(ceilf(float(total) * 1.2f * 2.f / float(slots))));
+    int const parts = max(1, min((blocks + step - 1) / step, limit));
+    int const peak = max(1, min((longest + step - 1) / step, limit));
+    int count = lane < batch ? parts : 0;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) { count += __shfl_xor_sync(0xffffffffu, count, d); }
+    bool const use_average = average <= limit &&
+        (peak < average || (peak < average + 3 && count * 2 > slots && batch * average < count));
+    if (lane < batch) { splits[lane] = use_average ? average : parts; }
+    if (!lane) { splits[batch] = use_average ? average : peak; }
+}
+
+// FP8 M80 has one packed Q tile per request and KV head.
+__global__ void prepare_small_mtp5(int const* used, int* splits, int* counters,
+                                   int batch, int capacity, int budget) {
+    int const lane = threadIdx.x;
+    if (counters) { counters[lane] = 0; }
+    int const length = lane < batch ? used[lane] : 0;
+    int const blocks = (length >> 7) + ((length & 127) != 0);
+    int total = blocks, longest = blocks;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, d);
+        longest = max(longest, __shfl_xor_sync(0xffffffffu, longest, d));
+    }
+    plan_mtp5_warp(blocks, total, longest, splits, batch, capacity, budget);
+}
+#endif
+
+// Keep the extra warp reductions out of the short-KV and FP8 planners.
+template<bool Bf16WavePlan>
 __global__ void prepare_varlen_num_blocks_kernel(
         int seqlen_q_static, int seqlen_k_static, int seqlen_k_new_static,
         int const* const cu_seqlens_q, int const* const cu_seqlens_k, int const* const cu_seqlens_k_new,
         int const* const seqused_q, int const* const seqused_k, int const* const leftpad_k_ptr,
 #ifdef USE_PPU
         int num_batch, int num_head, int qhead_per_khead, int num_sm, int num_splits_static, int num_splits_average,
+        int mtp5_blocks_per_split, int mtp5_target_ctas,
 #else
         int num_batch, int num_head, int qhead_per_khead, int num_sm, int num_splits_static,
 #endif
@@ -35,7 +183,7 @@ __global__ void prepare_varlen_num_blocks_kernel(
         int* const num_splits_dynamic_ptr,
         bool enable_pdl) {
 
-    static constexpr int kNumBatchPerWarp = cutlass::NumThreadsPerWarp - 1;
+    static constexpr int kNumBatchPerWarp = cutlass::NumThreadsPerWarp - int(!Bf16WavePlan);
     static constexpr int kSmemSize = 1;
     // Assume that there's only one block in the grid
     __shared__ int total_blocks_smem[kSmemSize];
@@ -43,6 +191,7 @@ __global__ void prepare_varlen_num_blocks_kernel(
     __shared__ int max_num_splits_dynamic_smem;
     __shared__ int total_blocks_dynamic_smem;
     __shared__ int total_blocks_average_smem;
+    __shared__ int mtp5_max_n_blocks;
 #endif
 
 #ifndef FLASHATTENTION_DISABLE_SM90
@@ -56,11 +205,16 @@ __global__ void prepare_varlen_num_blocks_kernel(
         max_num_splits_dynamic_smem = 0;
         total_blocks_dynamic_smem = 0;
         total_blocks_average_smem = 0;
+        mtp5_max_n_blocks = 0;
     }
 #endif
     __syncthreads();
 
-    if (threadIdx.x == 0 && tile_count_semaphore) { *tile_count_semaphore = 0; }
+    if constexpr (Bf16WavePlan) {
+        // DynamicPersistentTileSchedulerSM80 atomically increments one
+        // counter per lane. A prepare-only plan has no workspace.
+        if (threadIdx.x < 32 && tile_count_semaphore) { tile_count_semaphore[threadIdx.x] = 0; }
+    } else if (threadIdx.x == 0 && tile_count_semaphore) { *tile_count_semaphore = 0; }
 
     int lane = threadIdx.x % cutlass::NumThreadsPerWarp;
 
@@ -142,26 +296,87 @@ __global__ void prepare_varlen_num_blocks_kernel(
     int warp_idx = threadIdx.x / cutlass::NumThreadsPerWarp;
     int bidb_start = kNumBatchPerWarp * warp_idx;
 #ifdef USE_PPU
-    int seqlen_q_dynamic;
-    int num_m_blocks = get_num_m_blocks(bidb_start, seqlen_q_dynamic);
-    // We do not split for prefill, to get rid of too much costs of dynamic split combine kernel.
-    int num_n_blocks = get_num_n_blocks(bidb_start);
-    num_n_blocks = num_n_blocks < 1 ? 0 : (seqlen_q_dynamic <= 16 ? num_n_blocks : 1);
+    int seqlen_q_dynamic, num_m_blocks, num_n_blocks;
+    if constexpr (Bf16WavePlan) {
+        // Five GQA16 queries fill one M80 tile. Only the live KV length
+        // varies on this path, so lane 31 can also handle a request.
+        int const b = bidb_start + lane;
+        seqlen_q_dynamic = 5;
+        num_m_blocks = b < num_batch;
+        num_n_blocks = b < num_batch ? (unsigned(seqused_k[b]) + 47) / 48 : 0;
+    } else {
+        num_m_blocks = get_num_m_blocks(bidb_start, seqlen_q_dynamic);
+        // Avoid dynamic split combine costs during prefill.
+        num_n_blocks = get_num_n_blocks(bidb_start);
+        num_n_blocks = num_n_blocks < 1 ? 0 : (seqlen_q_dynamic <= 16 ? num_n_blocks : 1);
+        if (mtp5_target_ctas > 0 && num_n_blocks > 0) { atomicMax(&mtp5_max_n_blocks, num_n_blocks); }
+    }
 #else
     int num_m_blocks = get_num_m_blocks(bidb_start);
     int num_n_blocks = get_num_n_blocks(bidb_start);
 #endif
 
     int total_blocks = num_m_blocks * num_n_blocks;
-    // Warp sum
+    int longest = num_n_blocks;
+    // A single planner warp needs no shared atomics or block-wide
+    // barrier to obtain the sum and maximum of the live tile counts.
     #pragma unroll
     for (int i = cutlass::NumThreadsPerWarp / 2; i >= 1; i /= 2) {
-        total_blocks += __shfl_down_sync(0xffffffff, total_blocks, i);
+        if constexpr (Bf16WavePlan) {
+            total_blocks += __shfl_xor_sync(0xffffffff, total_blocks, i);
+            longest = max(longest, __shfl_xor_sync(0xffffffff, longest, i));
+        } else {
+            total_blocks += __shfl_down_sync(0xffffffff, total_blocks, i);
+        }
     }
-    if (lane == 0) { atomicAdd(total_blocks_smem, total_blocks); }
-    __syncthreads();
-    total_blocks = total_blocks_smem[0];
+    if (!Bf16WavePlan || num_batch > kNumBatchPerWarp) {
+        if (lane == 0) {
+            atomicAdd(total_blocks_smem, total_blocks);
 #ifdef USE_PPU
+            if constexpr (Bf16WavePlan) { atomicMax(&mtp5_max_n_blocks, longest); }
+#endif
+        }
+        __syncthreads();
+        total_blocks = total_blocks_smem[0];
+#ifdef USE_PPU
+        if constexpr (Bf16WavePlan) { longest = mtp5_max_n_blocks; }
+#endif
+    }
+#ifdef USE_PPU
+    if constexpr (Bf16WavePlan) {
+        // A long ragged BF16 batch can leave a tail of oversized partitions.
+        // Use a single wave when a few live requests dominate a small
+        // batch. Let them borrow unused slots from short requests.
+        bool const long_kv = longest >= (65536 + 47) / 48;
+        bool const skew = 2LL * total_blocks < int64_t(num_batch) * longest;
+        if (long_kv && skew && num_batch < 20) {
+            if (warp_idx == 0) {
+                plan_mtp5_warp(num_n_blocks, total_blocks, longest,
+                               num_splits_dynamic_ptr, num_batch, num_splits_static, small_mtp5_budget(1));
+            }
+            return;
+        }
+        // Replan from live 48-token tiles on every replay.
+        if (long_kv && !skew && 16LL * total_blocks <= 15LL * num_batch * longest) {
+            if (warp_idx == 0) {
+                int const budget = mtp5_target_ctas / num_head;
+                if (num_batch <= kNumBatchPerWarp) {
+                    plan_mtp5_warp(num_n_blocks, total_blocks, longest,
+                                   num_splits_dynamic_ptr, num_batch, num_splits_static, budget);
+                } else {
+                    plan_mtp5_warp<4>(0, total_blocks, longest, num_splits_dynamic_ptr,
+                                      num_batch, num_splits_static, budget, seqused_k);
+                }
+            }
+            return;
+        }
+        // Preserve the original split limit for short or uniform scans
+        // even if the allocation can hold more entries for a skewed replay.
+        if (num_batch < 20) {
+            int const limit = num_batch < 8 ? small_mtp5_budget(2) : small_mtp5_budget(3);
+            num_splits_static = min(num_splits_static, limit / num_batch);
+        }
+    }
     // All used-Q lengths can be zero even when the allocated Q tensor is nonempty.
     int blocks_per_sm = std::max(1, static_cast<int>(ceilf(float(total_blocks) * 1.2f * float(num_head) / float(num_sm))));
 #else
@@ -170,6 +385,24 @@ __global__ void prepare_varlen_num_blocks_kernel(
 #endif
     // blocks_per_sm = std::max(1, blocks_per_sm);  // 1 is the minimum number of blocks per SM
     int num_splits_dynamic = std::max(std::min((num_n_blocks + blocks_per_sm - 1) / blocks_per_sm, num_splits_static), 1);
+#ifdef USE_PPU
+    // A reserved page table can be much larger than the live cache. Limit
+    // M80 partitions by each request's used KV length, including empty KV.
+    if (mtp5_blocks_per_split > 0) {
+        // M80 has one packed query tile per request and KV head. For a
+        // ragged batch, spread the actual KV blocks over near-full waves.
+        // Keep uniform scans on the original schedule: rounding every
+        // request up together can add a nearly empty final wave.
+        int step = mtp5_blocks_per_split;
+        if (mtp5_target_ctas > 0 && mtp5_max_n_blocks * blockn_divmod.divisor >= 65536
+            && 8LL * total_blocks <= 7LL * num_batch * mtp5_max_n_blocks) {
+            int const balanced = int((int64_t(total_blocks) * num_head + mtp5_target_ctas - 1) / mtp5_target_ctas);
+            step = std::max(step, balanced);
+        }
+        int const parts = (num_n_blocks + step - 1) / step;
+        num_splits_dynamic = std::max(1, std::min(parts, num_splits_static));
+    }
+#endif
     if (bidb_start + lane < num_batch && lane < kNumBatchPerWarp) {
         num_splits_dynamic_ptr[bidb_start + lane] = num_splits_dynamic;
         // printf("idx = %d, num_m_blocks = %d, num_n_blocks = %d, num_split_static = %d, num_splits_dynamic = %d\n", bidb_start + lane, num_m_blocks_ptr[bidb_start + lane], num_n_blocks, num_splits_static, num_splits_dynamic);
@@ -199,7 +432,7 @@ __global__ void prepare_varlen_num_blocks_kernel(
     if ((max_num_splits_dynamic < num_splits_average ||
         // "+ 3" is empirical that when max_num_splits_dynamic >= num_splits_average + 3, there's no need to check the following condition
         (max_num_splits_dynamic < num_splits_average + 3 && total_blocks_dynamic * num_head > num_sm && total_blocks_average < total_blocks_dynamic)) &&
-        num_splits_average <= num_splits_static) {
+        num_splits_average <= num_splits_static && !mtp5_blocks_per_split) {
         if (bidb_start + lane < num_batch && lane < kNumBatchPerWarp) {
             num_splits_dynamic_ptr[bidb_start + lane] = seqlen_q_dynamic <= 16 ? num_splits_average : 1;
         }
@@ -510,6 +743,12 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, hggcStream_t stream, bo
     // Only support batch <= 992 (32 warps, each with 31 batches)
     int qhead_per_khead = !packgqa ? 1 : cutlass::ceil_div(params.h, params.h_k);
 #ifdef USE_PPU
+    if (int const waves = small_mtp5_waves(params)) {
+        flash::prepare_small_mtp5<<<1, 32, 0, stream>>>(
+            params.seqused_k, params.num_splits_dynamic_ptr, params.tile_count_semaphore,
+            params.b, params.num_splits, small_mtp5_budget(waves));
+        return;
+    }
     int const occ = (blockN == 16) ? (params.d_rounded <= 64 && params.dv_rounded > 256 ? 14 : 16) :
         (params.d_rounded <= 64 ? (params.dv_rounded <= 64 ? 8 : (params.dv_rounded <= 256 ? 6 : 14)) :
         (params.d_rounded <= 96 ? 10 : (params.d_rounded <= 128 ? 8 : (params.d_rounded <= 192 ? 5 : 16))));
@@ -538,20 +777,61 @@ void prepare_varlen_num_blocks(Flash_fwd_params &params, hggcStream_t stream, bo
     int num_splits_average = num_splits_heuristic(total_mblocks, params.num_sm, occ, num_n_blocks, num_m_blocks, size_one_kv_head, params.is_causal || params.is_local, 128);
     int const sm_slots = params.num_sm * occ;
 #endif
+    int mtp5_target_ctas = 0;
+    bool const fp8_mtp5 = params.is_e4m3 && params.mtp_block_m == 80;
+    // Match the full-length wave budget but avoid extra partials for
+    // requests using only a fraction of the reserved cache.
+    int mtp5_blocks_per_split = fp8_mtp5 ? kMtp5KvPerSplit / blockN : 0;
+    if (params.is_bf16 && params.mtp_block_m == 80 && params.num_splits > 1
+        && ppu_bf16_mtp5_long_splits(params.b, params.seqlen_k, params.num_sm) > 1) {
+        mtp5_blocks_per_split = (num_n_blocks + params.num_splits - 1) / params.num_splits;
+    }
+    if (fp8_mtp5 && params.seqlen_k >= 65536 && params.num_sm > 0) {
+        // Three five-warp CTAs per SM. Aim for roughly five partitions
+        // per independent head, leaving room for per-request rounding.
+        // Larger batches already have enough independent work.
+        int const heads = params.b * params.h_k;
+        int const slots = 3 * params.num_sm;
+        if (heads <= 2 * slots) {
+            int const waves = std::min(8, (5 * heads + slots - 1) / slots);
+            int const reserve = (heads * (waves == 1 ? 6 : 5) + 4) / 8;
+            mtp5_target_ctas = waves * slots - reserve;
+        }
+    }
 #endif
-    flash::prepare_varlen_num_blocks_kernel<<<1 /*grid*/, 1024 /*block*/, 0, stream>>>(
-        params.seqlen_q, params.seqlen_k, params.seqlen_knew,
-        params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
-        params.seqused_q, params.seqused_k, params.leftpad_k,
+    auto launch = [&](auto bf16) {
+        // The bounded M80 path uses all 32 lanes, including fallback
+        // plans for uniform and highly skewed lengths.
+        int const threads = decltype(bf16)::value ? 32 * ((params.b + 31) / 32) : 1024;
+        flash::prepare_varlen_num_blocks_kernel<decltype(bf16)::value><<<1, threads, 0, stream>>>(
+            params.seqlen_q, params.seqlen_k, params.seqlen_knew,
+            params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
+            params.seqused_q, params.seqused_k, params.leftpad_k,
 #ifdef USE_PPU
-        params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, sm_slots, params.num_splits, num_splits_average,
+            params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, sm_slots, params.num_splits, num_splits_average,
+            mtp5_blocks_per_split, mtp5_target_ctas,
 #else
-        params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, params.num_sm, params.num_splits,
+            params.b, !packgqa ? params.h : params.h_k, qhead_per_khead, params.num_sm, params.num_splits,
 #endif
-        cutlass::FastDivmod(blockM), cutlass::FastDivmod(blockN),
-        params.tile_count_semaphore,
-        // params.num_m_blocks_ptr,
-        params.num_splits_dynamic_ptr, enable_pdl);
+            cutlass::FastDivmod(blockM), cutlass::FastDivmod(blockN),
+            params.tile_count_semaphore,
+            // params.num_m_blocks_ptr,
+            params.num_splits_dynamic_ptr, enable_pdl);
+    };
+#ifdef USE_PPU
+    if (int const budget = bf16_mtp5_wave_budget(params)) {
+        if (params.b <= 19 && params.num_splits == 32 && params.h_k == 2 && packgqa
+            && budget >= small_mtp5_budget(1) && !mtp5_blocks_per_split) {
+            flash::prepare_bf16_mtp5<<<1, 32, 0, stream>>>(
+                params.seqused_k, params.num_splits_dynamic_ptr, params.tile_count_semaphore,
+                params.b, budget, sm_slots, num_splits_average);
+            return;
+        }
+        mtp5_target_ctas = budget * params.h_k;
+        return launch(std::true_type{});
+    }
+#endif
+    launch(std::false_type{});
 }
 
 #ifdef USE_PPU
@@ -765,7 +1045,7 @@ bool try_d256_training_fwd(Flash_fwd_params& p, hggcStream_t stream) {
         return run_flash_fwd<89, 256, 256, 1, Element, Element,
             decltype(causal)::value, false, false, decltype(varlen)::value, false, false, 1, false, false,
             decltype(pack)::value, false, false, false, false, false, false, flash::QsaConfig,
-            false, false, false, false, true /*D256Training*/, decltype(single_kv)::value>(p, stream);
+            false, false, false, 0 /*OverrideM*/, true /*D256Training*/, decltype(single_kv)::value>(p, stream);
     };
     constexpr std::true_type yes{};
     constexpr std::false_type no{};

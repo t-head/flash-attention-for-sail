@@ -247,7 +247,14 @@ public:
                 }
             } else {
                 if constexpr (PackGQA) {
-                    bidb = params.head_divmod.divmod(bidh, divmod_fn(split_idx, max_num_splits_dynamic, params.m_block_divmod.divmod(block_idx, tile_idx_next)));
+                    if constexpr (Split && kBlock == 80 && !Is_QSA) {
+                        // Keep the heads of the same paged KV partition next to
+                        // each other, so they read adjacent columns of each page.
+                        int const tile = params.m_block_divmod.divmod(block_idx, tile_idx_next);
+                        bidb = divmod_fn(split_idx, max_num_splits_dynamic, params.head_divmod.divmod(bidh, tile));
+                    } else {
+                        bidb = params.head_divmod.divmod(bidh, divmod_fn(split_idx, max_num_splits_dynamic, params.m_block_divmod.divmod(block_idx, tile_idx_next)));
+                    }
                 } else {
                     if (params.qhead_per_khead >= 4 || params.num_head == params.qhead_per_khead) {
                         // traverse head first to get better load balance, but may incur cache miss penalty.

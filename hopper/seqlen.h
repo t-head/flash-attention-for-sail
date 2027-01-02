@@ -96,6 +96,16 @@ struct SeqlenInfoQKNewK {
     int const mrope_delta;
 #endif // FA3_HLLM_BUILD
 
+#if defined(USE_PPU) && !defined(FA3_HLLM_BUILD)
+    // Packed queries with paged KV, no left padding or append.
+    CUTLASS_DEVICE
+    SeqlenInfoQKNewK(int q_offset, int q_len, int k_len)
+        : leftpad_k(0), offset_q(q_offset), offset_k(0), offset_k_new(0),
+          seqlen_q(q_len), seqlen_k_og(k_len), seqlen_k_new(0), seqlen_k(k_len), seqlen_rotary(k_len) {
+        static_assert(Varlen && !AppendKV);
+    }
+#endif
+
     CUTLASS_DEVICE
     SeqlenInfoQKNewK(int const bidb, int const seqlen_q_static, int const seqlen_k_static, int const shape_K_new_0,
                      int const* const cu_seqlens_q, int const* const cu_seqlens_k, int const* const cu_seqlens_k_new,

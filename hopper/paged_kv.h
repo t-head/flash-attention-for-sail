@@ -20,6 +20,14 @@ namespace flash {
 using namespace cute;
 
 #if defined(USE_PPU) && USE_AIU
+struct Fp8Mtp5PrefetchConfig;
+struct Bf16Mtp5LongConfig;
+struct Bf16Mtp5DenseConfig;
+struct Bf16Mtp5PageEdgeConfig;
+struct Bf16Mtp5ReducedPrefetchConfig;
+struct Bf16Mtp5PrefetchConfig;
+struct Bf16Mtp5StaticConfig;
+
 template <int kBlockN, int kHeadDim, int kHeadDimV, int NumThreads, typename Element, bool KV_Same_Iter=false, int LoadsPerRow_LB=1, bool PagedKVAiu=false, int kBlockNPagedPerAiuLoad=16, bool Is_QSA=false
           , class QsaConfig = flash::QsaConfig
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
@@ -196,7 +204,8 @@ struct PagedKVManager {
     static constexpr int kNAiuLoads = cute::ceil_div(kBlockN, kBlockNPagedPerAiuLoad);
     static constexpr int kPageEntryPerWarp = cute::ceil_div(kNAiuLoads, kNWarps);
     static_assert(!UniformAiuPageIds || (PagedKVAiu && KV_Same_Iter && !Is_QSA
-        && kBlockNPagedPerAiuLoad == 16 && (kBlockN == 64 || kBlockN == 128) && kNWarps == 4));
+        && kBlockNPagedPerAiuLoad == 16 && ((kNWarps == 4 && (kBlockN == 64 || kBlockN == 128))
+                                          || (kNWarps == 5 && kBlockN == 128))));
     std::conditional_t<UniformAiuPageIds, cute::array<cute::tuple<int, int>, kPageEntryPerWarp>, cute::tuple<>> uniform_page_offsets;
 #if !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
     using TensorPageOffsetAiu = cute::tuple<int, int>;
@@ -210,6 +219,9 @@ struct PagedKVManager {
     GmemThrCopyKVAiu const gmem_thr_copy_v_aiu;
 #ifndef FA3_HLLM_BUILD
     TensorPageOffsetAiu tPrPageOffsetAiu;
+    // Only the BF16 M80 long-KV path carries a prefetched page ID
+    // between consecutive tiles of the same partition.
+    int next_bf16_page = 0;
 #else
     TensorPageOffsetAiu tPrHllmKPageOffsetAiu;
     TensorPageOffsetAiu tPrHllmVPageOffsetAiu;
@@ -295,6 +307,19 @@ struct PagedKVManager {
     };
 
 #if defined(__HGGC_ARCH__) &&  __HGGC_ARCH__ >= 100 && defined(USE_PPU) && USE_AIU
+    // mK_paged and mV_paged already include the KV head offset. Use
+    // 64-bit element offsets even when the physical cache exceeds 4 GiB.
+    CUTLASS_DEVICE
+    TensorKVPtrAiu tile_ptr(TensorKV& paged, int row, int page) const {
+        if constexpr (cute::is_same_v<QsaConfig, Bf16Mtp5DenseConfig> ||
+                      cute::is_same_v<QsaConfig, Bf16Mtp5ReducedPrefetchConfig> ||
+                      cute::is_same_v<QsaConfig, Bf16Mtp5PageEdgeConfig>) {
+            return cute::raw_pointer_cast(paged.data()) + (int64_t(page) * 272 + row) * 512;
+        } else {
+            return &paged(row, _0{}, page);
+        }
+    }
+
     CUTLASS_DEVICE
     TensorKVPtrAiu compute_K_ptr_aiu() {
 #if !(defined(FA3_HLLM_BUILD) && defined(FA3_HLLM_USE_ADDR))
@@ -303,7 +328,7 @@ struct PagedKVManager {
 #else
         auto [page, page_offset] = tPrHllmKPageOffsetAiu;
 #endif // FA3_HLLM_BUILD
-        TensorKVPtrAiu tPrKPtrAiu = &mK_paged(page_offset, _0{}, page);
+        TensorKVPtrAiu tPrKPtrAiu = tile_ptr(mK_paged, page_offset, page);
         return tPrKPtrAiu;
 #else
         auto [page_ptr, page_offset] = tPrHllmKPageOffsetAiu;
@@ -321,7 +346,7 @@ struct PagedKVManager {
 #else
         auto [page, page_offset] = tPrHllmVPageOffsetAiu;
 #endif // FA3_HLLM_BUILD
-        tPrVPtrAiu = &mV_paged(page_offset, _0{}, page);
+        tPrVPtrAiu = tile_ptr(mV_paged, page_offset, page);
 #else
         auto [page_ptr, page_offset] = tPrHllmVPageOffsetAiu;
         tPrVPtrAiu = reinterpret_cast<Element*>(page_ptr +
@@ -364,16 +389,100 @@ struct PagedKVManager {
     };
 #endif
 
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ >= 150 && defined(USE_PPU) && USE_AIU && !defined(FA3_HLLM_BUILD)
+    // Bounds for one split's regular descending prefetches, in 48-row tiles.
+    int edge_min = 0, edge_max = -1;
+    template<bool PrefetchK>
+    CUTLASS_DEVICE int prefetch_bf16_mtp5(int block) {
+        // A 272-token page contains exactly 17 aligned 16-row AIU groups.
+        // The caller only passes full tiles below the current one.
+        static_assert(kBlockN == 48 && kBlockNPagedPerAiuLoad == 16 && !Is_QSA);
+        if (warp_idx < kNAiuLoads) {
+            constexpr int kPageSize = 272;
+            int const first = block * kBlockN + warp_idx * kBlockNPagedPerAiuLoad;
+            int const page = __ld_smem(&mPageTable[first / kPageSize]);
+            if constexpr (cute::is_same_v<QsaConfig, Bf16Mtp5PageEdgeConfig> && PrefetchK) {
+                // Issue the last 16 rows of the preceding page one iteration
+                // early. Suppress the original hint only if that iteration ran.
+                // Always return the current page for the demand load.
+                constexpr int shift = kBlockN, width = kBlockNPagedPerAiuLoad;
+                int const pos = first % kPageSize;
+                int const lane = thread_idx & (width - 1);
+                bool const pull = unsigned(pos - (shift - width)) < width && block >= edge_min + 1;
+                bool const sent = pos >= kPageSize - width && block >= edge_min && block + 1 <= edge_max;
+                if (!sent) {
+                    __ppu_prefetch_nonebulk_LLC(tile_ptr(mK_paged, pos + lane, page));
+                    __ppu_prefetch_nonebulk_LLC(tile_ptr(mV_paged, pos + lane, page));
+                }
+                if (pull) {
+                    int const prev = __ld_smem(&mPageTable[first / kPageSize - 1]);
+                    __ppu_prefetch_nonebulk_LLC(tile_ptr(mK_paged, pos + kPageSize - shift + lane, prev));
+                    __ppu_prefetch_nonebulk_LLC(tile_ptr(mV_paged, pos + kPageSize - shift + lane, prev));
+                }
+                return page;
+            }
+            // Merge one hint per stripe. The AIU demand load still reads all 16 rows.
+            int const lane = thread_idx & 15;
+            int const row = first % kPageSize + (cute::is_same_v<QsaConfig, Bf16Mtp5ReducedPrefetchConfig>
+                ? (lane < 15 ? lane : 0) : thread_idx % kBlockNPagedPerAiuLoad);
+            if constexpr (PrefetchK) { __ppu_prefetch_nonebulk_LLC(tile_ptr(mK_paged, row, page)); }
+            __ppu_prefetch_nonebulk_LLC(tile_ptr(mV_paged, row, page));
+            return page;
+        }
+        return 0;
+    }
+#endif
+
     template <bool Seqlenk_mask=false, bool First_iter=false>
     CUTLASS_DEVICE
     void load_page_table(const int n_block) {
 #if defined(__HGGC_ARCH__) &&  __HGGC_ARCH__ >= 100 && defined(USE_PPU) && USE_AIU
         if constexpr (PagedKVAiu) {
 #ifndef FA3_HLLM_BUILD
+#if __HGGC_ARCH__ >= 150
+            if constexpr (cute::is_same_v<QsaConfig, Bf16Mtp5PrefetchConfig>) {
+                if (n_block > 0) { prefetch_bf16_mtp5<true>(n_block - 1); }
+            } else if constexpr (cute::is_same_v<QsaConfig, Bf16Mtp5StaticConfig> && !Seqlenk_mask) {
+                if (n_block > 0) { prefetch_bf16_mtp5<false>(n_block - 1); }
+            }
+            if constexpr (std::is_base_of_v<Bf16Mtp5LongConfig, QsaConfig>) {
+                // Seed each split from the masked tile. The remaining
+                // tiles run in descending order, so the prefetch supplies
+                // the exact page ID for the next K and V loads.
+                static_assert(kBlockN == 48 && kBlockNPagedPerAiuLoad == 16 && kPageEntryPerWarp == 1
+                              && KV_Same_Iter && !Is_QSA);
+                int const first = n_block * kBlockN + min(warp_idx, kNAiuLoads - 1) * kBlockNPagedPerAiuLoad;
+                int const page = Seqlenk_mask
+                    ? (first < seqlen_k ? __ld_smem(&mPageTable[first / 272]) : 0)
+                    : next_bf16_page;
+                tPrPageOffsetAiu = {page, first % 272};
+                if (n_block > 0) { next_bf16_page = prefetch_bf16_mtp5<true>(n_block - 1); }
+                return;
+            }
+#endif
             if constexpr (UniformAiuPageIds) {
                 // Each warp shares the page and offset of every AIU group it copies.
                 #pragma unroll
                 for (int i = 0; i < kPageEntryPerWarp; ++i) {
+                    if constexpr (kNWarps == 5) {
+                        // M80 covers eight pages with five warps. Clamp the two
+                        // unused lookups to the last page of this tile. The K/V
+                        // copies already skip those slots and the masked tail.
+                        int const slot = warp_idx + i * kNWarps;
+                        int const page_idx = n_block * kNAiuLoads + min(slot, kNAiuLoads - 1);
+                        int const page = !Seqlenk_mask || page_idx * kBlockNPagedPerAiuLoad < seqlen_k
+                            ? __ld_smem(&mPageTable[page_idx]) : 0;
+                        uniform_page_offsets[i] = {page, 0};
+#if __HGGC_ARCH__ >= 150
+                        if constexpr (!Seqlenk_mask && cute::is_same_v<QsaConfig, Fp8Mtp5PrefetchConfig>) {
+                            // After QK, warm both page slots of every warp. The last
+                            // two slots repeat the final valid page of this tile.
+                            __ppu_prefetch_nonebulk_LLC(&mK_paged(8, _0{}, page));
+                            __ppu_prefetch_nonebulk_LLC(&mV_paged(8, _0{}, page));
+                        }
+#endif
+                        continue;
+                    }
                     int const group_idx = n_block * kNAiuLoads + warp_idx + i * kNWarps;
                     int const row_idx = group_idx * kBlockNPagedPerAiuLoad;
                     int page_idx = group_idx, page_offset = 0;
@@ -906,21 +1015,26 @@ struct PagedKVManager {
             if constexpr (!Seqlenk_mask) {
                 gmem_tiled_copy_v_aiu.desc_.dim_h = kBlockNPagedPerAiuLoad;
             } else if constexpr (!SkipFullVTailClear) {
-                // Zero only the fully-trailing groups (rows past the group-aligned bound) through the cp.async-style partitioning
-                static constexpr bool EvenN_cp = kBlockN % CUTE_STATIC_V(shape<0>(GmemLayoutAtomKVCpAsync{})) == 0;
-                auto gmem_thr0_copy_kv = gmem_tiled_copy_kv.get_thread_slice(_0{});
-                Tensor tVsV_cp = gmem_thr_copy_kv.partition_D(sV);
-                Tensor cV = cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDimV>>{});
-                Tensor tVcV = gmem_thr_copy_kv.partition_S(cV);
-                Tensor t0VcV = gmem_thr0_copy_kv.partition_S(cV);
-                int const clear_row_limit = cute::ceil_div(seqlen_k - n_block * kBlockN, kBlockNPagedPerAiuLoad) * kBlockNPagedPerAiuLoad - get<0>(tVcV(_0{}, _0{}, _0{}));
-                #pragma unroll
-                for (int m = 0; m < size<1>(tVsV_cp); ++m) {
-                    if (EvenN_cp || m < size<1>(tVsV_cp) - 1 || get<0>(tVcV(_0{}, m, _0{})) < kBlockN) {
-                        if (get<0>(t0VcV(_0{}, m, _0{})) >= clear_row_limit) {
-                            #pragma unroll
-                            for (int k = 0; k < size<2>(tVsV_cp); ++k) {
-                                cute::clear(tVsV_cp(_, m, k));
+                // The masked AIU copy zeros a partially valid group. Only
+                // issue explicit clears if an entire group is missing.
+                constexpr bool bf16_mtp5 = cute::is_same_v<QsaConfig, Bf16Mtp5StaticConfig>
+                                       || std::is_base_of_v<Bf16Mtp5LongConfig, QsaConfig>;
+                if (!bf16_mtp5 || seqlen_k - n_block * kBlockN <= kBlockN - kBlockNPagedPerAiuLoad) {
+                    static constexpr bool EvenN_cp = kBlockN % CUTE_STATIC_V(shape<0>(GmemLayoutAtomKVCpAsync{})) == 0;
+                    auto gmem_thr0_copy_kv = gmem_tiled_copy_kv.get_thread_slice(_0{});
+                    Tensor tVsV_cp = gmem_thr_copy_kv.partition_D(sV);
+                    Tensor cV = cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDimV>>{});
+                    Tensor tVcV = gmem_thr_copy_kv.partition_S(cV);
+                    Tensor t0VcV = gmem_thr0_copy_kv.partition_S(cV);
+                    int const clear_row_limit = cute::ceil_div(seqlen_k - n_block * kBlockN, kBlockNPagedPerAiuLoad) * kBlockNPagedPerAiuLoad - get<0>(tVcV(_0{}, _0{}, _0{}));
+                    #pragma unroll
+                    for (int m = 0; m < size<1>(tVsV_cp); ++m) {
+                        if (EvenN_cp || m < size<1>(tVsV_cp) - 1 || get<0>(tVcV(_0{}, m, _0{})) < kBlockN) {
+                            if (get<0>(t0VcV(_0{}, m, _0{})) >= clear_row_limit) {
+                                #pragma unroll
+                                for (int k = 0; k < size<2>(tVsV_cp); ++k) {
+                                    cute::clear(tVsV_cp(_, m, k));
+                                }
                             }
                         }
                     }

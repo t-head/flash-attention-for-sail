@@ -112,6 +112,87 @@ inline int num_splits_heuristic(int total_mblocks, int num_SMs, int num_n_blocks
 }
 
 #ifdef USE_PPU
+// Empirical SM89 crossovers for packing a full GQA16 group into one M tile.
+// kv_heads counts batch * KV heads. seqlen_k is the paged capacity, so
+// short scans with few heads keep M16 for the extra parallelism.
+inline bool use_ppu_mtp_wide_q(int rows, int64_t kv_heads, int seqlen_k, int num_sm, bool fp8) {
+    if (rows < 48 || rows > 80 || seqlen_k < 2000 || num_sm <= 0) { return false; }
+    if (fp8) {
+        if (rows <= 64) { return kv_heads >= 32 || (kv_heads >= 8 && seqlen_k >= 8192); }
+        return (kv_heads >= 32 && seqlen_k >= 4096)
+            || (kv_heads >= 16 && seqlen_k >= 8192);
+    }
+    return kv_heads >= 4LL * num_sm
+        || (kv_heads >= 16 && seqlen_k >= 8192)
+        || (kv_heads >= 8 && seqlen_k >= 17408);
+}
+
+// The BF16 M80x48 tile fits three CTAs per SM. For a few requests a
+// single wave fills the device while keeping the FP32 combine small.
+// More independent long scans can amortize a second or third wave.
+inline int ppu_bf16_mtp5_split_capacity(int batch, int seqlen_k, int num_sm) {
+    int const heads = 2 * batch;
+    int const waves = batch <= 3 || seqlen_k <= 8192 ? 1 : (batch < 8 ? 2 : 3);
+    // A lone short sequence is sensitive to combine cost. Half a wave
+    // is sufficient there and avoids splitting each page too finely.
+    int const by_wave = 3 * num_sm * waves / (batch == 1 && seqlen_k <= 8192 ? 4 : heads);
+    int const blocks = 1 + (seqlen_k - 1) / 48;
+    return std::max(1, std::min(by_wave, blocks));
+}
+
+// BF16 M80 has two KV heads and three resident CTAs per CU. Keep room
+// for at least three partitions even when equal lengths fill the grid:
+// a few long requests can dominate a ragged batch. Minimize idle slots
+// per partition with a two-slot penalty per additional FP32 partial.
+inline int ppu_bf16_mtp5_long_splits(int batch, int seqlen_k, int num_sm) {
+    if (batch < 256 || batch > 992 || seqlen_k < 65536 || num_sm != 39) { return 0; }
+    int const heads = 2 * batch, slots = 3 * num_sm;
+    auto cost = [=](int splits) {
+        int const waves = (heads * splits + slots - 1) / slots;
+        return float(waves * slots) / splits + 2 * splits;
+    };
+    int best = 3;
+    for (int s = 4; s <= 5; ++s) {
+        if (cost(s) < cost(best)) { best = s; }
+    }
+    return best;
+}
+
+constexpr int kMtp5KvPerSplit = 4096;
+
+// M80 can fill the device with one tile per KV head or by partitioning
+// long scans. Keep smaller workloads on the existing M16/M128 paths.
+inline bool use_ppu_fp8_mtp5_tile(int64_t kv_heads, int seqlen_k, int num_sm) {
+    if (kv_heads <= 0 || num_sm <= 0 || seqlen_k < 2000) { return false; }
+    return kv_heads >= num_sm || seqlen_k >= 65536
+        || (seqlen_k >= 16384 && kv_heads * seqlen_k >= 64 * kMtp5KvPerSplit);
+}
+
+// Limit the combine traffic once heads alone fill the device. For fewer
+// heads allow more partitions to expose enough parallelism on long scans.
+inline int ppu_mtp5_split_capacity(int64_t kv_heads, int seqlen_k, int num_sm) {
+    if (kv_heads <= 0 || num_sm <= 0) { return 1; }
+    bool const long_kv = seqlen_k >= 65536;
+    if (seqlen_k <= (long_kv ? 32 : 64) * kv_heads) { return 1; }
+    int const by_length = 1 + (seqlen_k - 1) / kMtp5KvPerSplit;
+    if (kv_heads < num_sm) {
+        // One long sequence with one or two KV heads needs more than
+        // 32 partitions to fill the three resident CTAs per SM.
+        if (long_kv && kv_heads <= 2) { return int(std::min<int64_t>(64, 3LL * num_sm / kv_heads)); }
+        int const parts = std::min(32, by_length);
+        // On SM89 the five-warp tile runs best near three CTAs per SM.
+        // Avoid a short second wave until there is enough work to fill it.
+        return kv_heads * parts <= 5LL * num_sm
+            ? std::min(parts, int(3LL * num_sm / kv_heads)) : parts;
+    }
+    int const target = int((32LL * num_sm + kv_heads - 1) / kv_heads);
+    // With adjacent KV heads scheduled together, a long final partition
+    // can leave many SMs idle. Aim for up to four 32K partitions even
+    // when there are already plenty of independent heads.
+    int const floor = long_kv ? std::min(4, 1 + (seqlen_k - 1) / 32768) : 1;
+    return std::min({8, std::max(floor, target), by_length});
+}
+
 // Eligibility guard for the combine-aware PPU single-token decode SplitKV heuristic.
 // Currently calibrated for SM89 (arch == 89) on short/moderate KV lengths
 // (seqlen_k_loaded <= 2048) with non-tiny batched work (total_mblocks >= 4)

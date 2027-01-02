@@ -59,6 +59,8 @@ struct CollectiveEpilogueFwd {
 
     static constexpr int kBlockM = get<0>(TileShape_MNK_PV{});
     static constexpr int kHeadDimV = get<1>(TileShape_MNK_PV{});
+    static constexpr bool StaticBf16Mtp5 = cute::is_same_v<QsaConfig, flash::Bf16Mtp5StaticConfig>;
+    static_assert(!StaticBf16Mtp5 || (Split && PackGQA && !Is_QSA && kBlockM == 80 && kHeadDimV == 256));
 
     static constexpr bool LargeHeadDimV = kHeadDimV > 256;
 
@@ -74,7 +76,8 @@ struct CollectiveEpilogueFwd {
     // we need to call divmod.
     static constexpr int kBytePerRow = kHeadDimV * sizeof(Element);
     static constexpr int kBlockKGmem = (kBytePerRow % 128 == 0 ? 128 : (kBytePerRow % 64 == 0 ? 64 : 32)) / sizeof(Element);
-    static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerStore;
+    static constexpr int kGmemThreadsPerRow = flash::packed_threads_per_row(
+        kBlockM, kHeadDimV, NumEpilogueThreads, kBlockKGmem / kGmemElemsPerStore);
     // If PackGQA, we split the work of compute O_ptr among threads in the same row, so we need this to within a warp
     static_assert(cutlass::NumThreadsPerWarp % kGmemThreadsPerRow == 0);
     static_assert(NumEpilogueThreads % kGmemThreadsPerRow == 0, "NumEpilogueThreads must be a multiple of kGmemThreadsPerRow");
@@ -297,7 +300,42 @@ struct CollectiveEpilogueFwd {
             num_splits = num_splits_dynamic > 0 ? num_splits_dynamic : num_splits;
             split_idx &= 0x0000FFFF;  // Only use the lower 16 bits of split_idx
         }
-        bool const is_split = !Split ? false : (!Varlen ? true : num_splits > 1);
+#ifdef USE_PPU
+        if constexpr (StaticBf16Mtp5 || std::is_base_of_v<flash::Bf16Mtp5LongConfig, QsaConfig>) {
+            // Only multi-part requests use the contiguous FP32 workspace.
+            // Its 1 GiB bound keeps float2 offsets within 32 bits.
+            if (StaticBf16Mtp5 || num_splits > 1) {
+                if constexpr (!StaticBf16Mtp5) {
+                    // Finish reading V before the persistent CTA reuses shared memory.
+                    flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+                }
+                static_assert(NumEpilogueThreads == 160 && QsaConfig::Group == 16);
+                int const rows = get<0>(params.shape_O);
+                int const lane = thread_idx % 32;
+                int const token = __ldg(params.cu_seqlens + bidb) + thread_idx / 32;
+                if (token >= __ldg(params.cu_seqlens + bidb + 1)) { return; }
+                int const base = (split_idx * 32 + bidh * 16 + lane / 4) * rows + token;
+                auto rc = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
+                auto* dst = reinterpret_cast<float2*>(params.ptr_O_partial);
+                if (lane % 4 == 0) {
+                    params.ptr_LSE_partial[base] = lse(0);
+                    params.ptr_LSE_partial[base + 8 * rows] = lse(1);
+                }
+                // Each MMA lane owns a pair of columns per eight columns
+                // for two heads of the warp's token.
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    #pragma unroll
+                    for (int j = 0; j < kHeadDimV / 8; ++j) {
+                        int const row = base + m * 8 * rows;
+                        dst[row * (kHeadDimV / 2) + lane % 4 + 4 * j] = make_float2(rc(m, 2*j), rc(m, 2*j+1));
+                    }
+                }
+                return;
+            }
+        }
+#endif
+        bool const is_split = Split && (!Varlen || num_splits > 1);
 
         Tensor sO = make_tensor(make_smem_ptr(shared_storage.tensors.epilogue.smem_o.data()), SmemLayoutO{});
         // Tensor sO_pi = cute::as_position_independent_swizzle_tensor(sO);
@@ -357,8 +395,10 @@ struct CollectiveEpilogueFwd {
         static constexpr bool IsQsaFp8 = Is_QSA && QsaConfig::Fp8DirectSplit;
         static constexpr bool QsaSplitStore = Is_QSA
             && (ArchTag::kMinComputeCapability == 80 || QsaConfig::Fp8DirectSplit) && QsaConfig::SingleTile;
-        static constexpr bool QsaSplitNoSmem = QsaSplitStore || (IsQsaFp8 && Split);
-        if (!QsaSplitNoSmem || !is_split) { flash::convert_type_out(tOrO, tOrO_out); }
+        static constexpr bool Mtp5Direct = !Is_QSA && Split && PackGQA && kBlockM == 80
+            && kHeadDimV == 128 && QsaConfig::FixedGroup;
+        static constexpr bool SplitNoSmem = QsaSplitStore || Mtp5Direct || (IsQsaFp8 && Split);
+        if (!SplitNoSmem || !is_split) { flash::convert_type_out(tOrO, tOrO_out); }
         if constexpr (NeedFP8Permute && !Split) { flash::permute_output_fp8_Vcolmajor(tOrO_out); }
 
         // Make sure all WGs have finished reading V
@@ -373,11 +413,14 @@ struct CollectiveEpilogueFwd {
 #endif
             { flash::named_barrier_sync(NumEpilogueThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier); }
         };
-        if (!QsaSplitStore || !is_split) { sync_output(); }
+        // A single-tile CTA writing register partials never reuses V.
+        // Persistent schedulers still need the barrier for CTA tickets.
+        static constexpr bool SingleTileMtp5 = std::is_base_of_v<flash::Mtp5TinyConfig, QsaConfig>;
+        if (!(QsaSplitStore || SingleTileMtp5) || !is_split) { sync_output(); }
 
         // Step 1: Write O from rmem -> smem
         if constexpr (Use_smem) {
-            if (!QsaSplitNoSmem || !is_split) {
+            if (!SplitNoSmem || !is_split) {
                 auto smem_tiled_copy_O = make_tiled_copy_C(SmemCopyAtomO{}, tiled_mma);
                 auto smem_thr_copy_O = smem_tiled_copy_O.get_thread_slice(thread_idx);
                 Tensor taccOrO = smem_thr_copy_O.retile_S(tOrO_out);        // ((Atom,AtomNum), MMA_M, MMA_N)
@@ -488,6 +531,16 @@ struct CollectiveEpilogueFwd {
                         }
                     }
                     PackGQA_t::store_LSE(mLSE, combined_lse, tiled_mma_lse, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+                } else if constexpr (SingleTileMtp5) {
+                    // Same (head, token) ownership as the direct FP32 store.
+                    static_assert(Mtp5Direct && NumEpilogueThreads == 160 && QsaConfig::Group == 16);
+                    if (thread_idx % 4 == 0 && thread_idx / 32 < seqlen_o) {
+                        #pragma unroll
+                        for (int m = 0; m < 2; ++m) {
+                            int const head = (thread_idx % 32) / 4 + m * 8;
+                            mLSE(make_coord(make_coord(head, thread_idx / 32))) = lse(m);
+                        }
+                    }
                 } else {
                     PackGQA_t::store_LSE(mLSE, lse, tiled_mma_lse, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
                 }
@@ -604,7 +657,29 @@ struct CollectiveEpilogueFwd {
                         }
                     }
                 } else {
-                    PackGQApartial_t::store_O_direct(mOpartial, tOrO, tiled_mma, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+#ifdef USE_PPU
+                    if constexpr (Mtp5Direct) {
+                        // One warp owns the 16 heads of one token. FP32
+                        // partials are contiguous and aligned for float4.
+                        static_assert(kHeadDimV == 128 && NumEpilogueThreads == 160 && QsaConfig::Group == 16);
+                        if (thread_idx / 32 >= seqlen_o) { return; }
+                        auto rc = make_tensor(tOrO.data(), flash::convert_layout_acc_rowcol(tOrO.layout()));
+                        #pragma unroll
+                        for (int m = 0; m < 2; ++m) {
+                            int const head = (thread_idx % 32) / 4 + m * 8;
+                            #pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                int const col = j * 16 + (thread_idx % 4) * 4;
+                                auto* dst = &mOpartial(make_coord(head, thread_idx / 32), col);
+                                *reinterpret_cast<float4*>(dst) = make_float4(
+                                    rc(m, 4*j), rc(m, 4*j+1), rc(m, 4*j+2), rc(m, 4*j+3));
+                            }
+                        }
+                    } else
+#endif
+                    {
+                        PackGQApartial_t::store_O_direct(mOpartial, tOrO, tiled_mma, params.qhead_per_khead_divmod, thread_idx, seqlen_o, m_block);
+                    }
                 }
             }
         }
